@@ -747,24 +747,38 @@ float ivp_env_anomaly_get_max_angular_velocity_per_psi(struct ivp_environment *e
 }
 int ivp_env_anomaly_get_max_collisions_per_psi(struct ivp_environment *env) { return env->anomaly_manager.config.max_collisions_per_psi; }
 
-void ivp_env_anomaly_max_velocity_exceeded(struct ivp_environment *env, ivp_core_t *core, ivp_vec3f_t *velocity)
+void ivp_env_anomaly_scale_velocity(struct ivp_environment *env, ivp_vec3f_t *velocity)
 {
-    (void)core;
     double square_speed = (double)lvf_quad_length(velocity);
     double max_speed = (double)ivp_env_anomaly_get_max_velocity(env);
     lvf_mult(velocity, (D)((double)0.99f * max_speed / sqrt(square_speed)));
-    env->anomaly_manager.anomalies_detected++;
-    env->anomaly_manager.anomalies_corrected++;
+}
+
+void ivp_env_anomaly_scale_angular_velocity(struct ivp_environment *env, ivp_vec3f_t *rot)
+{
+    double square_rot_speed = (double)lvf_quad_length(rot);
+    double max_rot_speed = (double)ivp_env_anomaly_get_max_angular_velocity_per_psi(env) * ivp_env_get_inv_delta_psi_time(env);
+    lvf_mult(rot, (D)((double)0.9f * max_rot_speed / sqrt(square_rot_speed)));
+}
+
+void ivp_env_anomaly_count_corrections(struct ivp_environment *env, int count)
+{
+    env->anomaly_manager.anomalies_detected += count;
+    env->anomaly_manager.anomalies_corrected += count;
+}
+
+void ivp_env_anomaly_max_velocity_exceeded(struct ivp_environment *env, ivp_core_t *core, ivp_vec3f_t *velocity)
+{
+    (void)core;
+    ivp_env_anomaly_scale_velocity(env, velocity);
+    ivp_env_anomaly_count_corrections(env, 1);
 }
 
 void ivp_env_anomaly_max_angular_velocity_exceeded(struct ivp_environment *env, ivp_core_t *core, ivp_vec3f_t *rot)
 {
     (void)core;
-    double square_rot_speed = (double)lvf_quad_length(rot);
-    double max_rot_speed = (double)ivp_env_anomaly_get_max_angular_velocity_per_psi(env) * ivp_env_get_inv_delta_psi_time(env);
-    lvf_mult(rot, (D)((double)0.9f * max_rot_speed / sqrt(square_rot_speed)));
-    env->anomaly_manager.anomalies_detected++;
-    env->anomaly_manager.anomalies_corrected++;
+    ivp_env_anomaly_scale_angular_velocity(env, rot);
+    ivp_env_anomaly_count_corrections(env, 1);
 }
 
 bool ivp_env_anomaly_max_collisions_exceeded_check_freezing(struct ivp_environment *env, ivp_core_t *core)
@@ -2269,7 +2283,9 @@ static void env_simulate_psi(ivp_environment_t *env)
     env_emit_phase(env, IVP_PSI_PHASE_INTEGRATE, dt);
     ivp_pvec_remove_all(&pl->active_hulls);
     ivp_env_pcount(env, IVP_PE_PSI_INTEGRATORS);
-    ivp_cnps_commit_all_calc_next_psi_matrix(env, &pl->touched_cores, &pl->active_hulls);
+    ivp_cnps_commit_all_calc_next_psi_matrix(env, &pl->touched_cores,
+                                             &pl->active_hulls,
+                                             &pl->cnps_core_hulls);
     env_emit_phase(env, IVP_PSI_PHASE_COLLISION_BROADPHASE, dt);
     ivp_env_pcount(env, IVP_PE_PSI_HULL);
     pl->state = IVP_ES_PSI_HULL;
@@ -2630,6 +2646,7 @@ ivp_environment_t *ivp_environment_create(const ivp_environment_config_t *config
     ivp_pvec_init_with_allocator(&pl->active_hulls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->sim_unit_order, env->allocator);
     ivp_pvec_init_with_allocator(&pl->sim_unit_visits, env->allocator);
+    ivp_pvec_init_with_allocator(&pl->cnps_core_hulls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->deferred_deletions, env->allocator);
     ivp_pvec_init_with_allocator(&pl->all_core_ctrls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->slot_ctrls, env->allocator);
@@ -2914,6 +2931,7 @@ void ivp_environment_destroy(ivp_environment_t *env)
         ivp_pvec_clear(&pl->active_hulls);
         ivp_pvec_clear(&pl->sim_unit_order);
         ivp_pvec_clear(&pl->sim_unit_visits);
+        ivp_pvec_clear(&pl->cnps_core_hulls);
         ivp_sim_units_mgr_free_traversal(env);
         ivp_pvec_clear(&pl->deferred_deletions);
         ivp_pvec_clear(&pl->all_core_ctrls);

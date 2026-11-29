@@ -88,6 +88,9 @@ typedef struct ivp_env_pipeline {
     ivp_pvec_t               sim_unit_visits;        /* ivp_sim_unit_t* */
     void                    *sim_unit_visit_info;
     size_t                   sim_unit_visit_info_capacity;  /* entries */
+    /* Per touched core: its active hull manager, gathered by the parallel
+     * calc_next_PSI_matrix workers (ivp_core.c). */
+    ivp_pvec_t               cnps_core_hulls;
 
     /* IVP_Standard_Gravity_Controller */
     ivp_sim_ctrl_t           gravity_ctrl;

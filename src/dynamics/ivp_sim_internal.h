@@ -320,8 +320,10 @@ static inline void ivp_core_set_speed_f(ivp_core_t *c, const ivp_vec3f_t *v) {
 void ivp_cnps_calc_next_psi_matrix(ivp_core_t *core, ivp_sim_es_t *es, ivp_pvec_t *active_hull_managers_out);
 void ivp_cnps_set_transformation(ivp_core_t *core, const ivp_quatr_t *rotation, const ivp_vec3r_t *position,
                                  bool optimize_for_repeated_calls);
+/* scratch: per-core worker results, reused between calls */
 void ivp_cnps_commit_all_calc_next_psi_matrix(struct ivp_environment *env, ivp_pvec_t *cores,
-                                              ivp_pvec_t *active_hulls_out);
+                                              ivp_pvec_t *active_hulls_out,
+                                              ivp_pvec_t *scratch);
 void ivp_cnps_commit_all_hull_managers(struct ivp_environment *env, ivp_pvec_t *active_hull_managers);
 
 /* ── Object helpers (IVP_Real_Object) ───────────────────────────────────── */
@@ -376,6 +378,10 @@ void ivp_env_end_deferred_deletion(struct ivp_environment *env);
 bool ivp_env_object_deletion_is_deferred(struct ivp_environment *env, const struct ivp_object *obj);
 
 /* anomaly manager hooks */
+/* The corrections of the two *_exceeded handlers without their counting. */
+void ivp_env_anomaly_scale_velocity(struct ivp_environment *env, ivp_vec3f_t *velocity);
+void ivp_env_anomaly_scale_angular_velocity(struct ivp_environment *env, ivp_vec3f_t *rot);
+void ivp_env_anomaly_count_corrections(struct ivp_environment *env, int count);
 void ivp_env_anomaly_max_velocity_exceeded(struct ivp_environment *env, ivp_core_t *core, ivp_vec3f_t *velocity);
 void ivp_env_anomaly_max_angular_velocity_exceeded(struct ivp_environment *env, ivp_core_t *core, ivp_vec3f_t *rot);
 bool ivp_env_anomaly_max_collisions_exceeded_check_freezing(struct ivp_environment *env, ivp_core_t *core);

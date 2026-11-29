@@ -2,6 +2,7 @@
  * IVP_Calc_Next_PSI_Solver (ivp_intern/ivp_calc_next_psi_solver.cxx) and the core
  * revive/freeze parts of ivp_intern/ivp_physic_private.cxx.
  */
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -671,9 +672,12 @@ void ivp_core_reset_freeze_check_values(ivp_core_t *core)
 }
 
 /* IVP_Core::clip_velocity (ivp_core_macros.hxx) */
-void ivp_core_clip_velocity(ivp_core_t *core, ivp_vec3f_t *velocity, ivp_vec3f_t *rotation_vec)
+/* clip_velocity without counting the corrections in the environment's
+ * anomaly manager; returns how many it made. */
+static int core_clip_velocity_uncounted(ivp_core_t *core, ivp_vec3f_t *velocity, ivp_vec3f_t *rotation_vec)
 {
     struct ivp_environment *env = ivp_core_env(core);
+    int corrections = 0;
     if (core->spin_clipping_enabled) {
         const ivp_vec3f_t *sc = &core->spin_clipping;
         for (int i = 0; i < 3; i++) {
@@ -691,7 +695,8 @@ void ivp_core_clip_velocity(ivp_core_t *core, ivp_vec3f_t *velocity, ivp_vec3f_t
                                    ivp_env_get_inv_delta_psi_time(env);
             double quad_max_rot_speed = max_rot_speed * max_rot_speed;
             if (square_rot_speed > quad_max_rot_speed) {
-                ivp_env_anomaly_max_angular_velocity_exceeded(env, core, rotation_vec);
+                ivp_env_anomaly_scale_angular_velocity(env, rotation_vec);
+                corrections++;
             }
         }
     }
@@ -699,8 +704,16 @@ void ivp_core_clip_velocity(ivp_core_t *core, ivp_vec3f_t *velocity, ivp_vec3f_t
     double quad_max_speed = max_speed * max_speed;
     double square_speed = (double)lvf_quad_length(velocity);
     if (square_speed > quad_max_speed) {
-        ivp_env_anomaly_max_velocity_exceeded(env, core, velocity);
+        ivp_env_anomaly_scale_velocity(env, velocity);
+        corrections++;
     }
+    return corrections;
+}
+
+void ivp_core_clip_velocity(ivp_core_t *core, ivp_vec3f_t *velocity, ivp_vec3f_t *rotation_vec)
+{
+    int corrections = core_clip_velocity_uncounted(core, velocity, rotation_vec);
+    if (corrections) ivp_env_anomaly_count_corrections(ivp_core_env(core), corrections);
 }
 
 /* IVP_Core::synchronize_with_rot_z */
@@ -1246,13 +1259,16 @@ static void cnps_emit_calc_next_debug(ivp_core_t *core,
     }
 }
 
-static void cnps_calc_next_psi_matrix_body(ivp_core_t *core,
-                                           ivp_sim_es_t *event_sim)
+/* Writes only the core and its hull managers.  Returns the anomaly
+ * corrections, which the caller counts. */
+static int cnps_calc_next_psi_matrix_body(ivp_core_t *core,
+                                          const ivp_sim_es_t *event_sim)
 {
     struct ivp_environment *env = ivp_core_env(core);
+    int corrections = 0;
     if (!(core->car_wheel && core->max_surface_deviation == IVP_REAL(0.0))) {
         ivp_vec3f_t sp = ivp_core_speed_f(core);
-        ivp_core_clip_velocity(core, &sp, &core->rot_speed);
+        corrections = core_clip_velocity_uncounted(core, &sp, &core->rot_speed);
         ivp_core_set_speed_f(core, &sp);
     }
     {
@@ -1301,6 +1317,7 @@ static void cnps_calc_next_psi_matrix_body(ivp_core_t *core,
         ivp_hull_mgr_increase_hull_by_x(h_manager, ivp_env_get_current_time(env), (float)event_sim->delta_time,
                                         (float)new_speed, core->current_speed);
     }
+    return corrections;
 }
 
 static void cnps_collect_active_hulls(ivp_core_t *core,
@@ -1322,7 +1339,8 @@ void ivp_cnps_calc_next_psi_matrix(ivp_core_t *core,
                                    ivp_pvec_t *active_hull_managers_out)
 {
     cnps_emit_calc_next_debug(core, event_sim);
-    cnps_calc_next_psi_matrix_body(core, event_sim);
+    int corrections = cnps_calc_next_psi_matrix_body(core, event_sim);
+    if (corrections) ivp_env_anomaly_count_corrections(ivp_core_env(core), corrections);
     cnps_collect_active_hulls(core, active_hull_managers_out);
 }
 
@@ -1385,49 +1403,54 @@ void ivp_cnps_set_transformation(ivp_core_t *core, const ivp_quatr_t *rotation, 
     core->max_surface_rot_speed = 0.0f;
 }
 
+/* A core with several active hull managers; collected on the PSI thread. */
+static char cnps_several_hulls;
+
 typedef struct cnps_parallel_context {
     ivp_pvec_t *cores;
     int core_count;
     ivp_sim_es_t event_sim;
+    void **core_hulls;   /* by task: NULL, the active hull, &cnps_several_hulls */
+    atomic_int corrections;
 } cnps_parallel_context_t;
+
+/* The active hulls of one core as cnps_collect_active_hulls would append
+ * them right after this core's step; no other core's step changes them. */
+static void *cnps_find_active_hull(const ivp_core_t *core)
+{
+    void *found = NULL;
+    for (int c = ivp_core_n_objects(core) - 1; c >= 0; c--) {
+        ivp_hull_mgr_t *h_manager = ivp_core_object_at(core, c)->hull_manager;
+        if (h_manager && ivp_hull_mgr_are_events_in_hull(h_manager)) {
+            if (found) return &cnps_several_hulls;
+            found = h_manager;
+        }
+    }
+    return found;
+}
 
 static void cnps_parallel_calc_task(void *opaque, size_t task_index)
 {
     cnps_parallel_context_t *context = (cnps_parallel_context_t *)opaque;
     int core_index = context->core_count - 1 - (int)task_index;
     ivp_core_t *core = (ivp_core_t *)ivp_pvec_at(context->cores, core_index);
-    cnps_calc_next_psi_matrix_body(core, &context->event_sim);
+    int corrections = cnps_calc_next_psi_matrix_body(core, &context->event_sim);
+    if (corrections) {
+        atomic_fetch_add_explicit(&context->corrections, corrections,
+                                  memory_order_relaxed);
+    }
+    if (context->core_hulls) {
+        context->core_hulls[task_index] = cnps_find_active_hull(core);
+    }
 }
 
-/* clip_velocity updates environment-wide anomaly counters on its exceptional
- * path.  Preserve their exact serial behavior by declining parallel work for
- * the whole batch whenever any core would take that path. */
-static bool cnps_core_is_parallel_safe(const ivp_core_t *core)
-{
-    if (core->car_wheel && core->max_surface_deviation == IVP_REAL(0.0)) {
-        return true;
-    }
-    struct ivp_environment *env = ivp_core_env(core);
-    ivp_vec3f_t speed = ivp_core_speed_f(core);
-    double max_speed = (double)ivp_env_anomaly_get_max_velocity(env);
-    if ((double)lvf_quad_length(&speed) > max_speed * max_speed) return false;
-    if (!core->spin_clipping_enabled &&
-        ((!core->car_wheel) ||
-         (core->max_surface_deviation != IVP_REAL(0.0)))) {
-        double max_rotation =
-            (double)ivp_env_anomaly_get_max_angular_velocity_per_psi(env) *
-            ivp_env_get_inv_delta_psi_time(env);
-        if ((double)lvf_quad_length(&core->rot_speed) >
-            max_rotation * max_rotation) {
-            return false;
-        }
-    }
-    return true;
-}
-
+/* Each core's step writes only that core and its hull managers, and its
+ * anomaly corrections only add to the environment's counters, so the steps
+ * run in any order on the workers.  The debug output and the active hulls
+ * keep the reference order (descending core index). */
 void ivp_cnps_commit_all_calc_next_psi_matrix(
     struct ivp_environment *env, ivp_pvec_t *cores,
-    ivp_pvec_t *active_hulls_out)
+    ivp_pvec_t *active_hulls_out, ivp_pvec_t *scratch)
 {
     ivp_sim_es_t es;
     ivp_sim_es_init_dt(&es, env, (double)ivp_env_get_delta_psi_time(env));
@@ -1439,37 +1462,38 @@ void ivp_cnps_commit_all_calc_next_psi_matrix(
     if (worker_count > 0 && minimum_tasks < (size_t)worker_count) {
         minimum_tasks = (size_t)worker_count;
     }
-    bool parallel_safe =
-        worker_count > 1 &&
-        (size_t)core_count >= minimum_tasks;
-    if (parallel_safe) {
-        for (int i = core_count - 1; i >= 0; i--) {
-            if (!cnps_core_is_parallel_safe(
-                    (const ivp_core_t *)ivp_pvec_at(cores, i))) {
-                parallel_safe = false;
-                break;
+    if (worker_count > 1 && (size_t)core_count >= minimum_tasks &&
+        (!active_hulls_out || ivp_pvec_reserve(scratch, core_count))) {
+        cnps_parallel_context_t context;
+        context.cores = cores;
+        context.core_count = core_count;
+        context.event_sim = es;
+        context.core_hulls = active_hulls_out ? scratch->elems : NULL;
+        atomic_init(&context.corrections, 0);
+        if (ivp_env_parallel_for(env, IVP_PARALLEL_WORK_BROADPHASE,
+                                 (size_t)core_count, minimum_tasks,
+                                 cnps_parallel_calc_task, &context)) {
+            int corrections = atomic_load_explicit(&context.corrections,
+                                                   memory_order_relaxed);
+            if (corrections) ivp_env_anomaly_count_corrections(env, corrections);
+            for (int i = core_count - 1; i >= 0; i--) {
+                cnps_emit_calc_next_debug(
+                    (ivp_core_t *)ivp_pvec_at(cores, i), &es);
             }
+            if (!active_hulls_out) return;
+            for (int task = 0; task < core_count; task++) {
+                void *hull = context.core_hulls[task];
+                if (!hull) continue;
+                if (hull == &cnps_several_hulls) {
+                    cnps_collect_active_hulls(
+                        (ivp_core_t *)ivp_pvec_at(cores, core_count - 1 - task),
+                        active_hulls_out);
+                } else {
+                    (void)ivp_pvec_add(active_hulls_out, hull);
+                }
+            }
+            return;
         }
-    }
-    cnps_parallel_context_t context;
-    context.cores = cores;
-    context.core_count = core_count;
-    context.event_sim = es;
-    if (parallel_safe &&
-        ivp_env_parallel_for(env, IVP_PARALLEL_WORK_BROADPHASE,
-                             (size_t)core_count, minimum_tasks,
-                             cnps_parallel_calc_task, &context)) {
-        /* Parallel workers only perform disjoint core/hull writes.  Restore
-         * the reference-visible debug and append order on the PSI thread. */
-        for (int i = core_count - 1; i >= 0; i--) {
-            cnps_emit_calc_next_debug(
-                (ivp_core_t *)ivp_pvec_at(cores, i), &es);
-        }
-        for (int i = core_count - 1; i >= 0; i--) {
-            cnps_collect_active_hulls(
-                (ivp_core_t *)ivp_pvec_at(cores, i), active_hulls_out);
-        }
-        return;
     }
     for (int i = core_count - 1; i >= 0; i--) {
         ivp_cnps_calc_next_psi_matrix((ivp_core_t *)ivp_pvec_at(cores, i), &es, active_hulls_out);

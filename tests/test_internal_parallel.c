@@ -1199,6 +1199,80 @@ static void heavy_island_scene_destroy(heavy_island_scene_t *scene)
     free(scene->objects);
 }
 
+/* Cores over the anomaly limits: the parallel core step counts the
+ * corrections into the environment like the serial one. */
+static bool anomaly_scene_init(ballistic_scene_t *scene, int worker_count)
+{
+    memset(scene, 0, sizeof(*scene));
+    ivp_environment_config_t config;
+    ivp_environment_config_init(&config);
+    config.parallel_worker_count = worker_count;
+    config.disable_performance_counter = true;
+    config.collision_filter = ivp_collision_filter_allow_all();
+    ivp_vec3r_set(&config.gravity, IVP_REAL(0.0), IVP_REAL(0.0),
+                  IVP_REAL(0.0));
+    config.anomaly_config.max_speed = IVP_REAL(10.0);
+    scene->environment = ivp_environment_create(&config);
+    if (!scene->environment) return false;
+
+    ivp_object_template_t object_template;
+    ivp_object_template_init(&object_template);
+    object_template.type = IVP_OBJECT_BALL;
+    object_template.ball_radius = IVP_REAL(0.25);
+    object_template.mass = IVP_REAL(1.0);
+    object_template.speed_damp_factor = IVP_REAL(0.0);
+    object_template.enable_collision_detection = false;
+    ivp_vec3r_set_zero(&object_template.rot_speed_damp_factor);
+    for (int i = 0; i < BALLISTIC_OBJECT_COUNT; i++) {
+        ivp_vec3r_set(&object_template.position, (ivp_real_t)(i % 16 * 4),
+                      (ivp_real_t)(-(i / 16) * 3), IVP_REAL(0.0));
+        ivp_object_t *object = ivp_environment_create_object(
+            scene->environment, &object_template, NULL);
+        scene->objects[i] = object;
+        if (!object) return false;
+        ivp_core_t *core = object->physical_core;
+        const float speed = i % 5 == 0 ? 25.0f + 0.01f * (float)i : 1.5f;
+        ivp_vec3r_set(&core->speed, (ivp_real_t)speed,
+                      (ivp_real_t)(-0.5f * speed), IVP_REAL(0.25));
+        const float spin = i % 7 == 0 ? 200.0f + 0.1f * (float)i : 0.5f;
+        core->rot_speed.k[0] = spin;
+        core->rot_speed.k[1] = -0.5f * spin;
+        core->rot_speed.k[2] = 0.25f;
+    }
+    return true;
+}
+
+IVP_TEST(core_step_anomaly_corrections_are_bit_exact)
+{
+    ballistic_scene_t serial;
+    ballistic_scene_t parallel;
+    bool initialized =
+        anomaly_scene_init(&serial, 1) &&
+        anomaly_scene_init(&parallel, INTERNAL_PARALLEL_WORKERS);
+    bool ok = initialized;
+    for (int step = 0; ok && step < 60; step++) {
+        ivp_environment_simulate_one_psi(serial.environment);
+        ivp_environment_simulate_one_psi(parallel.environment);
+        ok = ballistic_scenes_equal(&serial, &parallel) &&
+             serial.environment->anomaly_manager.anomalies_detected ==
+                 parallel.environment->anomaly_manager.anomalies_detected &&
+             serial.environment->anomaly_manager.anomalies_corrected ==
+                 parallel.environment->anomaly_manager.anomalies_corrected;
+    }
+    ivp_parallel_stats_t stats;
+    if (initialized) {
+        ivp_environment_get_parallel_stats(parallel.environment, &stats);
+        /* both limits were exceeded, and the core step ran on the workers */
+        ok = ok &&
+             serial.environment->anomaly_manager.anomalies_corrected >=
+                 BALLISTIC_OBJECT_COUNT / 5 + BALLISTIC_OBJECT_COUNT / 7 &&
+             stats.broadphase_dispatches > 0u;
+    }
+    ivp_environment_destroy(parallel.environment);
+    ivp_environment_destroy(serial.environment);
+    IVP_ASSERT_TRUE(ok);
+}
+
 /* Islands that must run on the PSI thread (a breakable constraint) between
  * runs of parallel ones, while resting islands freeze and leave the moving
  * list: the traversal re-reads the list where the reference loop would. */
@@ -1543,6 +1617,7 @@ int main(void)
     IVP_REGISTER(environment_reports_parallel_execution_width);
     IVP_REGISTER(broadphase_preserves_candidate_order);
     IVP_REGISTER(core_preparation_is_bit_exact);
+    IVP_REGISTER(core_step_anomaly_corrections_are_bit_exact);
     IVP_REGISTER(mixed_serial_and_freezing_islands_are_bit_exact);
     IVP_REGISTER(independent_constraint_islands_are_bit_exact);
     IVP_REGISTER(cost_weighted_constraint_islands_are_bit_exact);
