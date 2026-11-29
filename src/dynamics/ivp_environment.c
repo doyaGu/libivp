@@ -2628,7 +2628,8 @@ ivp_environment_t *ivp_environment_create(const ivp_environment_config_t *config
     ivp_pvec_init_with_allocator(&pl->core_revive_list, env->allocator);
     ivp_pvec_init_with_allocator(&pl->touched_cores, env->allocator);
     ivp_pvec_init_with_allocator(&pl->active_hulls, env->allocator);
-    ivp_pvec_init_with_allocator(&pl->parallel_sim_units, env->allocator);
+    ivp_pvec_init_with_allocator(&pl->sim_unit_order, env->allocator);
+    ivp_pvec_init_with_allocator(&pl->sim_unit_visits, env->allocator);
     ivp_pvec_init_with_allocator(&pl->deferred_deletions, env->allocator);
     ivp_pvec_init_with_allocator(&pl->all_core_ctrls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->slot_ctrls, env->allocator);
@@ -2911,7 +2912,9 @@ void ivp_environment_destroy(ivp_environment_t *env)
         ivp_pvec_clear(&pl->core_revive_list);
         ivp_pvec_clear(&pl->touched_cores);
         ivp_pvec_clear(&pl->active_hulls);
-        ivp_pvec_clear(&pl->parallel_sim_units);
+        ivp_pvec_clear(&pl->sim_unit_order);
+        ivp_pvec_clear(&pl->sim_unit_visits);
+        ivp_sim_units_mgr_free_traversal(env);
         ivp_pvec_clear(&pl->deferred_deletions);
         ivp_pvec_clear(&pl->all_core_ctrls);
         ivp_pvec_clear(&pl->slot_ctrls);

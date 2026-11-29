@@ -1199,6 +1199,158 @@ static void heavy_island_scene_destroy(heavy_island_scene_t *scene)
     free(scene->objects);
 }
 
+/* Islands that must run on the PSI thread (a breakable constraint) between
+ * runs of parallel ones, while resting islands freeze and leave the moving
+ * list: the traversal re-reads the list where the reference loop would. */
+#define MIXED_ISLAND_OBJECT_COUNT 4096
+
+typedef struct mixed_island_scene {
+    ivp_environment_t *environment;
+    ivp_object_t **objects;
+    ivp_constraint_state_t *constraints;
+} mixed_island_scene_t;
+
+static bool mixed_island_is_serial(int i) { return i % 97 == 5; }
+
+static bool mixed_island_scene_init(mixed_island_scene_t *scene,
+                                    int worker_count)
+{
+    memset(scene, 0, sizeof(*scene));
+    scene->environment = create_zero_gravity_environment(
+        worker_count, ivp_collision_filter_allow_all());
+    scene->objects = (ivp_object_t **)calloc(
+        MIXED_ISLAND_OBJECT_COUNT, sizeof(*scene->objects));
+    scene->constraints = (ivp_constraint_state_t *)calloc(
+        MIXED_ISLAND_OBJECT_COUNT, sizeof(*scene->constraints));
+    if (!scene->environment || !scene->objects || !scene->constraints) {
+        return false;
+    }
+
+    ivp_object_template_t object_template;
+    ivp_object_template_init(&object_template);
+    object_template.type = IVP_OBJECT_BALL;
+    object_template.ball_radius = IVP_REAL(0.25);
+    object_template.mass = IVP_REAL(1.0);
+    object_template.speed_damp_factor = IVP_REAL(0.0);
+    object_template.enable_collision_detection = false;
+    ivp_vec3r_set_zero(&object_template.rot_speed_damp_factor);
+    for (int i = 0; i < MIXED_ISLAND_OBJECT_COUNT; i++) {
+        ivp_vec3r_t position = ivp_vec3r((ivp_real_t)(i % 64) * IVP_REAL(2.0),
+                                         (ivp_real_t)(i / 64) * IVP_REAL(2.0),
+                                         IVP_REAL(0.0));
+        object_template.position = position;
+        ivp_object_t *object = ivp_environment_create_object(
+            scene->environment, &object_template, NULL);
+        scene->objects[i] = object;
+        if (!object) return false;
+        if (i % 3 != 0) {
+            /* every third island rests and freezes */
+            ivp_vec3r_set(&object->physical_core->speed,
+                          (ivp_real_t)(0.25f + 0.001f * (float)i),
+                          IVP_REAL(-0.125), IVP_REAL(0.0625));
+        }
+        if (mixed_island_is_serial(i)) {
+            ivp_constraint_state_t *constraint = &scene->constraints[i];
+            ivp_constraint_init_ball_socket_ws(constraint, NULL, &position,
+                                               object);
+            constraint->force_exceed_action = IVP_CFE_BREAK;
+            constraint->break_force_threshold = IVP_REAL(1.0e9);
+            ivp_controller_handle_t handle =
+                ivp_environment_announce_dependent_controller(
+                    scene->environment, IVP_CP_CONSTRAINTS,
+                    ivp_controller_constraint, constraint,
+                    ivp_constraint_discovery);
+            if (!ivp_controller_handle_is_valid(handle)) return false;
+        }
+    }
+    return true;
+}
+
+static int mixed_island_frozen_count(const mixed_island_scene_t *scene)
+{
+    int frozen = 0;
+    for (int i = 0; i < MIXED_ISLAND_OBJECT_COUNT; i++) {
+        if (!IVP_MTIS_SIMULATED(scene->objects[i]->object_movement_state)) {
+            frozen++;
+        }
+    }
+    return frozen;
+}
+
+static bool mixed_island_scenes_equal(const mixed_island_scene_t *a,
+                                      const mixed_island_scene_t *b)
+{
+    if (ivp_environment_get_time(a->environment) !=
+        ivp_environment_get_time(b->environment)) {
+        return false;
+    }
+    for (int i = 0; i < MIXED_ISLAND_OBJECT_COUNT; i++) {
+        if (!exact_core_state_equal(a->objects[i]->physical_core,
+                                    b->objects[i]->physical_core) ||
+            a->objects[i]->object_movement_state !=
+                b->objects[i]->object_movement_state) {
+            return false;
+        }
+        if (mixed_island_is_serial(i) &&
+            !scalar_bits_equal(&a->constraints[i].accumulated_impulse,
+                               &b->constraints[i].accumulated_impulse,
+                               sizeof(a->constraints[i].accumulated_impulse))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void mixed_island_scene_destroy(mixed_island_scene_t *scene)
+{
+    ivp_environment_destroy(scene->environment);
+    free(scene->constraints);
+    free(scene->objects);
+}
+
+IVP_TEST(mixed_serial_and_freezing_islands_are_bit_exact)
+{
+    mixed_island_scene_t serial;
+    mixed_island_scene_t parallel;
+    bool initialized =
+        mixed_island_scene_init(&serial, 1) &&
+        mixed_island_scene_init(&parallel, INTERNAL_PARALLEL_WORKERS);
+    bool ok = initialized;
+    int mismatch_step = -1;
+    int frozen_midway = 0;
+    for (int step = 0; ok && step < 240; step++) {
+        ivp_environment_simulate_one_psi(serial.environment);
+        ivp_environment_simulate_one_psi(parallel.environment);
+        if (!mixed_island_scenes_equal(&serial, &parallel)) {
+            mismatch_step = step;
+            ok = false;
+        }
+        if (step == 119) frozen_midway = mixed_island_frozen_count(&serial);
+    }
+    int frozen = initialized ? mixed_island_frozen_count(&serial) : 0;
+    ivp_parallel_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+    if (initialized) {
+        ivp_environment_get_parallel_stats(parallel.environment, &stats);
+    }
+    /* Islands froze while others still moved, so the moving list changed
+     * during traversals. */
+    bool coverage_ok = frozen > 0 && frozen < MIXED_ISLAND_OBJECT_COUNT;
+#ifndef IVP_DEBUG_BUILD
+    coverage_ok = coverage_ok && stats.island_dispatches > 0u;
+#endif
+    if (!ok || !coverage_ok) {
+        fprintf(stderr,
+                "mixed islands: initialized=%d mismatch_step=%d "
+                "frozen=%d/%d island_dispatches=%llu\n",
+                initialized, mismatch_step, frozen_midway, frozen,
+                (unsigned long long)stats.island_dispatches);
+    }
+    mixed_island_scene_destroy(&parallel);
+    mixed_island_scene_destroy(&serial);
+    IVP_ASSERT_TRUE(ok && coverage_ok);
+}
+
 IVP_TEST(cost_weighted_constraint_islands_are_bit_exact)
 {
     heavy_island_scene_t serial;
@@ -1391,6 +1543,7 @@ int main(void)
     IVP_REGISTER(environment_reports_parallel_execution_width);
     IVP_REGISTER(broadphase_preserves_candidate_order);
     IVP_REGISTER(core_preparation_is_bit_exact);
+    IVP_REGISTER(mixed_serial_and_freezing_islands_are_bit_exact);
     IVP_REGISTER(independent_constraint_islands_are_bit_exact);
     IVP_REGISTER(cost_weighted_constraint_islands_are_bit_exact);
     IVP_REGISTER(solver_matrix_is_bit_exact);

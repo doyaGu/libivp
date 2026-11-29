@@ -95,7 +95,6 @@ typedef struct ivp_sim_unit {
     bool     union_find_needed_for_sim_unit;
     bool     sim_unit_has_fast_objects;
     bool     sim_unit_just_slowed_down;
-    int      parallel_touched_offset;
     struct ivp_sim_unit *prev_sim_unit;
     struct ivp_sim_unit *next_sim_unit;
     const ivp_allocator_t *allocator;
@@ -114,6 +113,9 @@ typedef struct ivp_sim_units_manager {
     struct ivp_environment *l_environment;
     ivp_sim_unit_t *sim_units_slot0;        /* sim_units_slots[0] (others unused) */
     ivp_sim_unit_t *still_slot;
+    /* Advances whenever either list's links change; lets the parallel
+     * traversal reuse a recorded list order. */
+    uint64_t        list_generation;
 } ivp_sim_units_manager_t;
 
 ivp_sim_unit_t *ivp_sim_unit_new(const ivp_allocator_t *allocator);
@@ -124,6 +126,8 @@ void ivp_sim_units_mgr_add_sim_unit(ivp_sim_units_manager_t *m, ivp_sim_unit_t *
 void ivp_sim_units_mgr_rem_sim_unit(ivp_sim_units_manager_t *m, ivp_sim_unit_t *su);
 void ivp_sim_units_mgr_simulate_sim_units_psi(ivp_sim_units_manager_t *m, ivp_pvec_t *touched_cores);
 void ivp_sim_units_mgr_reset_time(ivp_sim_units_manager_t *m, double offset);
+/* Releases the parallel traversal scratch kept in the environment pipeline. */
+void ivp_sim_units_mgr_free_traversal(struct ivp_environment *env);
 uint64_t ivp_core_stable_order_key(const ivp_core_t *core);
 uint64_t ivp_sim_unit_stable_order_key(const ivp_sim_unit_t *su);
 #if IVP_EDIT_LOCALITY

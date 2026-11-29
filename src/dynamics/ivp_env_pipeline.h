@@ -80,7 +80,14 @@ typedef struct ivp_env_pipeline {
      * pipeline; the per-environment simulation guard prevents overlap. */
     ivp_pvec_t               touched_cores;          /* ivp_core_t* */
     ivp_pvec_t               active_hulls;           /* ivp_hull_mgr_t* */
-    ivp_pvec_t               parallel_sim_units;     /* ivp_sim_unit_t* scratch */
+    /* Parallel sim-unit traversal (ivp_sim_unit.c): the moving list in link
+     * order, valid while sim_unit_order_generation equals the manager's
+     * list_generation; the units in visit order; per-visit scratch. */
+    ivp_pvec_t               sim_unit_order;         /* ivp_sim_unit_t* */
+    uint64_t                 sim_unit_order_generation;
+    ivp_pvec_t               sim_unit_visits;        /* ivp_sim_unit_t* */
+    void                    *sim_unit_visit_info;
+    size_t                   sim_unit_visit_info_capacity;  /* entries */
 
     /* IVP_Standard_Gravity_Controller */
     ivp_sim_ctrl_t           gravity_ctrl;

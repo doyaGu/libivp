@@ -395,6 +395,7 @@ void ivp_sim_units_mgr_init(ivp_sim_units_manager_t *m, struct ivp_environment *
     m->l_environment = env;
     m->sim_units_slot0 = NULL;
     m->still_slot = NULL;
+    m->list_generation = 1u;
 }
 
 static void mgr_add_unit_to_slot(ivp_sim_unit_t *sim_u, ivp_sim_unit_t **slot)
@@ -424,6 +425,7 @@ void ivp_sim_units_mgr_add_sim_unit(ivp_sim_units_manager_t *m, ivp_sim_unit_t *
     su->manager = m;
     ivp_sim_unit_t **slot = (su->sim_unit_movement_type < IVP_MT_NOT_SIM) ? &m->sim_units_slot0 : &m->still_slot;
     mgr_add_unit_to_slot(su, slot);
+    m->list_generation++;
 }
 
 uint64_t ivp_core_stable_order_key(const ivp_core_t *core)
@@ -871,19 +873,23 @@ static ivp_sim_unit_t *mgr_merge_ordered_units(ivp_sim_unit_t *left,
     return head.next_sim_unit;
 }
 
-static ivp_sim_unit_t *mgr_sort_units_by_identity(ivp_sim_unit_t *head)
+static bool mgr_units_sorted_by_identity(const ivp_sim_unit_t *head)
 {
-    if (!head || !head->next_sim_unit) return head;
-    bool already_sorted = true;
-    for (ivp_sim_unit_t *unit = head; unit->next_sim_unit;
+    if (!head) return true;
+    for (const ivp_sim_unit_t *unit = head; unit->next_sim_unit;
          unit = unit->next_sim_unit) {
         if (ivp_sim_unit_stable_order_key(unit) <
             ivp_sim_unit_stable_order_key(unit->next_sim_unit)) {
-            already_sorted = false;
-            break;
+            return false;
         }
     }
-    if (already_sorted) return head;
+    return true;
+}
+
+static ivp_sim_unit_t *mgr_sort_units_by_identity(ivp_sim_unit_t *head)
+{
+    if (!head || !head->next_sim_unit) return head;
+    if (mgr_units_sorted_by_identity(head)) return head;
 
     ivp_sim_unit_t *slow = head;
     ivp_sim_unit_t *fast = head->next_sim_unit;
@@ -901,7 +907,10 @@ static ivp_sim_unit_t *mgr_sort_units_by_identity(ivp_sim_unit_t *head)
 static void mgr_restore_slot_order(ivp_sim_units_manager_t *manager,
                                    ivp_sim_unit_t **slot)
 {
-    *slot = mgr_sort_units_by_identity(*slot);
+    if (!mgr_units_sorted_by_identity(*slot)) {
+        *slot = mgr_sort_units_by_identity(*slot);
+        manager->list_generation++;
+    }
     ivp_sim_unit_t *previous = NULL;
     for (ivp_sim_unit_t *unit = *slot; unit;
          unit = unit->next_sim_unit) {
@@ -925,6 +934,7 @@ void ivp_sim_units_mgr_rem_sim_unit(ivp_sim_units_manager_t *m, ivp_sim_unit_t *
     IVP_ASSERT(su->manager == m);
     ivp_sim_unit_t **slot = (su->sim_unit_movement_type < IVP_MT_NOT_SIM) ? &m->sim_units_slot0 : &m->still_slot;
     mgr_rem_unit_from_slot(su, slot);
+    m->list_generation++;
     su->manager = NULL;
 }
 
@@ -1292,23 +1302,128 @@ static void su_simulate_single_sim_unit_psi(ivp_sim_unit_t *su,
     ivp_env_sim_mem_end(env);
 }
 
-typedef struct su_parallel_context {
-    ivp_pvec_t *sim_units;
-    ivp_pvec_t *touched_cores;
-    ivp_sim_es_t event_sim;
-} su_parallel_context_t;
+/* ── parallel island traversal ─────────────────────────────────────────── */
 
-static void su_parallel_simulate_task(void *opaque, size_t task_index)
+#if defined(__GNUC__) || defined(__clang__)
+#define SU_PREFETCH(address) __builtin_prefetch(address)
+#else
+#define SU_PREFETCH(address) ((void)(address))
+#endif
+
+/* Island tests are taken ahead of the visits in batches only after this many
+ * consecutive parallel islands, and a batch is dispatched only from this
+ * size up. */
+#define IVP_SU_INFO_STREAK 64
+#define IVP_SU_INFO_MIN_BATCH 2048
+
+/* What the reference loop tests on reaching a unit (su_is_parallel_island,
+ * and the core count it would add to touched_cores), plus the unit's first
+ * touched_cores slot within a parallel run. */
+typedef struct su_visit_info {
+    int  core_count;
+    int  touched_offset;
+    bool parallel;
+} su_visit_info_t;
+
+/* The reference loop (su_reference_walk) visits list positions 0..N-4 in
+ * order and then N-1, N-2, N-3, and reads position k+4 only after visiting
+ * k.  order holds the moving list as read, visits the units in visit
+ * order. */
+typedef struct su_traversal {
+    struct ivp_environment *env;
+    ivp_sim_units_manager_t *manager;
+    ivp_pvec_t *order;
+    ivp_pvec_t *visits;
+    su_visit_info_t *info;
+    ivp_sim_es_t *es;
+    ivp_pvec_t *touched_cores;
+} su_traversal_t;
+
+/* IVP_Sim_Units_Manager::simulate_sim_units_psi from units already read:
+ * s_u and the units after it up to the first NULL. */
+static void su_reference_walk(ivp_sim_unit_t *s_u, ivp_sim_unit_t *n0_su,
+                              ivp_sim_unit_t *n1_su, ivp_sim_unit_t *n2_su,
+                              ivp_sim_es_t *es, ivp_pvec_t *touched_cores)
 {
-    su_parallel_context_t *context = (su_parallel_context_t *)opaque;
-    ivp_sim_unit_t *su = (ivp_sim_unit_t *)ivp_pvec_at(
-        context->sim_units, (int)task_index);
-    ivp_sim_es_t event_sim = context->event_sim;
-    (void)su_prepare_single_sim_unit_psi(su, &event_sim, true);
-    int output = su->parallel_touched_offset;
-    for (int i = ivp_pvec_len(&su->sim_unit_cores) - 1; i >= 0; i--) {
-        context->touched_cores->elems[output++] = su_core_at(su, i);
+    if (!s_u) return;
+    if (!n0_su) goto sim_units_1;
+    if (!n1_su) goto sim_units_2;
+    while (n2_su) {
+        su_simulate_single_sim_unit_psi(s_u, es, touched_cores);
+        s_u = n0_su;
+        n0_su = n1_su;
+        n1_su = n2_su;
+        n2_su = n2_su->next_sim_unit;
     }
+    su_simulate_single_sim_unit_psi(n1_su, es, touched_cores);
+sim_units_2:
+    su_simulate_single_sim_unit_psi(n0_su, es, touched_cores);
+sim_units_1:
+    su_simulate_single_sim_unit_psi(s_u, es, touched_cores);
+}
+
+void ivp_sim_units_mgr_free_traversal(struct ivp_environment *env)
+{
+    ivp_env_pipeline_t *pl = env->pl;
+    if (pl->sim_unit_visit_info) {
+        ivp_free(env->allocator, pl->sim_unit_visit_info,
+                 pl->sim_unit_visit_info_capacity * sizeof(su_visit_info_t));
+    }
+    pl->sim_unit_visit_info = NULL;
+    pl->sim_unit_visit_info_capacity = 0u;
+}
+
+static bool su_traversal_reserve_info(su_traversal_t *t, int count)
+{
+    ivp_env_pipeline_t *pl = t->env->pl;
+    const size_t needed = (size_t)count;
+    if (needed > pl->sim_unit_visit_info_capacity) {
+        size_t capacity = pl->sim_unit_visit_info_capacity
+                              ? pl->sim_unit_visit_info_capacity
+                              : 64u;
+        while (capacity < needed) capacity *= 2u;
+        if (capacity > SIZE_MAX / sizeof(su_visit_info_t)) return false;
+        void *info = ivp_realloc(
+            t->env->allocator, pl->sim_unit_visit_info,
+            pl->sim_unit_visit_info_capacity * sizeof(su_visit_info_t),
+            capacity * sizeof(su_visit_info_t));
+        if (!info) return false;
+        pl->sim_unit_visit_info = info;
+        pl->sim_unit_visit_info_capacity = capacity;
+    }
+    t->info = (su_visit_info_t *)pl->sim_unit_visit_info;
+    return true;
+}
+
+static bool su_traversal_read_from(su_traversal_t *t, ivp_sim_unit_t *unit)
+{
+    for (; unit; unit = unit->next_sim_unit) {
+        if (ivp_pvec_add(t->order, unit) < 0) return false;
+    }
+    return true;
+}
+
+/* Lays out visits[first..] from order; visits before first keep their
+ * positions because they precede the last three. */
+static bool su_traversal_lay_out(su_traversal_t *t, int first)
+{
+    const int count = ivp_pvec_len(t->order);
+    if (!ivp_pvec_reserve(t->visits, count) ||
+        !su_traversal_reserve_info(t, count)) {
+        return false;
+    }
+    const int ordered = count > 3 ? count - 3 : 0;
+    for (int i = first; i < count; i++) {
+        const int position = i < ordered ? i : (count - 1) - (i - ordered);
+        t->visits->elems[i] = t->order->elems[position];
+    }
+    t->visits->n = count;
+    return true;
+}
+
+static inline ivp_sim_unit_t *su_visit_at(const su_traversal_t *t, int i)
+{
+    return (ivp_sim_unit_t *)t->visits->elems[i];
 }
 
 /* These islands run no application callback, allocate no environment scratch,
@@ -1328,26 +1443,87 @@ static bool su_is_parallel_island(const ivp_sim_unit_t *su)
     return true;
 }
 
-static bool su_try_parallel_island_run(struct ivp_environment *env,
-                                       ivp_pvec_t *units,
-                                       ivp_sim_es_t *es,
-                                       ivp_pvec_t *touched_cores)
+static void su_take_visit_info(const su_traversal_t *t, int index)
 {
-    const int unit_count = ivp_pvec_len(units);
+    const ivp_sim_unit_t *su = su_visit_at(t, index);
+    t->info[index].parallel = su_is_parallel_island(su);
+    t->info[index].core_count = ivp_pvec_len(&su->sim_unit_cores);
+}
+
+typedef struct su_info_context {
+    const su_traversal_t *traversal;
+    int first;
+} su_info_context_t;
+
+static void su_visit_info_task(void *opaque, size_t task_index)
+{
+    const su_info_context_t *context = (const su_info_context_t *)opaque;
+    su_take_visit_info(context->traversal,
+                       context->first + (int)task_index);
+}
+
+/* Takes the visit info from first on and returns the end of the valid
+ * range.  Nothing but parallel islands, which change no shared state until
+ * their run is flushed, may lie between taking a unit's info and visiting
+ * it; serial work invalidates the rest (su_traverse_parallel_islands). */
+static int su_take_visit_infos(const su_traversal_t *t, int first,
+                               int count, int streak)
+{
+    if (streak < IVP_SU_INFO_STREAK) {
+        su_take_visit_info(t, first);
+        return first + 1;
+    }
+    int batch = streak < IVP_SU_INFO_MIN_BATCH / 2
+                    ? IVP_SU_INFO_MIN_BATCH
+                    : streak > INT_MAX / 2 ? INT_MAX : 2 * streak;
+    if (batch > count - first) batch = count - first;
+    su_info_context_t context = {t, first};
+    if (!ivp_env_parallel_for(t->env, IVP_PARALLEL_WORK_ISLAND,
+                              (size_t)batch, IVP_SU_INFO_MIN_BATCH,
+                              su_visit_info_task, &context)) {
+        for (int i = first; i < first + batch; i++) {
+            su_take_visit_info(t, i);
+        }
+    }
+    return first + batch;
+}
+
+typedef struct su_run_context {
+    const su_traversal_t *traversal;
+    int first;
+    ivp_sim_es_t event_sim;
+} su_run_context_t;
+
+static void su_run_prepare_task(void *opaque, size_t task_index)
+{
+    const su_run_context_t *context = (const su_run_context_t *)opaque;
+    const su_traversal_t *t = context->traversal;
+    const int index = context->first + (int)task_index;
+    ivp_sim_unit_t *su = su_visit_at(t, index);
+    ivp_sim_es_t event_sim = context->event_sim;
+    (void)su_prepare_single_sim_unit_psi(su, &event_sim, true);
+    int output = t->info[index].touched_offset;
+    for (int i = ivp_pvec_len(&su->sim_unit_cores) - 1; i >= 0; i--) {
+        t->touched_cores->elems[output++] = su_core_at(su, i);
+    }
+}
+
+static bool su_try_parallel_run(const su_traversal_t *t, int first,
+                                int count)
+{
     const size_t minimum_tasks = IVP_SU_PARALLEL_MIN_ISLANDS;
-    if ((size_t)unit_count < minimum_tasks) return false;
+    if ((size_t)count < minimum_tasks) return false;
 
     /* A few connected islands can contain much more work than hundreds of
      * one-core islands.  Below the conservative count-only threshold, use
      * the core references traversed by the preparation/controller loops as
      * a deterministic, topology-only cost estimate. */
-    if ((size_t)unit_count < IVP_SU_PARALLEL_LIGHT_ISLANDS) {
+    if ((size_t)count < IVP_SU_PARALLEL_LIGHT_ISLANDS) {
         size_t work_units = 0u;
         for (int i = 0;
-             i < unit_count && work_units < IVP_SU_PARALLEL_MIN_WORK_UNITS;
+             i < count && work_units < IVP_SU_PARALLEL_MIN_WORK_UNITS;
              i++) {
-            ivp_sim_unit_t *su =
-                (ivp_sim_unit_t *)ivp_pvec_at(units, i);
+            ivp_sim_unit_t *su = su_visit_at(t, first + i);
             size_t core_count =
                 (size_t)ivp_pvec_len(&su->sim_unit_cores);
             size_t remaining = IVP_SU_PARALLEL_MIN_WORK_UNITS - work_units;
@@ -1368,23 +1544,23 @@ static bool su_try_parallel_island_run(struct ivp_environment *env,
         if (work_units < IVP_SU_PARALLEL_MIN_WORK_UNITS) return false;
     }
 
+    ivp_pvec_t *touched_cores = t->touched_cores;
     int touched_count = ivp_pvec_len(touched_cores);
-    for (int i = 0; i < unit_count; i++) {
-        ivp_sim_unit_t *su = (ivp_sim_unit_t *)ivp_pvec_at(units, i);
-        int core_count = ivp_pvec_len(&su->sim_unit_cores);
+    for (int i = first; i < first + count; i++) {
+        int core_count = t->info[i].core_count;
         if (core_count > INT_MAX - touched_count) return false;
-        su->parallel_touched_offset = touched_count;
+        t->info[i].touched_offset = touched_count;
         touched_count += core_count;
     }
     if (!ivp_pvec_reserve(touched_cores, touched_count)) return false;
 
-    su_parallel_context_t context;
-    context.sim_units = units;
-    context.touched_cores = touched_cores;
-    context.event_sim = *es;
-    if (!ivp_env_parallel_for(env, IVP_PARALLEL_WORK_ISLAND,
-                              (size_t)unit_count, minimum_tasks,
-                              su_parallel_simulate_task, &context)) {
+    su_run_context_t context;
+    context.traversal = t;
+    context.first = first;
+    context.event_sim = *t->es;
+    if (!ivp_env_parallel_for(t->env, IVP_PARALLEL_WORK_ISLAND,
+                              (size_t)count, minimum_tasks,
+                              su_run_prepare_task, &context)) {
         return false;
     }
     touched_cores->n = touched_count;
@@ -1392,59 +1568,40 @@ static bool su_try_parallel_island_run(struct ivp_environment *env,
     /* The movement-check clock, freezing and splitting mutate environment
      * state or manager lists, so this commit stays on the PSI thread in the
      * original island order.  Safe controllers do not consume the
-     * environment RNG, and fast units leave the clock untouched. */
-    for (int i = 0; i < unit_count; i++) {
-        ivp_sim_unit_t *su = (ivp_sim_unit_t *)ivp_pvec_at(units, i);
+     * environment RNG, and fast units leave the clock untouched.  The units
+     * were last written by the workers; fetch them ahead. */
+    for (int i = first; i < first + count; i++) {
+        if (i + 8 < first + count) SU_PREFETCH(su_visit_at(t, i + 8));
+        ivp_sim_unit_t *su = su_visit_at(t, i);
         const bool check_movement_state =
             !su->sim_unit_has_fast_objects &&
-            ivp_env_must_perform_movement_check(env, su);
-        if (check_movement_state && su_calc_movement_state_only(su, env)) {
-            su_freeze_sim_unit(su, env);
+            ivp_env_must_perform_movement_check(t->env, su);
+        if (check_movement_state && su_calc_movement_state_only(su, t->env)) {
+            su_freeze_sim_unit(su, t->env);
         }
         if (su->union_find_needed_for_sim_unit) {
-            ivp_env_sim_mem_begin(env);
+            ivp_env_sim_mem_begin(t->env);
             ivp_sim_unit_do_sim_unit_union_find(su);
-            ivp_env_sim_mem_end(env);
+            ivp_env_sim_mem_end(t->env);
         }
     }
     return true;
 }
 
-static void su_flush_parallel_island_run(struct ivp_environment *env,
-                                         ivp_pvec_t *units,
-                                         ivp_sim_es_t *es,
-                                         ivp_pvec_t *touched_cores)
+static void su_flush_run(const su_traversal_t *t, int first, int count)
 {
-    if (!su_try_parallel_island_run(env, units, es, touched_cores)) {
-        for (int i = 0; i < ivp_pvec_len(units); i++) {
-            su_simulate_single_sim_unit_psi(
-                (ivp_sim_unit_t *)ivp_pvec_at(units, i), es,
-                touched_cores);
-        }
+    if (count == 0 || su_try_parallel_run(t, first, count)) return;
+    for (int i = first; i < first + count; i++) {
+        su_simulate_single_sim_unit_psi(su_visit_at(t, i), t->es,
+                                        t->touched_cores);
     }
-    ivp_pvec_remove_all(units);
 }
 
-static void su_simulate_ordered_island(struct ivp_environment *env,
-                                       ivp_sim_unit_t *su,
-                                       ivp_pvec_t *units,
-                                       ivp_sim_es_t *es,
-                                       ivp_pvec_t *touched_cores)
-{
-    if (su_is_parallel_island(su)) {
-        if (ivp_pvec_add(units, su) >= 0) return;
-
-        /* Reusing the released capacity can still succeed after growing a
-         * long run failed.  If the scratch vector itself cannot allocate,
-         * preserve progress with the reference serial path. */
-        su_flush_parallel_island_run(env, units, es, touched_cores);
-        if (ivp_pvec_add(units, su) >= 0) return;
-    } else {
-        su_flush_parallel_island_run(env, units, es, touched_cores);
-    }
-    su_simulate_single_sim_unit_psi(su, es, touched_cores);
-}
-
+/* Runs the reference loop's visits, gathering consecutive parallel islands
+ * into runs that prepare on the workers and commit in visit order.  The
+ * moving list is read ahead of the visits (from the recorded order while no
+ * link has changed since); after serial work that changed a link, the rest
+ * is read again from where the reference loop would read next. */
 static bool su_simulate_segmented_parallel_islands(
     ivp_sim_units_manager_t *sman, ivp_sim_es_t *es,
     ivp_pvec_t *touched_cores)
@@ -1452,36 +1609,60 @@ static bool su_simulate_segmented_parallel_islands(
     struct ivp_environment *env = sman->l_environment;
     if (ivp_env_parallel_worker_count(env) < 2) return false;
 
-    ivp_pvec_t *units = &env->pl->parallel_sim_units;
-    ivp_pvec_remove_all(units);
-    ivp_sim_unit_t *s_u = sman->sim_units_slot0;
-    if (!s_u) return true;
-    ivp_sim_unit_t *n0_su = s_u->next_sim_unit;
-    if (!n0_su) {
-        su_simulate_ordered_island(env, s_u, units, es, touched_cores);
-        goto finish;
+    ivp_env_pipeline_t *pl = env->pl;
+    su_traversal_t t;
+    t.env = env;
+    t.manager = sman;
+    t.order = &pl->sim_unit_order;
+    t.visits = &pl->sim_unit_visits;
+    t.info = NULL;
+    t.es = es;
+    t.touched_cores = touched_cores;
+    if (pl->sim_unit_order_generation != sman->list_generation) {
+        ivp_pvec_remove_all(t.order);
+        pl->sim_unit_order_generation = 0u;
+        if (!su_traversal_read_from(&t, sman->sim_units_slot0)) return false;
+        pl->sim_unit_order_generation = sman->list_generation;
     }
-    ivp_sim_unit_t *n1_su = n0_su->next_sim_unit;
-    if (!n1_su) {
-        su_simulate_ordered_island(env, n0_su, units, es,
-                                   touched_cores);
-        su_simulate_ordered_island(env, s_u, units, es, touched_cores);
-        goto finish;
-    }
-    ivp_sim_unit_t *n2_su = n1_su->next_sim_unit;
-    while (n2_su) {
-        su_simulate_ordered_island(env, s_u, units, es, touched_cores);
-        s_u = n0_su;
-        n0_su = n1_su;
-        n1_su = n2_su;
-        n2_su = n2_su->next_sim_unit;
-    }
-    su_simulate_ordered_island(env, n1_su, units, es, touched_cores);
-    su_simulate_ordered_island(env, n0_su, units, es, touched_cores);
-    su_simulate_ordered_island(env, s_u, units, es, touched_cores);
+    if (!su_traversal_lay_out(&t, 0)) return false;
 
-finish:
-    su_flush_parallel_island_run(env, units, es, touched_cores);
+    uint64_t generation = sman->list_generation;
+    int count = ivp_pvec_len(t.visits);
+    int info_end = 0, run_first = 0, run_count = 0, streak = 0;
+    for (int i = 0; i < count; i++) {
+        if (i >= info_end) info_end = su_take_visit_infos(&t, i, count, streak);
+        if (t.info[i].parallel) {
+            if (run_count == 0) run_first = i;
+            run_count++;
+            streak++;
+            continue;
+        }
+        su_flush_run(&t, run_first, run_count);
+        run_count = 0;
+        su_simulate_single_sim_unit_psi(su_visit_at(&t, i), es,
+                                        touched_cores);
+        streak = 0;
+        info_end = i + 1;
+        if (sman->list_generation == generation) continue;
+
+        /* The recorded order no longer matches the links. */
+        pl->sim_unit_order_generation = 0u;
+        generation = sman->list_generation;
+        if (i > count - 4) continue;   /* the last three: nothing left to read */
+        ivp_sim_unit_t *last_read =
+            (ivp_sim_unit_t *)t.order->elems[i + 3];
+        t.order->n = i + 4;
+        if (!su_traversal_read_from(&t, last_read->next_sim_unit) ||
+            !su_traversal_lay_out(&t, i + 1)) {
+            su_reference_walk((ivp_sim_unit_t *)t.order->elems[i + 1],
+                              (ivp_sim_unit_t *)t.order->elems[i + 2],
+                              last_read, last_read->next_sim_unit, es,
+                              touched_cores);
+            return true;
+        }
+        count = ivp_pvec_len(t.visits);
+    }
+    su_flush_run(&t, run_first, run_count);
     return true;
 }
 
@@ -1490,33 +1671,16 @@ void ivp_sim_units_mgr_simulate_sim_units_psi(ivp_sim_units_manager_t *sman, ivp
     mgr_restore_unit_ordering(sman);
     ivp_sim_es_t es;
     ivp_sim_es_init(&es, sman->l_environment);
-    ivp_sim_unit_t *s_u, *n0_su, *n1_su, *n2_su;
-    if (su_simulate_segmented_parallel_islands(sman, &es, touched_cores)) {
-        goto sim_units_0;
-    }
-    s_u = sman->sim_units_slot0;
-    if (!s_u) goto sim_units_0;
-    n0_su = s_u->next_sim_unit;
-    if (!n0_su) goto sim_units_1;
-    n1_su = n0_su->next_sim_unit;
-    if (!n1_su) goto sim_units_2;
-    n2_su = n1_su->next_sim_unit;
-    while (n2_su) {
-        su_simulate_single_sim_unit_psi(s_u, &es, touched_cores);
-        s_u = n0_su;
-        n0_su = n1_su;
-        n1_su = n2_su;
-        n2_su = n2_su->next_sim_unit;
-    }
-    su_simulate_single_sim_unit_psi(n1_su, &es, touched_cores);
-sim_units_2:
-    su_simulate_single_sim_unit_psi(n0_su, &es, touched_cores);
-sim_units_1:
-    su_simulate_single_sim_unit_psi(s_u, &es, touched_cores);
-sim_units_0:
     /* each unit splits at the end of its own step (retail); no deferred
      * scan of the unit lists */
-    return;
+    if (su_simulate_segmented_parallel_islands(sman, &es, touched_cores)) {
+        return;
+    }
+    ivp_sim_unit_t *s_u = sman->sim_units_slot0;
+    ivp_sim_unit_t *n0_su = s_u ? s_u->next_sim_unit : NULL;
+    ivp_sim_unit_t *n1_su = n0_su ? n0_su->next_sim_unit : NULL;
+    ivp_sim_unit_t *n2_su = n1_su ? n1_su->next_sim_unit : NULL;
+    su_reference_walk(s_u, n0_su, n1_su, n2_su, &es, touched_cores);
 }
 
 static void su_reset_time(ivp_sim_unit_t *su, double offset)
