@@ -27,4 +27,13 @@ bool ivp_worker_group_dispatch(ivp_worker_group_t *group,
                                bool caller_participates,
                                ivp_worker_group_fn fn, void *context);
 
+/* Run fn on the caller's lane at once; a background lane runs it too only if
+ * it wakes and adopts the caller's floating-point state while the caller is
+ * still inside fn.  fn must therefore complete the job no matter how many
+ * lanes join, e.g. by claiming shared work.  Blocks until every lane that
+ * joined has returned.  Returns false without invoking fn if the caller's
+ * floating-point state cannot be captured or the group is busy. */
+bool ivp_worker_group_dispatch_elastic(ivp_worker_group_t *group,
+                                       ivp_worker_group_fn fn, void *context);
+
 #endif /* IVP_WORKER_GROUP_H */

@@ -40,6 +40,11 @@ struct ivp_worker_group {
     atomic_bool setup_failed;
     int done_count;
 
+    /* Elastic generations (ivp_worker_group_dispatch_elastic): the high bit
+     * marks the job open for joining, the low bits count joined lanes. */
+    bool elastic;
+    atomic_uint elastic_state;
+
     ivp_worker_group_fn function;
     void *context;
     fenv_t floating_point_environment;
@@ -116,6 +121,40 @@ static void group_broadcast(ivp_worker_cond_t *condition)
 static void group_yield(void) { (void)sched_yield(); }
 #endif
 
+#define GROUP_ELASTIC_OPEN 0x80000000u
+
+/* Join the open elastic job, if any.  A lane that wakes after the caller has
+ * closed the job reads nothing from it: the caller may already have returned
+ * and published a later job.  Joining pins the job fields until this lane
+ * leaves, because the caller waits for the joined count to reach zero. */
+static void group_run_elastic_lane(ivp_worker_group_t *group,
+                                   ivp_worker_lane_t *lane)
+{
+    unsigned int state = atomic_load_explicit(&group->elastic_state,
+                                              memory_order_acquire);
+    do {
+        if (!(state & GROUP_ELASTIC_OPEN)) return;
+    } while (!atomic_compare_exchange_weak_explicit(
+        &group->elastic_state, &state, state + 1u, memory_order_acq_rel,
+        memory_order_acquire));
+
+    const fenv_t floating_point_environment =
+        group->floating_point_environment;
+    /* A lane that cannot adopt the caller's environment claims no work; the
+     * lanes that did, including the caller's, run every task. */
+    if (group->runtime->floating_point_apply(group->runtime->context,
+                                             &floating_point_environment)) {
+        group->function(group->context, lane->index);
+    }
+    if (atomic_fetch_sub_explicit(&group->elastic_state, 1u,
+                                  memory_order_acq_rel) == 1u) {
+        /* Last joined lane of a closed job: the caller may be waiting. */
+        group_lock(group);
+        group_broadcast(&group->state_changed);
+        group_unlock(group);
+    }
+}
+
 static void group_worker_loop(ivp_worker_lane_t *lane)
 {
     ivp_worker_group_t *group = lane->group;
@@ -128,6 +167,13 @@ static void group_worker_loop(ivp_worker_lane_t *lane)
         }
         if (group->stopping) break;
         observed_generation = group->generation;
+
+        if (group->elastic) {
+            group_unlock(group);
+            group_run_elastic_lane(group, lane);
+            group_lock(group);
+            continue;
+        }
 
         ivp_worker_group_fn function = group->function;
         void *context = group->context;
@@ -207,6 +253,7 @@ ivp_worker_group_t *ivp_worker_group_create(
     group->thread_count = background_thread_count;
     atomic_init(&group->setup_ready_count, 0);
     atomic_init(&group->setup_failed, false);
+    atomic_init(&group->elastic_state, 0u);
 
     if (background_thread_count > 0) {
         group->threads = (ivp_worker_thread_t *)ivp_alloc(
@@ -307,6 +354,7 @@ bool ivp_worker_group_dispatch(ivp_worker_group_t *group,
 
     group->function = function;
     group->context = context;
+    group->elastic = false;
     atomic_store_explicit(&group->setup_ready_count, 0,
                           memory_order_relaxed);
     atomic_store_explicit(&group->setup_failed, false,
@@ -340,4 +388,71 @@ bool ivp_worker_group_dispatch(ivp_worker_group_t *group,
     group_broadcast(&group->state_changed);
     group_unlock(group);
     return setup_ok;
+}
+
+bool ivp_worker_group_dispatch_elastic(ivp_worker_group_t *group,
+                                       ivp_worker_group_fn function,
+                                       void *context)
+{
+    if (!group || !function) return false;
+    group_lock(group);
+    if (group->running || group->stopping) {
+        group_unlock(group);
+        return false;
+    }
+    if (group->thread_count > 0 &&
+        !group->runtime->floating_point_capture(
+            group->runtime->context,
+            &group->floating_point_environment)) {
+        group_unlock(group);
+        return false;
+    }
+
+    group->function = function;
+    group->context = context;
+    group->elastic = true;
+    group->running = true;
+    if (group->thread_count > 0) {
+        /* The fields above are published by this release store; a lane
+         * reads them only after joining through elastic_state. */
+        atomic_store_explicit(&group->elastic_state, GROUP_ELASTIC_OPEN,
+                              memory_order_release);
+        group->generation++;
+        group_broadcast(&group->work_ready);
+    }
+    group_unlock(group);
+
+    /* Start at once instead of waiting for sleeping lanes to wake. */
+    function(context, group->thread_count);
+
+    if (group->thread_count > 0) {
+        unsigned int joined = atomic_fetch_and_explicit(
+                                  &group->elastic_state, ~GROUP_ELASTIC_OPEN,
+                                  memory_order_acq_rel) &
+                              ~GROUP_ELASTIC_OPEN;
+        if (joined != 0u) {
+            /* Joined lanes are mid-chunk; they usually finish within a
+             * chunk's time, so spin briefly before sleeping. */
+            unsigned int spins = 0;
+            while (atomic_load_explicit(&group->elastic_state,
+                                        memory_order_acquire) != 0u &&
+                   ++spins < 4096u) {
+                if ((spins & 63u) == 0u) group_yield();
+            }
+            group_lock(group);
+            while (atomic_load_explicit(&group->elastic_state,
+                                        memory_order_acquire) != 0u) {
+                group_wait(&group->state_changed, group);
+            }
+            group_unlock(group);
+        }
+    }
+
+    group_lock(group);
+    group->running = false;
+    group->function = NULL;
+    group->context = NULL;
+    group_broadcast(&group->state_changed);
+    group_unlock(group);
+    return true;
 }
