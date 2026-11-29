@@ -179,9 +179,9 @@ IVP_TEST(task_pool_rejects_reentry_without_corrupting_active_job)
     IVP_ASSERT_TRUE(ok);
 }
 
-IVP_TEST(task_pool_setup_failures_run_no_tasks)
+IVP_TEST(task_pool_capture_failure_runs_no_tasks)
 {
-    enum { TASK_COUNT = 37, APPLY_FAILURE_ROUNDS = 8 };
+    enum { TASK_COUNT = 37 };
     ivp_test_worker_runtime_t runtime;
     ivp_test_worker_runtime_init(&runtime, NULL);
     ivp_task_pool_t *pool = ivp_task_pool_create_with_runtime(
@@ -196,20 +196,11 @@ IVP_TEST(task_pool_setup_failures_run_no_tasks)
                  pool, TASK_COUNT, task_count_call, &probe) &&
              atomic_load_explicit(&probe.calls, memory_order_relaxed) == 0;
     }
-    for (int round = 0; ok && round < APPLY_FAILURE_ROUNDS; round++) {
-        int expected_calls = round * TASK_COUNT;
-        ivp_test_worker_runtime_fail_next_apply(&runtime);
-        ok = !ivp_task_pool_parallel_for(
+    if (ok) {
+        ok = ivp_task_pool_parallel_for(
                  pool, TASK_COUNT, task_count_call, &probe) &&
              atomic_load_explicit(&probe.calls, memory_order_relaxed) ==
-                 expected_calls;
-        if (ok) {
-            ok = ivp_task_pool_parallel_for(
-                     pool, TASK_COUNT, task_count_call, &probe) &&
-                 atomic_load_explicit(&probe.calls,
-                                      memory_order_relaxed) ==
-                     expected_calls + TASK_COUNT;
-        }
+                 TASK_COUNT;
     }
 
     ivp_task_pool_destroy(pool);
@@ -217,6 +208,83 @@ IVP_TEST(task_pool_setup_failures_run_no_tasks)
          atomic_load_explicit(&runtime.thread_join_calls,
                               memory_order_relaxed) ==
              INTERNAL_PARALLEL_WORKERS - 1;
+    IVP_ASSERT_TRUE(ok);
+}
+
+enum { APPLY_FAILURE_TASKS = INTERNAL_PARALLEL_WORKERS * 4 };
+
+typedef struct task_apply_failure_probe {
+    atomic_int expected_mode;
+    atomic_int entered;
+    atomic_int mismatches;
+    atomic_int hits[APPLY_FAILURE_TASKS];
+} task_apply_failure_probe_t;
+
+/* Holds each task until a second lane has entered, so background lanes join
+ * (and consume the injected apply failure) instead of the caller finishing
+ * the job alone. */
+static void task_apply_failure_once(void *opaque, size_t task_index)
+{
+    task_apply_failure_probe_t *probe = (task_apply_failure_probe_t *)opaque;
+    if (fegetround() != atomic_load_explicit(&probe->expected_mode,
+                                             memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&probe->mismatches, 1,
+                                  memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(&probe->hits[task_index], 1,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&probe->entered, 1, memory_order_acq_rel);
+    for (int spin = 0; spin < 100000; spin++) {
+        if (atomic_load_explicit(&probe->entered, memory_order_acquire) >= 2)
+            break;
+        internal_parallel_yield();
+    }
+}
+
+IVP_TEST(task_pool_apply_failure_skips_only_that_lane)
+{
+    enum { APPLY_FAILURE_ROUNDS = 8 };
+    fenv_t saved_environment;
+    bool environment_saved = fegetenv(&saved_environment) == 0;
+    ivp_test_worker_runtime_t runtime;
+    ivp_test_worker_runtime_init(&runtime, NULL);
+    ivp_task_pool_t *pool = ivp_task_pool_create_with_runtime(
+        INTERNAL_PARALLEL_WORKERS, NULL, &runtime.runtime);
+    task_apply_failure_probe_t probe;
+    atomic_init(&probe.expected_mode, FE_TONEAREST);
+    atomic_init(&probe.entered, 0);
+    atomic_init(&probe.mismatches, 0);
+    bool ok = environment_saved && pool != NULL;
+
+    for (int round = 0; ok && round < APPLY_FAILURE_ROUNDS; round++) {
+        /* Alternate modes so a lane that kept the previous round's
+         * environment would be caught running a task. */
+        int mode = (round & 1) ? FE_UPWARD : FE_DOWNWARD;
+        if (fesetround(mode) != 0) { ok = false; break; }
+        atomic_store_explicit(&probe.expected_mode, mode,
+                              memory_order_relaxed);
+        atomic_store_explicit(&probe.entered, 0, memory_order_relaxed);
+        for (int i = 0; i < APPLY_FAILURE_TASKS; i++) {
+            atomic_store_explicit(&probe.hits[i], 0, memory_order_relaxed);
+        }
+        int failing_apply = atomic_load_explicit(
+                                &runtime.floating_point_apply_calls,
+                                memory_order_relaxed) + 1;
+        ivp_test_worker_runtime_fail_next_apply(&runtime);
+        ok = ivp_task_pool_parallel_for(pool, APPLY_FAILURE_TASKS,
+                                        task_apply_failure_once, &probe) &&
+             atomic_load_explicit(&runtime.floating_point_apply_calls,
+                                  memory_order_relaxed) >= failing_apply;
+        for (int i = 0; ok && i < APPLY_FAILURE_TASKS; i++) {
+            ok = atomic_load_explicit(&probe.hits[i],
+                                      memory_order_relaxed) == 1;
+        }
+    }
+    ok = ok && atomic_load_explicit(&probe.mismatches,
+                                    memory_order_relaxed) == 0;
+
+    if (environment_saved && fesetenv(&saved_environment) != 0) ok = false;
+    ivp_task_pool_destroy(pool);
     IVP_ASSERT_TRUE(ok);
 }
 
@@ -1315,7 +1383,8 @@ int main(void)
     IVP_REGISTER(task_pool_runs_concurrently);
     IVP_REGISTER(task_pool_cleans_partial_thread_start);
     IVP_REGISTER(task_pool_rejects_reentry_without_corrupting_active_job);
-    IVP_REGISTER(task_pool_setup_failures_run_no_tasks);
+    IVP_REGISTER(task_pool_capture_failure_runs_no_tasks);
+    IVP_REGISTER(task_pool_apply_failure_skips_only_that_lane);
     IVP_REGISTER(task_pool_claims_every_task_exactly_once);
     IVP_REGISTER(task_pool_propagates_dispatch_fenv);
     IVP_REGISTER(environment_serial_worker_values_normalize);

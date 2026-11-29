@@ -117,6 +117,8 @@ bool ivp_task_pool_parallel_for(ivp_task_pool_t *pool, size_t task_count,
     };
     if (job.task_grain == 0u) job.task_grain = 1u;
     atomic_init(&job.next_task, 0u);
-    return ivp_worker_group_dispatch(
-        pool->workers, true, task_worker_run, &job);
+    /* Every lane claims chunks until none remain, so the caller's lane alone
+     * completes the job: it never waits for sleeping lanes to wake. */
+    return ivp_worker_group_dispatch_elastic(
+        pool->workers, task_worker_run, &job);
 }
