@@ -358,6 +358,65 @@ size_t ivp_memory_region_failures(const ivp_memory_region_t *region)
 
 /* ── checkpoints ─────────────────────────────────────────────────────── */
 
+/* Compare differences rather than forming end pointers past a reservation. */
+static bool ranges_overlap(const void *a, size_t na, const void *b, size_t nb)
+{
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return x < y ? y - x < na : x - y < nb;
+}
+
+ivp_result_t ivp_memory_region_export(const ivp_memory_region_t *region,
+                                      void *buffer, size_t capacity,
+                                      ivp_memory_image_info_t *info)
+{
+    if (!region || !buffer || !info) return IVP_ERR_INVALID_ARG;
+    size_t used = region_state(region)->top;
+    if (capacity < used) return IVP_ERR_CAPACITY_EXCEEDED;
+    if (ranges_overlap(buffer, used, region->base, region->capacity) ||
+        ranges_overlap(info, sizeof(*info), region->base, region->capacity) ||
+        ranges_overlap(buffer, used, info, sizeof(*info))) {
+        return IVP_ERR_INVALID_ARG;
+    }
+    region_copy_out(buffer, region->base, used);
+    *info = (ivp_memory_image_info_t){region->id, used};
+    return IVP_OK;
+}
+
+ivp_result_t ivp_memory_region_validate_image(const ivp_memory_region_t *region,
+                                             ivp_memory_image_info_t info,
+                                             const void *bytes, size_t size)
+{
+    if (!region || !bytes || info.region_id != region->id || info.size != size ||
+        size < region_round(sizeof(region_state_t), REGION_ALIGN) ||
+        size % REGION_ALIGN != 0 || size > region->committed ||
+        ranges_overlap(bytes, size, region->base, region->capacity)) {
+        return IVP_ERR_INVALID_ARG;
+    }
+    size_t top;
+    memcpy(&top, (const unsigned char *)bytes + offsetof(region_state_t, top), sizeof(top));
+    return top == size ? IVP_OK : IVP_ERR_INVALID_ARG;
+}
+
+static void region_write_image(ivp_memory_region_t *region, const void *bytes, size_t size)
+{
+#ifdef IVP_REGION_ASAN
+    /* A sibling image can reach above the current top. Old guards no
+     * longer describe the recovered arena layout. */
+    size_t top = region_state(region)->top;
+    ASAN_UNPOISON_MEMORY_REGION(region->base, top > size ? top : size);
+#endif
+    memcpy(region->base, bytes, size);
+}
+
+ivp_result_t ivp_memory_region_import(ivp_memory_region_t *region,
+                                      ivp_memory_image_info_t info,
+                                      const void *bytes, size_t size)
+{
+    ivp_result_t result = ivp_memory_region_validate_image(region, info, bytes, size);
+    if (result == IVP_OK) region_write_image(region, bytes, size);
+    return result;
+}
+
 ivp_memory_checkpoint_t *ivp_memory_region_checkpoint(
     ivp_memory_region_t *region, const ivp_allocator_t *storage,
     ivp_result_t *result)
@@ -396,16 +455,7 @@ ivp_result_t ivp_memory_region_restore(ivp_memory_region_t *region,
         checkpoint->region_id != region->id) {
         return IVP_ERR_INVALID_ARG;
     }
-#ifdef IVP_REGION_ASAN
-    /* poisoning lives outside the region and does not go back with it: the
-     * bytes in use may hold different blocks now, so clear it */
-    size_t top = region_state(region)->top;
-    ASAN_UNPOISON_MEMORY_REGION(region->base,
-                                top > checkpoint->size ? top : checkpoint->size);
-#endif
-    /* the region was at least this large when the checkpoint was taken,
-     * and committed pages are never given back */
-    memcpy(region->base, checkpoint->bytes, checkpoint->size);
+    region_write_image(region, checkpoint->bytes, checkpoint->size);
     return IVP_OK;
 }
 

@@ -3,6 +3,18 @@
 #include "ivp_test.h"
 
 #include <ivp/base/ivp_memory_region.h>
+#include <ivp/base/ivp_arena.h>
+#include <stdlib.h>
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MR_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(MR_ASAN)
+#include <sanitizer/asan_interface.h>
+#define MR_IS_POISONED(p) (__asan_address_is_poisoned(p) != 0)
+#endif
 
 #include <stdint.h>
 #include <string.h>
@@ -220,6 +232,105 @@ IVP_TEST(a_new_region_refuses_an_old_regions_checkpoint)
     }
 }
 
+IVP_TEST(external_images_restore_both_smaller_and_larger_siblings)
+{
+    ivp_memory_region_t *r = ivp_memory_region_create(2u << 20, NULL);
+    IVP_ASSERT_TRUE(r != NULL);
+    const ivp_allocator_t *a = ivp_memory_region_allocator(r);
+    unsigned char *value = ivp_alloc(a, 16);
+    IVP_ASSERT_TRUE(value != NULL);
+    *value = 42;
+    size_t small_size = ivp_memory_region_used(r);
+    /* Codecs can decode into storage at an unaligned offset. */
+    unsigned char *small = malloc(small_size + 1);
+    ivp_memory_image_info_t small_info, large_info;
+    IVP_ASSERT_TRUE(small != NULL);
+    IVP_ASSERT_EQ(ivp_memory_region_export(r, small + 1, small_size, &small_info), IVP_OK);
+    ivp_arena_t *arena = ivp_arena_create(a);
+    IVP_ASSERT_TRUE(arena != NULL);
+    /* Force a fresh block so the result is the first byte after its guard. */
+    unsigned char *scratch = ivp_arena_alloc(arena, IVP_ARENA_BLOCK_SIZE);
+    IVP_ASSERT_TRUE(scratch != NULL);
+    size_t large_size = ivp_memory_region_used(r);
+    unsigned char *large = malloc(large_size);
+    IVP_ASSERT_TRUE(large != NULL && large_size > small_size);
+    *value = 17;
+    scratch[42] = 99;
+#ifdef MR_IS_POISONED
+    IVP_ASSERT_TRUE(MR_IS_POISONED(scratch - 1));
+#endif
+    IVP_ASSERT_EQ(ivp_memory_region_export(r, large, large_size, &large_info), IVP_OK);
+    IVP_ASSERT_EQ(small_info.region_id, large_info.region_id);
+    IVP_ASSERT_EQ(small_info.size, small_size);
+    IVP_ASSERT_EQ(large_info.size, large_size);
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, small_info, small + 1, small_size - 1),
+                  IVP_ERR_INVALID_ARG);
+#ifdef MR_IS_POISONED
+    IVP_ASSERT_TRUE(MR_IS_POISONED(scratch - 1));
+#endif
+    IVP_ASSERT_EQ(*value, 17);
+    IVP_ASSERT_EQ(ivp_memory_region_used(r), large_size);
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, small_info, small + 1, small_size), IVP_OK);
+    IVP_ASSERT_EQ(*value, 42);
+#ifdef MR_IS_POISONED
+    IVP_ASSERT_TRUE(!MR_IS_POISONED(scratch - 1));
+    /* Exercise new size > old top separately. */
+    ASAN_POISON_MEMORY_REGION(scratch, 16);
+#endif
+    IVP_ASSERT_EQ(ivp_memory_region_validate_image(r, large_info, large, large_size), IVP_OK);
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, large_info, large, large_size), IVP_OK);
+#ifdef MR_IS_POISONED
+    IVP_ASSERT_TRUE(!MR_IS_POISONED(scratch));
+#endif
+    IVP_ASSERT_EQ(*value, 17);
+    IVP_ASSERT_EQ(scratch[42], 99);
+    IVP_ASSERT_TRUE(ivp_arena_alloc(arena, 80) != NULL);
+    ivp_arena_destroy(arena);
+    ivp_memory_region_destroy(r);
+    free(small);
+    free(large);
+}
+
+IVP_TEST(invalid_external_images_leave_region_and_outputs_intact)
+{
+    ivp_memory_region_t *r = ivp_memory_region_create(2u << 20, NULL);
+    IVP_ASSERT_TRUE(r != NULL);
+    unsigned char *value = ivp_alloc(ivp_memory_region_allocator(r), 16);
+    IVP_ASSERT_TRUE(value != NULL);
+    *value = 71;
+    size_t size = ivp_memory_region_used(r);
+    unsigned char *bytes = malloc(size);
+    IVP_ASSERT_TRUE(bytes != NULL);
+    ivp_memory_image_info_t info = {0};
+    bytes[0] = 93;
+    IVP_ASSERT_EQ(ivp_memory_region_export(r, bytes, size - 1, &info), IVP_ERR_CAPACITY_EXCEEDED);
+    IVP_ASSERT_EQ(bytes[0], 93);
+    IVP_ASSERT_EQ(info.size, 0u);
+    IVP_ASSERT_EQ(ivp_memory_region_export(r, value, size, &info), IVP_ERR_INVALID_ARG);
+    IVP_ASSERT_EQ(ivp_memory_region_export(r, bytes, size, &info), IVP_OK);
+    ivp_memory_image_info_t bad = info;
+    bad.region_id++;
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, bad, bytes, size), IVP_ERR_INVALID_ARG);
+    bad = info;
+    bad.size = 1;
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, bad, bytes, 1), IVP_ERR_INVALID_ARG);
+    bad.size = size - 1;
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, bad, bytes, size - 1), IVP_ERR_INVALID_ARG);
+    bad.size = 2u << 20;
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, bad, bytes, bad.size), IVP_ERR_INVALID_ARG);
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, info, value, size), IVP_ERR_INVALID_ARG);
+    memset(bytes, 0, sizeof(size_t));
+    IVP_ASSERT_EQ(ivp_memory_region_import(r, info, bytes, size), IVP_ERR_INVALID_ARG);
+    IVP_ASSERT_EQ(ivp_memory_region_used(r), size);
+    IVP_ASSERT_EQ(*value, 71);
+    IVP_ASSERT_EQ(ivp_memory_region_export(r, bytes, size, &info), IVP_OK);
+    ivp_memory_region_destroy(r);
+    ivp_memory_region_t *fresh = ivp_memory_region_create(2u << 20, NULL);
+    IVP_ASSERT_EQ(ivp_memory_region_import(fresh, info, bytes, size), IVP_ERR_INVALID_ARG);
+    ivp_memory_region_destroy(fresh);
+    free(bytes);
+}
+
 int main(void)
 {
     IVP_REGISTER(blocks_are_aligned_zeroed_and_inside_the_region);
@@ -230,5 +341,7 @@ int main(void)
     IVP_REGISTER(oversized_requests_fail_and_are_counted);
     IVP_REGISTER(a_checkpoint_is_not_kept_in_its_own_region);
     IVP_REGISTER(a_new_region_refuses_an_old_regions_checkpoint);
+    IVP_REGISTER(external_images_restore_both_smaller_and_larger_siblings);
+    IVP_REGISTER(invalid_external_images_leave_region_and_outputs_intact);
     IVP_RUN_ALL();
 }

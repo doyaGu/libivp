@@ -40,6 +40,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -71,6 +72,35 @@ size_t ivp_memory_region_used(const ivp_memory_region_t *region);
 /* Allocations the region has refused since it was created.  The count
  * lives outside the region: a restore does not take it back. */
 size_t ivp_memory_region_failures(const ivp_memory_region_t *region);
+
+/* Same-process image metadata. The caller keeps this with the encoded bytes. */
+typedef struct ivp_memory_image_info {
+    uint64_t region_id;
+    size_t size;
+} ivp_memory_image_info_t;
+
+/* Export all bytes in use, including arena slack, to caller-owned storage.
+ * Use ivp_memory_region_used to size the buffer at the same quiescent point.
+ * The buffer and info must be disjoint and outside the region. On failure
+ * neither output changes. A short buffer returns IVP_ERR_CAPACITY_EXCEEDED. */
+ivp_result_t ivp_memory_region_export(const ivp_memory_region_t *region,
+                                      void *buffer, size_t capacity,
+                                      ivp_memory_image_info_t *info);
+
+/* Check region identity, actual decoded length, embedded high-water mark and
+ * committed capacity without changing the world. These APIs take trusted,
+ * complete images originally exported from this region. The caller owns
+ * codec integrity and baseline identification. The input may be unaligned. */
+ivp_result_t ivp_memory_region_validate_image(const ivp_memory_region_t *region,
+                                             ivp_memory_image_info_t info,
+                                             const void *bytes, size_t size);
+
+/* Validate and write back in place, without allocating. A caller composing
+ * several regions may validate them all first: while the region is idle and
+ * the external image is unchanged, the same checks will still succeed. */
+ivp_result_t ivp_memory_region_import(ivp_memory_region_t *region,
+                                      ivp_memory_image_info_t info,
+                                      const void *bytes, size_t size);
 
 /* Copy the region in use, outside the region (storage NULL: the default
  * allocator).  Returns NULL and sets *result (if non-NULL) on failure:

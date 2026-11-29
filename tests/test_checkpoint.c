@@ -34,6 +34,7 @@
 #include <ivp/geometry/ivp_surman.h>
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CK_PSIS 360
@@ -552,16 +553,26 @@ static bool ck_check_scene(const ck_scene_t *scene, const ck_assets_t *assets,
     bool ok = ck_run(scene, &world, 0, capture, expected) == capture;
     ivp_memory_checkpoint_t *checkpoint =
         ivp_memory_region_checkpoint(world.region, NULL, NULL);
-    ok = ok && checkpoint;
+    size_t size = ivp_memory_checkpoint_size(checkpoint);
+    void *bytes = malloc(size);
+    ivp_memory_image_info_t info = {0};
+    ok = ok && checkpoint && bytes &&
+         ivp_memory_region_export(world.region, bytes, size, &info) == IVP_OK;
+    /* A failed prepare must leave the original trajectory intact too. */
+    ok = ok && ivp_memory_region_import(world.region, info, bytes, size - 1) ==
+                   IVP_ERR_INVALID_ARG;
     int reached = ok ? ck_run(scene, &world, capture, CK_PSIS, expected) : -1;
     if (reached != CK_PSIS) {
         fprintf(stderr, "checkpoint %s@%d: taking it changed PSI %d\n",
                 scene->name, capture, reached);
         ok = false;
     }
-    for (int again = 0; ok && again < 2; again++) {
-        int end = again ? capture + 40 : CK_PSIS;
-        ok = ivp_memory_region_restore(world.region, checkpoint) == IVP_OK &&
+    for (int again = 0; ok && again < 3; again++) {
+        int end = again == 1 ? capture + 40 : CK_PSIS;
+        ivp_result_t result = again == 2
+            ? ivp_memory_region_import(world.region, info, bytes, size)
+            : ivp_memory_region_restore(world.region, checkpoint);
+        ok = result == IVP_OK &&
              ck_fingerprint(world.env) == expected[capture - 1];
         reached = ok ? ck_run(scene, &world, capture, end, expected) : -1;
         if (reached != end) {
@@ -572,6 +583,7 @@ static bool ck_check_scene(const ck_scene_t *scene, const ck_assets_t *assets,
     }
     fprintf(stderr, "checkpoint %s@%d: %s, %zu bytes\n", scene->name, capture,
             ok ? "exact" : "FAILED", ivp_memory_checkpoint_size(checkpoint));
+    free(bytes);
     ivp_memory_checkpoint_destroy(checkpoint);
     ck_world_destroy(scene, &world);
     return ok;
