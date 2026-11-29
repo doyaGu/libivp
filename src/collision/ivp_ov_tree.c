@@ -910,6 +910,28 @@ static void ov_query_collect_task(void *opaque, size_t task_index)
     context->offsets[task_index + 1u] = matches;
 }
 
+static bool ov_query_collect_planned(ivp_ov_tree_t *t,
+                                     const ivp_ov_element_t *element,
+                                     size_t work_count,
+                                     ivp_pvec_t *colliding_balls)
+{
+    const ivp_ov_query_work_t *work =
+        (const ivp_ov_query_work_t *)t->parallel_query_work;
+    for (size_t i = 0; i < work_count; i++) {
+        const ivp_pvec_t *elements = &work[i].node->elements;
+        const int last = ivp_pvec_len(elements) - 1 - work[i].first;
+        for (int offset = 0; offset < work[i].count; offset++) {
+            ivp_ov_element_t *candidate =
+                (ivp_ov_element_t *)ivp_pvec_at(elements, last - offset);
+            if (ov_query_elements_overlap(candidate, element) &&
+                ivp_pvec_add(colliding_balls, candidate) < 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static ivp_ov_parallel_result_t collect_collision_partners_parallel(
     ivp_ov_tree_t *t, const ivp_ov_element_t *element,
     const ivp_ov_node_t *new_node, ivp_pvec_t *colliding_balls)
@@ -928,13 +950,21 @@ static ivp_ov_parallel_result_t collect_collision_partners_parallel(
     size_t *candidate_offsets = NULL;
     void **candidates = NULL;
     if (!ov_query_plan_collision(t, t->root, new_node, &work_count,
-                                 &element_count) ||
-        work_count < (size_t)worker_count ||
+                                 &element_count)) {
+        return IVP_OV_PARALLEL_NOT_USED;
+    }
+    if (work_count < (size_t)worker_count ||
         element_count < IVP_OV_QUERY_MIN_ELEMENTS ||
         !ov_query_reserve_results(t, work_count, element_count,
                                   &candidate_offsets,
                                   &candidates)) {
-        return IVP_OV_PARALLEL_NOT_USED;
+        /* Most queries are too small to dispatch.  The plan already lists
+         * every candidate in serial DFS order, so test it here rather than
+         * walking the tree a second time. */
+        return ov_query_collect_planned(t, element, work_count,
+                                        colliding_balls)
+                   ? IVP_OV_PARALLEL_OK
+                   : IVP_OV_PARALLEL_ERROR;
     }
 
     size_t *offsets = (size_t *)t->parallel_query_results;
