@@ -34,6 +34,7 @@
 #include <ivp/geometry/ivp_compact_surface.h>
 #include <ivp/geometry/ivp_surman.h>
 #include <ivp/math/ivp_quat.h>
+#include <ivp/math/ivp_transform.h>
 #include <ivp/math/ivp_vec3.h>
 
 #include <stdbool.h>
@@ -98,6 +99,11 @@ static inline bool ivp_joint_h_is_valid(ivp_joint_h_t h)
     return h.slot != UINT32_MAX && h.gen != 0u;
 }
 
+static inline bool ivp_joint_h_eq(ivp_joint_h_t a, ivp_joint_h_t b)
+{
+    return a.slot == b.slot && a.gen == b.gen;
+}
+
 static inline ivp_liquid_h_t ivp_liquid_invalid(void)
 {
     ivp_liquid_h_t h;
@@ -109,6 +115,11 @@ static inline ivp_liquid_h_t ivp_liquid_invalid(void)
 static inline bool ivp_liquid_h_is_valid(ivp_liquid_h_t h)
 {
     return h.slot != UINT32_MAX && h.gen != 0u;
+}
+
+static inline bool ivp_liquid_h_eq(ivp_liquid_h_t a, ivp_liquid_h_t b)
+{
+    return a.slot == b.slot && a.gen == b.gen;
 }
 
 /* ── Immutable refcounted shapes (shared across threads & snapshots) ────── */
@@ -123,32 +134,49 @@ ivp_shape_t *ivp_shape_create_ball(ivp_real_t radius, ivp_result_t *result);
 
 /* Create an immutable polygon shape wrapping a compact surface (refcount 1).
  * Automatically builds the 4-way QBVH on multi-ledge surfaces.
- * If take_ownership is true, ivp_compact_surface_free() is called when the
- * shape's last reference is released; otherwise surface must outlive all
- * worlds and snapshots referencing this shape. */
+ * If take_ownership is true, ivp_compact_surface_free() is called with
+ * ivp_default_allocator() when the shape's last reference is released;
+ * otherwise surface must outlive all worlds and snapshots referencing this
+ * shape. */
 ivp_shape_t *ivp_shape_create_polygon(ivp_compact_surface_t *surface,
                                       bool take_ownership,
                                       ivp_result_t *result);
 
+/* Variant allowing explicit control over 4-way QBVH construction. */
+ivp_shape_t *ivp_shape_create_polygon_ex(ivp_compact_surface_t *surface,
+                                         bool take_ownership,
+                                         bool build_qbvh,
+                                         ivp_result_t *result);
+
 ivp_shape_t *ivp_shape_retain(ivp_shape_t *shape);
 void         ivp_shape_release(ivp_shape_t *shape);
 
-ivp_shape_kind_t    ivp_shape_kind(const ivp_shape_t *shape);
-ivp_real_t          ivp_shape_ball_radius(const ivp_shape_t *shape);
-const ivp_surman_t *ivp_shape_surman(const ivp_shape_t *shape);
+ivp_shape_kind_t             ivp_shape_kind(const ivp_shape_t *shape);
+ivp_real_t                   ivp_shape_ball_radius(const ivp_shape_t *shape);
+const ivp_surman_t          *ivp_shape_surman(const ivp_shape_t *shape);
+const ivp_compact_surface_t *ivp_shape_compact_surface(const ivp_shape_t *shape);
+size_t                       ivp_shape_surface_bytes(const ivp_shape_t *shape);
+size_t                       ivp_shape_memory_bytes(const ivp_shape_t *shape);
 
 /* ── World configuration & lifecycle ────────────────────────────────────── */
 
+typedef enum ivp_world_collision_filter {
+    IVP_WORLD_FILTER_GROUP_AND_LAYER = 0, /* skip same non-zero collision_group or disjoint layer_mask */
+    IVP_WORLD_FILTER_NONE            = 1  /* nocoll_group_ident only (matches IVP default allow_all) */
+} ivp_world_collision_filter_t;
+
 typedef struct ivp_world_config {
-    ivp_vec3r_t          gravity;                /* default: (0, 9.83, 0) */
-    ivp_real_t           delta_psi_time;         /* default: 1/66 s */
-    ivp_freeze_params_t  freeze_params;
-    ivp_anomaly_config_t anomaly_config;
-    size_t               arena_capacity;         /* 0 => default (16 MiB 64-bit / 4 MiB 32-bit) */
-    uint32_t             initial_body_capacity;  /* default: 64 */
-    uint32_t             initial_joint_capacity; /* default: 32 */
-    bool                 clear_scratch_arenas;   /* default: true (clears short_term_mem/sim_unit_mem) */
-    bool                 record_events;          /* default: true */
+    ivp_vec3r_t                  gravity;                /* default: (0, 9.83, 0) */
+    ivp_real_t                   delta_psi_time;         /* default: 1/66 s */
+    ivp_freeze_params_t          freeze_params;
+    ivp_anomaly_config_t         anomaly_config;
+    ivp_world_collision_filter_t collision_filter;       /* default: GROUP_AND_LAYER */
+    size_t                       arena_capacity;         /* 0 => default (16 MiB 64-bit / 4 MiB 32-bit) */
+    uint32_t                     initial_body_capacity;  /* default: 64 */
+    uint32_t                     initial_joint_capacity; /* default: 32 */
+    uint32_t                     event_ring_capacity;    /* 0 => auto-growing (starts at 256); >0 => fixed ring */
+    bool                         clear_scratch_arenas;   /* default: true (clears short_term_mem/sim_unit_mem) */
+    bool                         record_events;          /* default: true */
 } ivp_world_config_t;
 
 void         ivp_world_config_init(ivp_world_config_t *cfg);
@@ -161,11 +189,18 @@ ivp_result_t ivp_world_step_dtime(ivp_world_t *world, ivp_real_t elapsed_time);
 
 /* World queries / settings */
 ivp_time_t ivp_world_time(const ivp_world_t *world);
+ivp_time_t ivp_world_next_psi_time(const ivp_world_t *world);
 uint64_t   ivp_world_psi_count(const ivp_world_t *world);
+int16_t    ivp_world_movement_check_countdown(const ivp_world_t *world);
+void       ivp_world_set_movement_check_countdown(ivp_world_t *world, int16_t countdown);
+void       ivp_world_reset_replay_clock(ivp_world_t *world, ivp_time_t next_psi_time);
 void       ivp_world_set_gravity(ivp_world_t *world, const ivp_vec3r_t *gravity);
 void       ivp_world_get_gravity(const ivp_world_t *world, ivp_vec3r_t *out_gravity);
 void       ivp_world_set_collision_tolerance(ivp_world_t *world, ivp_real_t tolerance);
 size_t     ivp_world_memory_used(const ivp_world_t *world);
+size_t     ivp_world_allocation_failures(const ivp_world_t *world);
+size_t     ivp_world_joint_count(const ivp_world_t *world);
+size_t     ivp_world_liquid_count(const ivp_world_t *world);
 
 /* Deterministic 64-bit FNV-1a hash of time, psi_count, and all live bodies'
  * client_id, poses, velocities, and movement states (address-independent). */
@@ -213,17 +248,44 @@ ivp_result_t ivp_world_body_client_id(const ivp_world_t *world,
                                       ivp_body_h_t body,
                                       uint64_t *out_client_id);
 
+/* Last-PSI snapshot of one body's state (address-independent). */
+typedef struct ivp_world_body_state {
+    uint64_t            client_id;
+    ivp_vec3r_t         position;         /* last-PSI core position */
+    ivp_quatr_t         orientation;      /* last-PSI core orientation (x,y,z,w) */
+    ivp_vec3r_t         linear_velocity;  /* world space [m/s] */
+    ivp_vec3f_t         angular_velocity; /* core space [rad/s] */
+    ivp_movement_type_t movement_state;   /* IVP_MT_* */
+    bool                unmovable;
+    bool                pinned;
+    bool                phantom;
+} ivp_world_body_state_t;
+
+ivp_result_t ivp_world_body_get_state(const ivp_world_t *world,
+                                      ivp_body_h_t body,
+                                      ivp_world_body_state_t *out_state);
+
 /* Interpolated AT object pose (object frame in world space). */
 ivp_result_t ivp_world_body_get_pose(const ivp_world_t *world,
                                      ivp_body_h_t body,
                                      ivp_vec3r_t *out_pos,
                                      ivp_quatr_t *out_quat);
 
+/* Direct AT object transform matrix (m_world_f_object_AT, without quat round-trip). */
+ivp_result_t ivp_world_body_get_transform_at(const ivp_world_t *world,
+                                             ivp_body_h_t body,
+                                             ivp_transform_r_t *out_world_f_object);
+
 /* Last-PSI core (mass center) pose. */
 ivp_result_t ivp_world_body_get_core_pose(const ivp_world_t *world,
                                           ivp_body_h_t body,
                                           ivp_vec3r_t *out_pos,
                                           ivp_quatr_t *out_quat);
+
+/* Direct AT core transform matrix at current world time (ivp_core_calc_at_matrix). */
+ivp_result_t ivp_world_body_get_core_transform_at(const ivp_world_t *world,
+                                                  ivp_body_h_t body,
+                                                  ivp_transform_r_t *out_world_f_core);
 
 ivp_result_t ivp_world_body_get_velocity(const ivp_world_t *world,
                                          ivp_body_h_t body,
@@ -248,6 +310,22 @@ ivp_result_t ivp_world_body_apply_impulse_ws(ivp_world_t *world,
                                              const ivp_vec3r_t *point_ws,
                                              const ivp_vec3r_t *impulse_ws);
 
+/* Queue an async push with precomputed core-space point and both impulse frames
+ * (exact wrapper around ivp_core_async_push_core). */
+ivp_result_t ivp_world_body_apply_impulse_core(ivp_world_t *world,
+                                               ivp_body_h_t body,
+                                               const ivp_vec3f_t *point_cs,
+                                               const ivp_vec3f_t *impulse_cs,
+                                               const ivp_vec3f_t *impulse_ws);
+
+/* Queue an async core-space push from a core-space lever arm and world-space
+ * impulse vector, projecting through the body's AT object-to-world rotation
+ * before rounding to binary32 (matches physics_RT / NeMo2). */
+ivp_result_t ivp_world_body_apply_impulse_core_ws(ivp_world_t *world,
+                                                  ivp_body_h_t body,
+                                                  const ivp_vec3f_t *point_cs,
+                                                  const ivp_vec3r_t *impulse_ws);
+
 ivp_result_t ivp_world_body_beam(ivp_world_t *world,
                                  ivp_body_h_t body,
                                  const ivp_vec3r_t *pos_ws,
@@ -269,8 +347,20 @@ ivp_result_t ivp_world_body_set_collision_group(ivp_world_t *world,
 ivp_result_t ivp_world_body_set_layer_mask(ivp_world_t *world,
                                            ivp_body_h_t body,
                                            uint32_t mask);
+ivp_result_t ivp_world_body_set_listen_collisions(ivp_world_t *world,
+                                                  ivp_body_h_t body,
+                                                  bool enable);
+bool         ivp_world_body_get_listen_collisions(const ivp_world_t *world,
+                                                  ivp_body_h_t body);
+/* Immediately revive the body into simulation (ivp_object_ensure_in_simulation_now). */
 ivp_result_t ivp_world_body_wake(ivp_world_t *world, ivp_body_h_t body);
+/* Queue revival for the next PSI (ivp_object_ensure_in_simulation). */
+ivp_result_t ivp_world_body_ensure_in_simulation(ivp_world_t *world, ivp_body_h_t body);
 bool         ivp_world_body_is_awake(const ivp_world_t *world, ivp_body_h_t body);
+bool         ivp_world_body_is_phantom(const ivp_world_t *world, ivp_body_h_t body);
+
+/* O(1) count of currently awake movable bodies. */
+size_t ivp_world_awake_body_count(const ivp_world_t *world);
 
 /* Deterministic slot-ordered list of currently awake movable bodies.
  * Returns total awake count (writes up to max_handles entries). */
@@ -278,30 +368,46 @@ size_t ivp_world_list_awake_bodies(const ivp_world_t *world,
                                    ivp_body_h_t *out_handles,
                                    size_t max_handles);
 
+/* O(awake) reverse-revival-ordered list of currently awake movable bodies
+ * (most recently revived first; matches CKIpionManager pose publication order). */
+size_t ivp_world_list_awake_bodies_revival_order(const ivp_world_t *world,
+                                                 ivp_body_h_t *out_handles,
+                                                 size_t max_handles);
+
 /* ── Joints (constraints, springs, constant point forces) ───────────────── */
 
 typedef enum ivp_joint_kind {
-    IVP_JOINT_BALL_SOCKET = 1,
-    IVP_JOINT_HINGE       = 2,
-    IVP_JOINT_FIXED       = 3,
-    IVP_JOINT_CARDAN      = 4,
-    IVP_JOINT_SPRING      = 5,
-    IVP_JOINT_POINT_FORCE = 6
+    IVP_JOINT_BALL_SOCKET        = 1,
+    IVP_JOINT_HINGE              = 2,
+    IVP_JOINT_FIXED              = 3,
+    IVP_JOINT_CARDAN             = 4,
+    IVP_JOINT_SPRING             = 5,
+    IVP_JOINT_POINT_FORCE        = 6, /* continuous force (force_ws * dt) at IVP_CP_FORCEFIELDS */
+    IVP_JOINT_SLIDER             = 7, /* 2 trans + 3 rot fixed, optional linear limit along axis */
+    IVP_JOINT_BALL_SOCKET_TENSE  = 8, /* two-anchor pre-tensioned ball socket */
+    IVP_JOINT_CORE_IMPULSE_FORCE = 9  /* per-PSI core-space impulse at IVP_CP_ACTUATOR (no auto-wake) */
 } ivp_joint_kind_t;
 
 typedef struct ivp_joint_desc {
     ivp_joint_kind_t kind;
     ivp_body_h_t     body_a; /* reference body (may be invalid = world) */
-    ivp_body_h_t     body_b; /* attached body */
+    ivp_body_h_t     body_b; /* attached body (for force kinds, falls back to body_a if invalid) */
 
-    /* Constraint anchors/axis */
-    bool        use_world_anchor;   /* true: anchor_ws/axis_ws; false: anchor_a_os/anchor_b_os */
-    ivp_vec3r_t anchor_ws;
-    ivp_vec3r_t axis_ws;            /* hinge free axis or cardan fixed axis (world space) */
-    ivp_vec3r_t anchor_a_os;
-    ivp_vec3r_t anchor_b_os;
+    /* Constraint / spring / force anchors and axis.
+     * ivp_joint_desc_init() defaults use_world_anchor to true for constraints
+     * and false for SPRING / POINT_FORCE / CORE_IMPULSE_FORCE. */
+    bool        use_world_anchor;   /* true: anchor_ws (+ anchor_b_ws / axis_ws); false: object/core space */
+    ivp_vec3r_t anchor_ws;          /* world anchor (or anchor on body_a for SPRING / BALL_SOCKET_TENSE) */
+    ivp_vec3r_t anchor_b_ws;        /* world anchor on body_b (SPRING / BALL_SOCKET_TENSE with use_world_anchor) */
+    ivp_vec3r_t axis_ws;            /* hinge free axis, slider slide axis, or cardan fixed axis (world space) */
+    ivp_vec3r_t anchor_a_os;        /* anchor on body_a in body_a's object space */
+    ivp_vec3r_t anchor_b_os;        /* anchor on body_b (or distanceAR_Ros for BALL_SOCKET_TENSE) */
     ivp_real_t  tau;                /* default: 1.0 */
     ivp_real_t  damping;            /* default: 1.0 */
+    bool        axis_limited;       /* enable hinge rotation (rad) or slider translation limit */
+    ivp_real_t  axis_lower;         /* lower limit bound (border_left) */
+    ivp_real_t  axis_upper;         /* upper limit bound (border_right) */
+    ivp_real_t  limit_stiffness;    /* 0 => IVP default (0.3) */
     ivp_real_t  break_force_threshold;
     ivp_real_t  break_torque_threshold;
     ivp_constraint_force_exceed_t force_exceed_action;
@@ -315,7 +421,9 @@ typedef struct ivp_joint_desc {
     bool        spring_values_relative;
     bool        spring_force_only_on_stretch;
 
-    /* Constant point force (applied to body_b at force_pos_cs with force_ws) */
+    /* Constant point / core-impulse force (use_world_anchor=false => force_pos_cs;
+     * for CORE_IMPULSE_FORCE with use_world_anchor=true, anchor_ws is converted
+     * to core space at creation). */
     ivp_vec3r_t force_pos_cs;
     ivp_vec3r_t force_ws;
 } ivp_joint_desc_t;
@@ -335,15 +443,19 @@ ivp_result_t  ivp_world_joint_set_force(ivp_world_t *world,
 /* ── Liquids (buoyancy) ─────────────────────────────────────────────────── */
 
 typedef struct ivp_liquid_desc {
-    ivp_vec3r_t surface_normal;       /* unit normal pointing OUT of liquid */
-    ivp_real_t  surface_height;       /* normal . p = surface_height */
-    ivp_vec3r_t flow_velocity;        /* constant world-space current */
-    ivp_real_t  fluid_density;        /* default: 0.3 */
-    ivp_real_t  linear_drag;          /* default: 0.1 */
-    ivp_real_t  friction_damp_factor; /* default: 0.05 */
-    ivp_real_t  angular_drag;         /* default: 0.01 */
-    ivp_real_t  torque_factor;        /* default: 1.0 */
-    ivp_real_t  viscosity_factor;     /* default: 0.01 */
+    ivp_body_h_t phantom_body;          /* invalid => manual add/remove; valid => convert body to phantom */
+    ivp_vec3r_t  surface_normal;        /* unit normal pointing OUT of liquid */
+    ivp_real_t   surface_height;        /* normal . p = surface_height */
+    ivp_vec3r_t  flow_velocity;         /* constant world-space current */
+    ivp_real_t   fluid_density;         /* default: 0.3 */
+    ivp_real_t   linear_drag;           /* default: 0.1 (pressure_damp_factor) */
+    ivp_real_t   friction_damp_factor;  /* default: 0.05 */
+    ivp_real_t   angular_drag;          /* default: 0.01 (ball_rot_dampening_factor) */
+    ivp_real_t   torque_factor;         /* default: 1.0 */
+    ivp_real_t   viscosity_factor;      /* default: 0.01 */
+    ivp_real_t   viscosity_input_factor;/* default: 2.0 (suction_factor) */
+    ivp_real_t   buoyancy_eps;          /* default: 1e-10 */
+    bool         simulate_wing_behavior;/* default: false */
 } ivp_liquid_desc_t;
 
 void           ivp_liquid_desc_init(ivp_liquid_desc_t *desc,
@@ -353,6 +465,7 @@ ivp_liquid_h_t ivp_world_create_liquid(ivp_world_t *world,
                                        const ivp_liquid_desc_t *desc,
                                        ivp_result_t *result);
 ivp_result_t   ivp_world_destroy_liquid(ivp_world_t *world, ivp_liquid_h_t liquid);
+bool           ivp_world_liquid_is_alive(const ivp_world_t *world, ivp_liquid_h_t liquid);
 ivp_result_t   ivp_world_liquid_add_body(ivp_world_t *world,
                                          ivp_liquid_h_t liquid,
                                          ivp_body_h_t body);
@@ -361,6 +474,9 @@ ivp_result_t   ivp_world_liquid_remove_body(ivp_world_t *world,
                                             ivp_body_h_t body);
 
 /* ── Owned event ring buffer (zero raw callbacks) ───────────────────────── */
+
+#define IVP_WORLD_EVENT_FLAG_LISTEN_A 0x01u /* body_a had listen_collisions enabled */
+#define IVP_WORLD_EVENT_FLAG_LISTEN_B 0x02u /* body_b had listen_collisions enabled */
 
 typedef enum ivp_world_event_kind {
     IVP_WORLD_EVENT_NONE             = 0,
@@ -375,7 +491,7 @@ typedef enum ivp_world_event_kind {
 
 typedef struct ivp_world_event {
     ivp_world_event_kind_t kind;
-    uint32_t               reserved;
+    uint32_t               flags;             /* IVP_WORLD_EVENT_FLAG_* */
     uint64_t               sequence;
     ivp_time_t             time;
     ivp_body_h_t           body_a;
@@ -385,6 +501,7 @@ typedef struct ivp_world_event {
     uint64_t               client_id_b;
     ivp_vec3r_t            contact_point_ws;
     ivp_vec3r_t            contact_normal_ws;
+    ivp_vec3r_t            contact_speed_ws;  /* surface velocity of body_b relative to body_a */
     ivp_real_t             speed_or_force;
 } ivp_world_event_t;
 
@@ -399,19 +516,43 @@ void     ivp_world_clear_events(ivp_world_t *world);
 /* ── Cross-thread zero-replay atomic CoW snapshots ──────────────────────── */
 
 typedef struct ivp_world_snapshot_stats {
-    size_t     used_bytes;      /* live arena bytes captured */
-    size_t     page_size;       /* CoW block size (4096 B) */
-    size_t     total_pages;     /* total 4 KiB pages in this snapshot */
-    size_t     shared_pages;    /* pages inherited atomically from parent without copy */
-    size_t     unique_bytes;    /* freshly allocated page bytes for this capture */
-    size_t     retained_shapes; /* immutable shapes pinned by this snapshot */
+    size_t     used_bytes;         /* live arena bytes captured */
+    size_t     page_size;          /* CoW block size (4096 B) */
+    size_t     total_pages;        /* total 4 KiB pages in this snapshot */
+    size_t     shared_pages;       /* pages inherited atomically from parent without copy */
+    size_t     unique_bytes;       /* freshly allocated canonical payload bytes */
+    size_t     snapshot_own_bytes; /* host bytes owned uniquely by this snapshot */
+    size_t     retained_shapes;    /* immutable shapes pinned by this snapshot */
     uint64_t   psi_count;
     ivp_time_t time;
 } ivp_world_snapshot_stats_t;
 
 /* Capture an immutable, read-only, thread-safe CoW snapshot of world.
+ * Deduplicates pages against world's last captured/restored snapshot.
  * Returned snapshot has refcount 1; release with ivp_world_snapshot_release(). */
 ivp_world_snapshot_t *ivp_world_capture(ivp_world_t *world, ivp_result_t *result);
+
+/* Capture an immutable CoW snapshot deduplicating pages against an explicit
+ * parent snapshot (if parent is NULL, falls back to world's last snapshot). */
+ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
+                                                    const ivp_world_snapshot_t *parent,
+                                                    ivp_result_t *result);
+
+/* Read-only compatibility check: returns IVP_OK when snap can be restored into
+ * world, without mutating live bytes or committing memory. */
+ivp_result_t ivp_world_validate_snapshot(const ivp_world_t *world,
+                                         const ivp_world_snapshot_t *snap);
+
+/* Two-phase restore preparation: validates snap, commits backing arena pages,
+ * and reserves host shape slots without modifying live world bytes.  Once this
+ * returns IVP_OK, ivp_world_restore(world, snap) is guaranteed not to fail. */
+ivp_result_t ivp_world_prepare_restore(ivp_world_t *world,
+                                       const ivp_world_snapshot_t *snap);
+
+/* Zero-allocation canonical full-byte equality check between world's live state
+ * and snap (succeeds even across different virtual addresses when portable). */
+bool ivp_world_matches_snapshot(const ivp_world_t *world,
+                                const ivp_world_snapshot_t *snap);
 
 /* Restore world to snap with zero replay.  A portable snap (see below) may
  * have been captured from any ivp_world_t on any thread at any virtual

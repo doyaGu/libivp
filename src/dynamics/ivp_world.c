@@ -12,6 +12,7 @@
 #include <ivp/controllers/ivp_controller_buoyancy.h>
 #include <ivp/controllers/ivp_liquid_surface.h>
 #include <ivp/dynamics/ivp_environment.h>
+#include <ivp/dynamics/ivp_phantom.h>
 #include <ivp/events/ivp_listener_collision.h>
 #include <ivp/events/ivp_listener_object.h>
 #include <ivp/geometry/ivp_qbvh.h>
@@ -87,9 +88,10 @@ ivp_shape_t *ivp_shape_create_ball(ivp_real_t radius, ivp_result_t *result)
     return shape;
 }
 
-ivp_shape_t *ivp_shape_create_polygon(ivp_compact_surface_t *surface,
-                                      bool take_ownership,
-                                      ivp_result_t *result)
+ivp_shape_t *ivp_shape_create_polygon_ex(ivp_compact_surface_t *surface,
+                                         bool take_ownership,
+                                         bool build_qbvh,
+                                         ivp_result_t *result)
 {
     if (!surface) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
@@ -106,7 +108,7 @@ ivp_shape_t *ivp_shape_create_polygon(ivp_compact_surface_t *surface,
     shape->owns_surface = take_ownership;
     ivp_surman_polygon_init(&shape->poly_surman, surface);
 
-    if (!ivp_surface_get_single_convex(surface)) {
+    if (build_qbvh && !ivp_surface_get_single_convex(surface)) {
         shape->qbvh = ivp_qbvh_build(surface, ivp_default_allocator());
         if (shape->qbvh) {
             ivp_surman_polygon_set_qbvh(&shape->poly_surman, shape->qbvh);
@@ -115,6 +117,13 @@ ivp_shape_t *ivp_shape_create_polygon(ivp_compact_surface_t *surface,
 
     ivp_result_set(result, IVP_OK);
     return shape;
+}
+
+ivp_shape_t *ivp_shape_create_polygon(ivp_compact_surface_t *surface,
+                                      bool take_ownership,
+                                      ivp_result_t *result)
+{
+    return ivp_shape_create_polygon_ex(surface, take_ownership, true, result);
 }
 
 ivp_shape_t *ivp_shape_retain(ivp_shape_t *shape)
@@ -157,6 +166,32 @@ const ivp_surman_t *ivp_shape_surman(const ivp_shape_t *shape)
                : &shape->poly_surman.base;
 }
 
+const ivp_compact_surface_t *ivp_shape_compact_surface(const ivp_shape_t *shape)
+{
+    if (!shape || shape->kind != IVP_SHAPE_POLYGON) return NULL;
+    return shape->surface;
+}
+
+size_t ivp_shape_surface_bytes(const ivp_shape_t *shape)
+{
+    if (!shape || shape->kind != IVP_SHAPE_POLYGON || !shape->surface) return 0u;
+    int sz = ivp_surface_get_byte_size(shape->surface);
+    return sz > 0 ? (size_t)sz : 0u;
+}
+
+size_t ivp_shape_memory_bytes(const ivp_shape_t *shape)
+{
+    if (!shape) return 0u;
+    size_t total = sizeof(*shape);
+    if (shape->qbvh) {
+        total += ivp_qbvh_memory_bytes(shape->qbvh);
+    }
+    if (shape->owns_surface) {
+        total += ivp_shape_surface_bytes(shape);
+    }
+    return total;
+}
+
 /* ── Arena-resident mutable world state ─────────────────────────────────── */
 
 typedef struct world_body_slot {
@@ -164,8 +199,10 @@ typedef struct world_body_slot {
     ivp_shape_t  *shape;
     uint32_t      gen;
     uint32_t      next_free;
+    uint32_t      prev_awake;    /* UINT32_MAX = none */
+    uint32_t      next_awake;    /* UINT32_MAX = none */
     uint8_t       alive;
-    uint8_t       awake;
+    uint8_t       awake;         /* 1 = currently linked in awake list */
     uint8_t       listen_collisions;
     uint8_t       unmovable;
 } world_body_slot_t;
@@ -197,8 +234,10 @@ typedef struct world_liquid_record {
     uint32_t                    slot;
     uint32_t                    gen;
     bool                        alive;
+    bool                        uses_phantom;
+    ivp_body_h_t                phantom_body;
     ivp_liquid_surface_simple_t surface;
-    ivp_set_active_t            core_set;
+    ivp_set_active_t            core_set; /* initialized only when !uses_phantom */
     ivp_buoyancy_attacher_t    *attacher;
 } world_liquid_record_t;
 
@@ -216,12 +255,16 @@ typedef struct world_state {
     uint64_t                  dropped_events;
     bool                      clear_scratch_arenas;
     bool                      record_events;
+    bool                      event_auto_grow;
 
     world_body_slot_t        *bodies;
     uint64_t                 *body_client_ids;
     uint32_t                  body_cap;
     uint32_t                  body_count;
     uint32_t                  body_free_head;
+    uint32_t                  awake_head;
+    uint32_t                  awake_tail;
+    uint32_t                  awake_count;
 
     world_joint_slot_t       *joints;
     uint32_t                  joint_cap;
@@ -350,6 +393,46 @@ static inline world_liquid_record_t *world_get_liquid_rec(const world_state_t *w
     return s->rec;
 }
 
+/* ── Pure-integer O(1) awake doubly-linked list ─────────────────────────── */
+
+static void world_awake_list_push_tail(world_state_t *ws, uint32_t slot)
+{
+    world_body_slot_t *bs = &ws->bodies[slot];
+    if (bs->awake) return;
+    bs->prev_awake = ws->awake_tail;
+    bs->next_awake = UINT32_MAX;
+    if (ws->awake_tail != UINT32_MAX) {
+        ws->bodies[ws->awake_tail].next_awake = slot;
+    } else {
+        ws->awake_head = slot;
+    }
+    ws->awake_tail = slot;
+    bs->awake = 1u;
+    ws->awake_count++;
+}
+
+static void world_awake_list_remove(world_state_t *ws, uint32_t slot)
+{
+    world_body_slot_t *bs = &ws->bodies[slot];
+    if (!bs->awake) return;
+    uint32_t prev = bs->prev_awake;
+    uint32_t next = bs->next_awake;
+    if (prev != UINT32_MAX) {
+        ws->bodies[prev].next_awake = next;
+    } else {
+        ws->awake_head = next;
+    }
+    if (next != UINT32_MAX) {
+        ws->bodies[next].prev_awake = prev;
+    } else {
+        ws->awake_tail = prev;
+    }
+    bs->prev_awake = UINT32_MAX;
+    bs->next_awake = UINT32_MAX;
+    bs->awake = 0u;
+    ws->awake_count--;
+}
+
 /* ── Event ring push ────────────────────────────────────────────────────── */
 
 static void world_push_event(world_state_t *ws, const ivp_world_event_t *ev_in)
@@ -359,6 +442,27 @@ static void world_push_event(world_state_t *ws, const ivp_world_event_t *ev_in)
     ev.sequence = ++ws->next_event_seq;
     ev.time = ws->env ? ivp_environment_get_time(ws->env) : 0.0;
     if (ws->event_count == ws->event_cap) {
+        if (ws->event_auto_grow && ws->event_cap <= UINT32_MAX / 2u) {
+            uint32_t new_cap = ws->event_cap * 2u;
+            const ivp_allocator_t *ra = ivp_world_global_allocator();
+            ivp_world_event_t *grown = (ivp_world_event_t *)ivp_alloc(
+                ra, (size_t)new_cap * sizeof(*grown));
+            if (grown) {
+                uint32_t first = ws->event_cap - ws->event_head;
+                memcpy(grown, &ws->events[ws->event_head],
+                       (size_t)first * sizeof(*grown));
+                if (ws->event_head > 0u) {
+                    memcpy(grown + first, ws->events,
+                           (size_t)ws->event_head * sizeof(*grown));
+                }
+                ivp_free(ra, ws->events, (size_t)ws->event_cap * sizeof(*ws->events));
+                ws->events = grown;
+                ws->event_cap = new_cap;
+                ws->event_head = 0u;
+                ws->events[ws->event_count++] = ev;
+                return;
+            }
+        }
         ws->events[ws->event_head] = ev;
         ws->event_head = (ws->event_head + 1u) % ws->event_cap;
         ws->dropped_events++;
@@ -367,6 +471,19 @@ static void world_push_event(world_state_t *ws, const ivp_world_event_t *ev_in)
         ws->events[idx] = ev;
         ws->event_count++;
     }
+}
+
+/* ── Stateless group + layer collision filter (zero host pointers) ──────── */
+
+static bool world_group_and_layer_filter(const struct ivp_object *a,
+                                         const struct ivp_object *b,
+                                         void *ud)
+{
+    (void)ud;
+    if (a->collision_group != 0 && a->collision_group == b->collision_group) {
+        return false;
+    }
+    return (a->layer_mask & b->layer_mask) != 0u;
 }
 
 /* ── Deterministic client_id comparator (stateless function pointer) ────── */
@@ -401,7 +518,9 @@ static void world_on_object_revived(ivp_listener_object_t *self, ivp_event_objec
     world_state_t *ws = world_state_of(world);
     uint32_t slot = 0u;
     if (!world_slot_from_obj(ws, ev->real_object, &slot)) return;
-    ws->bodies[slot].awake = 1u;
+    if (!ivp_object_is_unmoveable(ev->real_object)) {
+        world_awake_list_push_tail(ws, slot);
+    }
 
     ivp_world_event_t out;
     memset(&out, 0, sizeof(out));
@@ -422,7 +541,7 @@ static void world_on_object_frozen(ivp_listener_object_t *self, ivp_event_object
     world_state_t *ws = world_state_of(world);
     uint32_t slot = 0u;
     if (!world_slot_from_obj(ws, ev->real_object, &slot)) return;
-    ws->bodies[slot].awake = 0u;
+    world_awake_list_remove(ws, slot);
 
     ivp_world_event_t out;
     memset(&out, 0, sizeof(out));
@@ -444,6 +563,8 @@ static void world_on_object_deleted(ivp_listener_object_t *self, ivp_event_objec
     uint32_t slot = 0u;
     if (!world_slot_from_obj(ws, ev->real_object, &slot)) return;
 
+    world_awake_list_remove(ws, slot);
+
     ivp_world_event_t out;
     memset(&out, 0, sizeof(out));
     out.kind = IVP_WORLD_EVENT_BODY_DELETED;
@@ -460,7 +581,8 @@ static void world_on_object_deleted(ivp_listener_object_t *self, ivp_event_objec
         if (!rec || !rec->alive) continue;
         if (ivp_body_h_eq(rec->body_a, dying) ||
             ivp_body_h_eq(rec->body_b, dying)) {
-            if (rec->kind == IVP_JOINT_POINT_FORCE &&
+            if ((rec->kind == IVP_JOINT_POINT_FORCE ||
+                 rec->kind == IVP_JOINT_CORE_IMPULSE_FORCE) &&
                 ivp_controller_handle_is_valid(rec->controller)) {
                 ivp_environment_remove_controller(ws->env, rec->controller);
                 rec->controller = ivp_controller_handle_invalid();
@@ -476,9 +598,35 @@ static void world_on_object_deleted(ivp_listener_object_t *self, ivp_event_objec
         }
     }
 
+    ivp_core_t *dying_core = ivp_object_get_core(ev->real_object);
+    for (uint32_t l = 0; l < ws->liquid_cap; ++l) {
+        world_liquid_record_t *lrec = ws->liquids[l].rec;
+        if (!lrec || !lrec->alive) continue;
+        if (lrec->uses_phantom && ivp_body_h_eq(lrec->phantom_body, dying)) {
+            if (lrec->attacher) {
+                ivp_buoyancy_attacher_set_deleted_listener(lrec->attacher, NULL, NULL);
+                ivp_buoyancy_attacher_destroy(lrec->attacher);
+                lrec->attacher = NULL;
+            }
+            lrec->alive = false;
+            ivp_free(ivp_world_global_allocator(), lrec, sizeof(*lrec));
+            ws->liquids[l].rec = NULL;
+            ws->liquids[l].gen++;
+            if (ws->liquids[l].gen == 0u) ws->liquids[l].gen = 1u;
+            ws->liquids[l].next_free = ws->liquid_free_head;
+            ws->liquid_free_head = l;
+            ws->liquid_count--;
+        } else if (!lrec->uses_phantom && dying_core &&
+                   ivp_set_find(&lrec->core_set.set, dying_core)) {
+            ivp_set_active_remove(&lrec->core_set, dying_core);
+        }
+    }
+
     world_body_slot_t *bs = &ws->bodies[slot];
     bs->alive = 0u;
     bs->awake = 0u;
+    bs->prev_awake = UINT32_MAX;
+    bs->next_awake = UINT32_MAX;
     bs->obj = NULL;
     bs->shape = NULL;
     bs->gen++;
@@ -498,9 +646,11 @@ static void world_fill_pair_event(const world_state_t *ws,
     uint32_t sa = UINT32_MAX, sb = UINT32_MAX;
     bool ok_a = world_slot_from_obj(ws, oa, &sa);
     bool ok_b = world_slot_from_obj(ws, ob, &sb);
-    bool listen = (ok_a && ws->bodies[sa].listen_collisions) ||
-                  (ok_b && ws->bodies[sb].listen_collisions);
-    *should_emit = listen;
+    bool listen_a = ok_a && ws->bodies[sa].listen_collisions != 0u;
+    bool listen_b = ok_b && ws->bodies[sb].listen_collisions != 0u;
+    *should_emit = listen_a || listen_b;
+    out->flags = (listen_a ? IVP_WORLD_EVENT_FLAG_LISTEN_A : 0u) |
+                 (listen_b ? IVP_WORLD_EVENT_FLAG_LISTEN_B : 0u);
     out->body_a = ok_a ? (ivp_body_h_t){ sa, ws->bodies[sa].gen } : ivp_body_invalid();
     out->body_b = ok_b ? (ivp_body_h_t){ sb, ws->bodies[sb].gen } : ivp_body_invalid();
     out->joint = ivp_joint_invalid();
@@ -522,6 +672,7 @@ static void world_on_post_collision(void *ctx, const ivp_collision_event_t *ev)
     out.kind = IVP_WORLD_EVENT_COLLISION;
     out.contact_point_ws = ev->contact_point;
     out.contact_normal_ws = ev->contact_normal;
+    out.contact_speed_ws = ev->speed;
     out.speed_or_force = ev->closing_speed;
     world_push_event(ws, &out);
 }
@@ -590,6 +741,19 @@ static void world_on_spring_broken(void *ctx, ivp_spring_state_t *spring)
     world_push_event(ws, &out);
 }
 
+static void world_on_buoyancy_attacher_deleted(void *ctx,
+                                               ivp_buoyancy_attacher_t *attacher)
+{
+    (void)attacher;
+    ivp_world_t *world = (ivp_world_t *)ivp_world_arena_tls_world();
+    uintptr_t tag = (uintptr_t)ctx;
+    if (!world || tag == 0u) return;
+    world_state_t *ws = world_state_of(world);
+    uint32_t slot = (uint32_t)(tag - 1u);
+    if (slot >= ws->liquid_cap || !ws->liquids[slot].rec) return;
+    ws->liquids[slot].rec->attacher = NULL;
+}
+
 static void world_point_force_controller(const ivp_event_sim_t *event_sim,
                                          ivp_object_t *obj,
                                          void *ctx)
@@ -604,6 +768,24 @@ static void world_point_force_controller(const ivp_event_sim_t *event_sim,
     ivp_transform_point(&pos_ws, &core->m_world_f_core_last_psi, &rec->force_pos_cs);
     ivp_vec3r_scale(&imp_ws, &rec->force_ws, event_sim->delta_time);
     ivp_core_async_push_ws(core, &pos_ws, &imp_ws);
+}
+
+static void world_core_impulse_force_controller(const ivp_event_sim_t *event_sim,
+                                                ivp_object_t *obj,
+                                                void *ctx)
+{
+    world_joint_record_t *rec = (world_joint_record_t *)ctx;
+    if (!rec || !rec->alive || !obj || obj != rec->force_obj) return;
+    ivp_core_t *core = ivp_object_get_core(obj);
+    if (!core) return;
+    ivp_transform_r_t m;
+    ivp_core_calc_at_matrix(core, ivp_environment_get_time(event_sim->environment), &m);
+    ivp_vec3r_t local;
+    ivp_transform_inv_dir(&local, &m, &rec->force_ws);
+    const ivp_vec3f_t point_cs = ivp_vec3f_from_r(&rec->force_pos_cs);
+    const ivp_vec3f_t force_cs = ivp_vec3f_from_r(&local);
+    const ivp_vec3f_t force_ws = ivp_vec3f_from_r(&rec->force_ws);
+    ivp_core_async_push_core(core, &point_cs, &force_cs, &force_ws);
 }
 
 /* ── Growth helpers (inside arena) ──────────────────────────────────────── */
@@ -628,6 +810,8 @@ static bool world_grow_bodies(world_state_t *ws, uint32_t new_cap)
     for (uint32_t i = ws->body_cap; i < new_cap; ++i) {
         new_slots[i].gen = 1u;
         new_slots[i].next_free = (i + 1u < new_cap) ? (i + 1u) : ws->body_free_head;
+        new_slots[i].prev_awake = UINT32_MAX;
+        new_slots[i].next_awake = UINT32_MAX;
     }
     ws->body_free_head = ws->body_cap;
     ws->bodies = new_slots;
@@ -688,9 +872,11 @@ void ivp_world_config_init(ivp_world_config_t *cfg)
     cfg->delta_psi_time = env_cfg.delta_psi_time;
     cfg->freeze_params = env_cfg.freeze_params;
     cfg->anomaly_config = env_cfg.anomaly_config;
+    cfg->collision_filter = IVP_WORLD_FILTER_GROUP_AND_LAYER;
     cfg->arena_capacity = 0u;
     cfg->initial_body_capacity = 64u;
     cfg->initial_joint_capacity = 32u;
+    cfg->event_ring_capacity = 0u;
     cfg->clear_scratch_arenas = true;
     cfg->record_events = true;
 }
@@ -735,14 +921,19 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
 
     ws->clear_scratch_arenas = cfg.clear_scratch_arenas;
     ws->record_events = cfg.record_events;
+    ws->event_auto_grow = (cfg.event_ring_capacity == 0u);
     ws->body_free_head = UINT32_MAX;
+    ws->awake_head = UINT32_MAX;
+    ws->awake_tail = UINT32_MAX;
+    ws->awake_count = 0u;
     ws->joint_free_head = UINT32_MAX;
     ws->liquid_free_head = UINT32_MAX;
 
     uint32_t init_bodies = cfg.initial_body_capacity ? cfg.initial_body_capacity : 64u;
     uint32_t init_joints = cfg.initial_joint_capacity ? cfg.initial_joint_capacity : 32u;
-    ws->events = (ivp_world_event_t *)ivp_alloc(ra, WORLD_EVENT_RING_CAP * sizeof(*ws->events));
-    ws->event_cap = WORLD_EVENT_RING_CAP;
+    uint32_t init_events = cfg.event_ring_capacity ? cfg.event_ring_capacity : WORLD_EVENT_RING_CAP;
+    ws->events = (ivp_world_event_t *)ivp_alloc(ra, (size_t)init_events * sizeof(*ws->events));
+    ws->event_cap = init_events;
 
     if (!ws->events ||
         !world_grow_bodies(ws, init_bodies) ||
@@ -765,7 +956,12 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
     env_cfg.initial_controller_capacity = (int)init_joints;
     env_cfg.parallel_worker_count = 1;
     env_cfg.disable_performance_counter = true;
-    env_cfg.collision_filter = ivp_collision_filter_group();
+    if (cfg.collision_filter == IVP_WORLD_FILTER_NONE) {
+        env_cfg.collision_filter = ivp_collision_filter_allow_all();
+    } else {
+        env_cfg.collision_filter =
+            ivp_collision_filter_callback(world_group_and_layer_filter, NULL);
+    }
 
     ws->env = ivp_environment_create(&env_cfg);
     if (!ws->env) {
@@ -782,6 +978,7 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
 
     ivp_environment_set_client_data_compare(ws->env, world_client_id_compare);
 
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
     ws->object_listener.event_object_revived = world_on_object_revived;
     ws->object_listener.event_object_frozen = world_on_object_frozen;
     ws->object_listener.event_object_deleted = world_on_object_deleted;
@@ -796,7 +993,13 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
     ws->collision_listener.post_collision_fn = world_on_post_collision;
     ws->collision_listener.friction_created_fn = world_on_friction_created;
     ws->collision_listener.friction_deleted_fn = world_on_friction_deleted;
-    ivp_environment_add_collision_listener_global(ws->env, &ws->collision_listener);
+    if (ivp_environment_add_collision_listener_global(ws->env, &ws->collision_listener) != 0 ||
+        ivp_world_arena_failures(world->arena) != failures_before) {
+        ivp_world_arena_tls_leave(scope);
+        ivp_world_destroy(world);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
 
     ivp_world_arena_tls_leave(scope);
     ivp_result_set(result, IVP_OK);
@@ -859,9 +1062,41 @@ ivp_time_t ivp_world_time(const ivp_world_t *world)
     return ws->env ? ivp_environment_get_time(ws->env) : 0.0;
 }
 
+ivp_time_t ivp_world_next_psi_time(const ivp_world_t *world)
+{
+    if (!world) return 0.0;
+    const world_state_t *ws = world_state_of(world);
+    return ws->env ? ivp_environment_get_next_psi_time(ws->env) : 0.0;
+}
+
 uint64_t ivp_world_psi_count(const ivp_world_t *world)
 {
     return world ? world_state_of(world)->psi_count : 0u;
+}
+
+int16_t ivp_world_movement_check_countdown(const ivp_world_t *world)
+{
+    if (!world) return 0;
+    const world_state_t *ws = world_state_of(world);
+    return ws->env ? (int16_t)ivp_environment_get_movement_check_countdown(ws->env) : 0;
+}
+
+void ivp_world_set_movement_check_countdown(ivp_world_t *world, int16_t countdown)
+{
+    if (!world) return;
+    world_state_t *ws = world_state_of(world);
+    if (ws->env) {
+        ivp_environment_set_movement_check_countdown(ws->env, (short)countdown);
+    }
+}
+
+void ivp_world_reset_replay_clock(ivp_world_t *world, ivp_time_t next_psi_time)
+{
+    if (!world) return;
+    world_state_t *ws = world_state_of(world);
+    if (ws->env) {
+        ivp_environment_reset_replay_clock(ws->env, next_psi_time);
+    }
 }
 
 void ivp_world_set_gravity(ivp_world_t *world, const ivp_vec3r_t *gravity)
@@ -889,6 +1124,21 @@ void ivp_world_set_collision_tolerance(ivp_world_t *world, ivp_real_t tolerance)
 size_t ivp_world_memory_used(const ivp_world_t *world)
 {
     return world ? ivp_world_arena_used(world->arena) : 0u;
+}
+
+size_t ivp_world_allocation_failures(const ivp_world_t *world)
+{
+    return world ? ivp_world_arena_failures(world->arena) : 0u;
+}
+
+size_t ivp_world_joint_count(const ivp_world_t *world)
+{
+    return world ? (size_t)world_state_of(world)->joint_count : 0u;
+}
+
+size_t ivp_world_liquid_count(const ivp_world_t *world)
+{
+    return world ? (size_t)world_state_of(world)->liquid_count : 0u;
 }
 
 static uint64_t world_fnv_bytes(uint64_t h, const void *data, size_t n)
@@ -1030,11 +1280,14 @@ ivp_body_h_t ivp_world_create_body(ivp_world_t *world,
     tmpl.use_mass_center_override = desc->use_mass_center_override;
     tmpl.mass_center_override = desc->mass_center_override;
     tmpl.enable_collision_detection = desc->enable_collision;
-    tmpl.start_in_simulation = desc->start_in_simulation;
+    tmpl.start_in_simulation = false;
     tmpl.name = NULL;
     tmpl.client_data = (void *)(uintptr_t)(slot + 1u);
+    char nocoll_buf[8];
     if (desc->nocoll_group_ident[0] != '\0') {
-        tmpl.nocoll_group_ident = desc->nocoll_group_ident;
+        memcpy(nocoll_buf, desc->nocoll_group_ident, 7u);
+        nocoll_buf[7] = '\0';
+        tmpl.nocoll_group_ident = nocoll_buf;
     }
 
     ws->body_client_ids[slot] = desc->client_id;
@@ -1042,20 +1295,28 @@ ivp_body_h_t ivp_world_create_body(ivp_world_t *world,
     bs->shape = desc->shape;
     bs->alive = 1u;
     bs->unmovable = desc->unmovable ? 1u : 0u;
-    bs->awake = (!desc->unmovable && desc->start_in_simulation) ? 1u : 0u;
+    bs->awake = 0u;
+    bs->prev_awake = UINT32_MAX;
+    bs->next_awake = UINT32_MAX;
     bs->listen_collisions = desc->listen_collisions ? 1u : 0u;
 
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_object_t *obj = ivp_environment_create_object(
         ws->env, &tmpl, ivp_shape_surman(desc->shape));
     if (!obj) {
         bs->alive = 0u;
         bs->awake = 0u;
+        bs->prev_awake = UINT32_MAX;
+        bs->next_awake = UINT32_MAX;
         bs->shape = NULL;
         bs->next_free = ws->body_free_head;
         ws->body_free_head = slot;
         ws->body_client_ids[slot] = 0u;
         ivp_world_arena_tls_leave(scope);
-        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        ivp_result_set(result,
+                       ivp_world_arena_failures(world->arena) != failures_before
+                           ? IVP_ERR_OUT_OF_MEMORY
+                           : IVP_ERR_INVALID_ARG);
         return ivp_body_invalid();
     }
 
@@ -1067,6 +1328,12 @@ ivp_body_h_t ivp_world_create_body(ivp_world_t *world,
     }
     if (desc->layer_mask != 0xFFFFFFFFu) {
         ivp_object_set_layer_mask(obj, desc->layer_mask);
+    }
+    if (desc->start_in_simulation && !desc->unmovable) {
+        ivp_object_ensure_in_simulation_now(obj);
+        if (!ivp_object_is_frozen(obj) && !bs->awake) {
+            world_awake_list_push_tail(ws, slot);
+        }
     }
 
     ivp_body_h_t handle;
@@ -1131,6 +1398,27 @@ ivp_result_t ivp_world_body_client_id(const ivp_world_t *world,
     return IVP_OK;
 }
 
+ivp_result_t ivp_world_body_get_state(const ivp_world_t *world,
+                                      ivp_body_h_t body,
+                                      ivp_world_body_state_t *out_state)
+{
+    if (!world || !out_state) return IVP_ERR_INVALID_ARG;
+    const world_state_t *ws = world_state_of(world);
+    world_body_slot_t *bs = world_get_body_slot(ws, body);
+    if (!bs) return IVP_NOT_FOUND;
+    memset(out_state, 0, sizeof(*out_state));
+    out_state->client_id = ws->body_client_ids[body.slot];
+    ivp_object_get_position(bs->obj, &out_state->position);
+    ivp_object_get_orientation(bs->obj, &out_state->orientation);
+    ivp_object_get_speed(bs->obj, &out_state->linear_velocity);
+    ivp_object_get_rot_speed(bs->obj, &out_state->angular_velocity);
+    out_state->movement_state = (ivp_movement_type_t)bs->obj->object_movement_state;
+    out_state->unmovable = ivp_object_is_unmoveable(bs->obj);
+    out_state->pinned = ivp_object_get_core_const(bs->obj)->pinned;
+    out_state->phantom = ivp_object_get_controller_phantom(bs->obj) != NULL;
+    return IVP_OK;
+}
+
 ivp_result_t ivp_world_body_get_pose(const ivp_world_t *world,
                                      ivp_body_h_t body,
                                      ivp_vec3r_t *out_pos,
@@ -1147,6 +1435,18 @@ ivp_result_t ivp_world_body_get_pose(const ivp_world_t *world,
     return IVP_OK;
 }
 
+ivp_result_t ivp_world_body_get_transform_at(const ivp_world_t *world,
+                                             ivp_body_h_t body,
+                                             ivp_transform_r_t *out_world_f_object)
+{
+    if (!world || !out_world_f_object) return IVP_ERR_INVALID_ARG;
+    const world_state_t *ws = world_state_of(world);
+    world_body_slot_t *bs = world_get_body_slot(ws, body);
+    if (!bs) return IVP_NOT_FOUND;
+    ivp_object_get_m_world_f_object_AT(bs->obj, out_world_f_object);
+    return IVP_OK;
+}
+
 ivp_result_t ivp_world_body_get_core_pose(const ivp_world_t *world,
                                           ivp_body_h_t body,
                                           ivp_vec3r_t *out_pos,
@@ -1158,6 +1458,20 @@ ivp_result_t ivp_world_body_get_core_pose(const ivp_world_t *world,
     if (!bs) return IVP_NOT_FOUND;
     if (out_pos) ivp_object_get_position(bs->obj, out_pos);
     if (out_quat) ivp_object_get_orientation(bs->obj, out_quat);
+    return IVP_OK;
+}
+
+ivp_result_t ivp_world_body_get_core_transform_at(const ivp_world_t *world,
+                                                  ivp_body_h_t body,
+                                                  ivp_transform_r_t *out_world_f_core)
+{
+    if (!world || !out_world_f_core) return IVP_ERR_INVALID_ARG;
+    const world_state_t *ws = world_state_of(world);
+    world_body_slot_t *bs = world_get_body_slot(ws, body);
+    if (!bs || !ws->env) return IVP_NOT_FOUND;
+    ivp_core_calc_at_matrix(ivp_object_get_core_const(bs->obj),
+                            ivp_environment_get_time(ws->env),
+                            out_world_f_core);
     return IVP_OK;
 }
 
@@ -1246,6 +1560,49 @@ ivp_result_t ivp_world_body_apply_impulse_ws(ivp_world_t *world,
     return IVP_OK;
 }
 
+ivp_result_t ivp_world_body_apply_impulse_core(ivp_world_t *world,
+                                               ivp_body_h_t body,
+                                               const ivp_vec3f_t *point_cs,
+                                               const ivp_vec3f_t *impulse_cs,
+                                               const ivp_vec3f_t *impulse_ws)
+{
+    if (!world || !point_cs || !impulse_cs || !impulse_ws) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
+    if (!bs) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_NOT_FOUND;
+    }
+    ivp_core_async_push_core(ivp_object_get_core(bs->obj),
+                             point_cs, impulse_cs, impulse_ws);
+    ivp_world_arena_tls_leave(scope);
+    return IVP_OK;
+}
+
+ivp_result_t ivp_world_body_apply_impulse_core_ws(ivp_world_t *world,
+                                                  ivp_body_h_t body,
+                                                  const ivp_vec3f_t *point_cs,
+                                                  const ivp_vec3r_t *impulse_ws)
+{
+    if (!world || !point_cs || !impulse_ws) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
+    if (!bs) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_NOT_FOUND;
+    }
+    ivp_core_t *core = ivp_object_get_core(bs->obj);
+    ivp_transform_r_t object_to_world;
+    ivp_object_get_m_world_f_object_AT(bs->obj, &object_to_world);
+    ivp_vec3r_t object_direction;
+    ivp_transform_inv_dir(&object_direction, &object_to_world, impulse_ws);
+    const ivp_vec3f_t local = ivp_vec3f_from_r(&object_direction);
+    const ivp_vec3f_t rounded_world = ivp_vec3f_from_r(impulse_ws);
+    ivp_core_async_push_core(core, point_cs, &local, &rounded_world);
+    ivp_world_arena_tls_leave(scope);
+    return IVP_OK;
+}
+
 ivp_result_t ivp_world_body_beam(ivp_world_t *world,
                                  ivp_body_h_t body,
                                  const ivp_vec3r_t *pos_ws,
@@ -1286,14 +1643,19 @@ ivp_result_t ivp_world_body_set_unmovable(ivp_world_t *world,
 {
     if (!world) return IVP_ERR_INVALID_ARG;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
-    world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
+    world_state_t *ws = world_state_of(world);
+    world_body_slot_t *bs = world_get_body_slot(ws, body);
     if (!bs) {
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
     }
     ivp_object_change_unmovable(bs->obj, unmovable);
     bs->unmovable = unmovable ? 1u : 0u;
-    if (unmovable) bs->awake = 0u;
+    if (unmovable) {
+        world_awake_list_remove(ws, body.slot);
+    } else if (!ivp_object_is_frozen(bs->obj)) {
+        world_awake_list_push_tail(ws, body.slot);
+    }
     ivp_world_arena_tls_leave(scope);
     return IVP_OK;
 }
@@ -1346,7 +1708,44 @@ ivp_result_t ivp_world_body_set_layer_mask(ivp_world_t *world,
     return IVP_OK;
 }
 
+ivp_result_t ivp_world_body_set_listen_collisions(ivp_world_t *world,
+                                                  ivp_body_h_t body,
+                                                  bool enable)
+{
+    if (!world) return IVP_ERR_INVALID_ARG;
+    world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
+    if (!bs) return IVP_NOT_FOUND;
+    bs->listen_collisions = enable ? 1u : 0u;
+    return IVP_OK;
+}
+
+bool ivp_world_body_get_listen_collisions(const ivp_world_t *world,
+                                          ivp_body_h_t body)
+{
+    if (!world) return false;
+    world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
+    return bs != NULL && bs->listen_collisions != 0u;
+}
+
 ivp_result_t ivp_world_body_wake(ivp_world_t *world, ivp_body_h_t body)
+{
+    if (!world) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_body_slot_t *bs = world_get_body_slot(ws, body);
+    if (!bs) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_NOT_FOUND;
+    }
+    ivp_object_ensure_in_simulation_now(bs->obj);
+    if (!bs->unmovable && !ivp_object_is_frozen(bs->obj)) {
+        world_awake_list_push_tail(ws, body.slot);
+    }
+    ivp_world_arena_tls_leave(scope);
+    return IVP_OK;
+}
+
+ivp_result_t ivp_world_body_ensure_in_simulation(ivp_world_t *world, ivp_body_h_t body)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
@@ -1355,8 +1754,7 @@ ivp_result_t ivp_world_body_wake(ivp_world_t *world, ivp_body_h_t body)
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
     }
-    ivp_object_ensure_in_simulation_now(bs->obj);
-    if (!bs->unmovable) bs->awake = 1u;
+    ivp_object_ensure_in_simulation(bs->obj);
     ivp_world_arena_tls_leave(scope);
     return IVP_OK;
 }
@@ -1369,12 +1767,25 @@ bool ivp_world_body_is_awake(const ivp_world_t *world, ivp_body_h_t body)
     return !ivp_object_is_frozen(bs->obj);
 }
 
+bool ivp_world_body_is_phantom(const ivp_world_t *world, ivp_body_h_t body)
+{
+    if (!world) return false;
+    world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
+    return bs != NULL && ivp_object_get_controller_phantom(bs->obj) != NULL;
+}
+
+size_t ivp_world_awake_body_count(const ivp_world_t *world)
+{
+    return world ? (size_t)world_state_of(world)->awake_count : 0u;
+}
+
 size_t ivp_world_list_awake_bodies(const ivp_world_t *world,
                                    ivp_body_h_t *out_handles,
                                    size_t max_handles)
 {
     if (!world) return 0u;
     const world_state_t *ws = world_state_of(world);
+    if (ws->awake_count == 0u) return 0u;
     size_t count = 0u;
     for (uint32_t i = 0; i < ws->body_cap; ++i) {
         const world_body_slot_t *bs = &ws->bodies[i];
@@ -1385,7 +1796,29 @@ size_t ivp_world_list_awake_bodies(const ivp_world_t *world,
                 out_handles[count].gen = bs->gen;
             }
             count++;
+            if (count == (size_t)ws->awake_count) break;
         }
+    }
+    return count;
+}
+
+size_t ivp_world_list_awake_bodies_revival_order(const ivp_world_t *world,
+                                                 ivp_body_h_t *out_handles,
+                                                 size_t max_handles)
+{
+    if (!world) return 0u;
+    const world_state_t *ws = world_state_of(world);
+    size_t count = 0u;
+    for (uint32_t s = ws->awake_tail; s != UINT32_MAX; s = ws->bodies[s].prev_awake) {
+        const world_body_slot_t *bs = &ws->bodies[s];
+        if (!bs->alive || bs->unmovable || !bs->obj || ivp_object_is_frozen(bs->obj)) {
+            continue;
+        }
+        if (out_handles && count < max_handles) {
+            out_handles[count].slot = s;
+            out_handles[count].gen = bs->gen;
+        }
+        count++;
     }
     return count;
 }
@@ -1399,10 +1832,22 @@ void ivp_joint_desc_init(ivp_joint_desc_t *desc, ivp_joint_kind_t kind)
     desc->kind = kind;
     desc->body_a = ivp_body_invalid();
     desc->body_b = ivp_body_invalid();
-    desc->use_world_anchor = true;
+    desc->use_world_anchor = (kind != IVP_JOINT_SPRING &&
+                              kind != IVP_JOINT_POINT_FORCE &&
+                              kind != IVP_JOINT_CORE_IMPULSE_FORCE);
     desc->axis_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.0), IVP_REAL(0.0));
     desc->tau = IVP_REAL(1.0);
     desc->damping = IVP_REAL(1.0);
+}
+
+static void world_apply_constraint_break_params(ivp_constraint_state_t *st,
+                                                const ivp_joint_desc_t *desc)
+{
+    st->tau = desc->tau;
+    st->damping = desc->damping;
+    st->break_force_threshold = desc->break_force_threshold;
+    st->break_torque_threshold = desc->break_torque_threshold;
+    st->force_exceed_action = desc->force_exceed_action;
 }
 
 ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
@@ -1438,12 +1883,7 @@ ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
         obj_b = sb->obj;
     }
 
-    if (desc->kind != IVP_JOINT_SPRING && !obj_b) {
-        ivp_world_arena_tls_leave(scope);
-        ivp_result_set(result, IVP_ERR_INVALID_ARG);
-        return ivp_joint_invalid();
-    }
-    if (desc->kind == IVP_JOINT_SPRING && !obj_a && !obj_b) {
+    if (!obj_a && !obj_b) {
         ivp_world_arena_tls_leave(scope);
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return ivp_joint_invalid();
@@ -1480,33 +1920,92 @@ ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
     switch (desc->kind) {
     case IVP_JOINT_BALL_SOCKET:
         if (desc->use_world_anchor) {
-            ivp_constraint_init_ball_socket_ws(&rec->constraint, obj_a,
-                                               &desc->anchor_ws, obj_b);
+            ivp_constraint_template_t tmpl;
+            ivp_constraint_template_init(&tmpl);
+            ivp_constraint_template_set_ballsocket_ws(&tmpl, obj_a, &desc->anchor_ws, obj_b);
+            tmpl.force_factor = desc->tau;
+            tmpl.damp_factor = desc->damping;
+            ivp_constraint_init_from_template(&rec->constraint, &tmpl);
         } else {
             ivp_constraint_init_ball_socket(&rec->constraint, obj_a,
                                             &desc->anchor_a_os, obj_b,
                                             &desc->anchor_b_os);
         }
-        rec->constraint.tau = desc->tau;
-        rec->constraint.damping = desc->damping;
-        rec->constraint.break_force_threshold = desc->break_force_threshold;
-        rec->constraint.break_torque_threshold = desc->break_torque_threshold;
-        rec->constraint.force_exceed_action = desc->force_exceed_action;
+        world_apply_constraint_break_params(&rec->constraint, desc);
         rec->controller = ivp_environment_add_controller(
             ws->env, IVP_CP_CONSTRAINTS, ivp_controller_constraint, &rec->constraint);
         break;
 
-    case IVP_JOINT_HINGE:
-        ivp_constraint_init_hinge_ws(&rec->constraint, obj_a, &desc->anchor_ws,
-                                     &desc->axis_ws, obj_b);
-        rec->constraint.tau = desc->tau;
-        rec->constraint.damping = desc->damping;
-        rec->constraint.break_force_threshold = desc->break_force_threshold;
-        rec->constraint.break_torque_threshold = desc->break_torque_threshold;
-        rec->constraint.force_exceed_action = desc->force_exceed_action;
+    case IVP_JOINT_BALL_SOCKET_TENSE: {
+        ivp_constraint_template_t tmpl;
+        ivp_constraint_template_init(&tmpl);
+        if (desc->use_world_anchor) {
+            ivp_vec3r_t anchor_os = desc->anchor_ws;
+            ivp_vec3r_t delta_os = ivp_vec3r(
+                desc->anchor_b_ws.k[0] - desc->anchor_ws.k[0],
+                desc->anchor_b_ws.k[1] - desc->anchor_ws.k[1],
+                desc->anchor_b_ws.k[2] - desc->anchor_ws.k[2]);
+            if (obj_a) {
+                ivp_transform_r_t ref;
+                ivp_object_get_m_world_f_object_AT(obj_a, &ref);
+                ivp_vec3r_t delta_ws = delta_os;
+                ivp_transform_inv_point(&anchor_os, &ref, &desc->anchor_ws);
+                ivp_transform_inv_dir(&delta_os, &ref, &delta_ws);
+            }
+            ivp_constraint_template_set_ballsocket_tense_Ros(
+                &tmpl, obj_a, &anchor_os, obj_b, &delta_os);
+        } else {
+            ivp_constraint_template_set_ballsocket_tense_Ros(
+                &tmpl, obj_a, &desc->anchor_a_os, obj_b, &desc->anchor_b_os);
+        }
+        tmpl.force_factor = desc->tau;
+        tmpl.damp_factor = desc->damping;
+        ivp_constraint_init_from_template(&rec->constraint, &tmpl);
+        world_apply_constraint_break_params(&rec->constraint, desc);
         rec->controller = ivp_environment_add_controller(
             ws->env, IVP_CP_CONSTRAINTS, ivp_controller_constraint, &rec->constraint);
         break;
+    }
+
+    case IVP_JOINT_HINGE: {
+        ivp_constraint_template_t tmpl;
+        ivp_constraint_template_init(&tmpl);
+        ivp_constraint_template_set_constraint_ws(&tmpl, obj_a, &desc->anchor_ws,
+                                                  &desc->axis_ws, 3u, 2u, obj_b, NULL);
+        if (desc->axis_limited) {
+            ivp_constraint_template_limit_axis(&tmpl, 5, desc->axis_lower, desc->axis_upper);
+        }
+        tmpl.force_factor = desc->tau;
+        tmpl.damp_factor = desc->damping;
+        if (desc->limit_stiffness > IVP_REAL(0.0)) {
+            tmpl.limited_axis_stiffness = desc->limit_stiffness;
+        }
+        ivp_constraint_init_from_template(&rec->constraint, &tmpl);
+        world_apply_constraint_break_params(&rec->constraint, desc);
+        rec->controller = ivp_environment_add_controller(
+            ws->env, IVP_CP_CONSTRAINTS, ivp_controller_constraint, &rec->constraint);
+        break;
+    }
+
+    case IVP_JOINT_SLIDER: {
+        ivp_constraint_template_t tmpl;
+        ivp_constraint_template_init(&tmpl);
+        ivp_constraint_template_set_constraint_ws(&tmpl, obj_a, &desc->anchor_ws,
+                                                  &desc->axis_ws, 2u, 3u, obj_b, NULL);
+        if (desc->axis_limited) {
+            ivp_constraint_template_limit_axis(&tmpl, 2, desc->axis_lower, desc->axis_upper);
+        }
+        tmpl.force_factor = desc->tau;
+        tmpl.damp_factor = desc->damping;
+        if (desc->limit_stiffness > IVP_REAL(0.0)) {
+            tmpl.limited_axis_stiffness = desc->limit_stiffness;
+        }
+        ivp_constraint_init_from_template(&rec->constraint, &tmpl);
+        world_apply_constraint_break_params(&rec->constraint, desc);
+        rec->controller = ivp_environment_add_controller(
+            ws->env, IVP_CP_CONSTRAINTS, ivp_controller_constraint, &rec->constraint);
+        break;
+    }
 
     case IVP_JOINT_FIXED:
         if (desc->use_world_anchor) {
@@ -1515,11 +2014,7 @@ ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
             ivp_constraint_init_fixed(&rec->constraint, obj_a, &desc->anchor_a_os,
                                       obj_b, &desc->anchor_b_os);
         }
-        rec->constraint.tau = desc->tau;
-        rec->constraint.damping = desc->damping;
-        rec->constraint.break_force_threshold = desc->break_force_threshold;
-        rec->constraint.break_torque_threshold = desc->break_torque_threshold;
-        rec->constraint.force_exceed_action = desc->force_exceed_action;
+        world_apply_constraint_break_params(&rec->constraint, desc);
         rec->controller = ivp_environment_add_controller(
             ws->env, IVP_CP_CONSTRAINTS, ivp_controller_constraint, &rec->constraint);
         break;
@@ -1527,19 +2022,32 @@ ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
     case IVP_JOINT_CARDAN:
         ivp_constraint_init_cardan_ws(&rec->constraint, obj_a, &desc->anchor_ws,
                                       &desc->axis_ws, obj_b);
-        rec->constraint.tau = desc->tau;
-        rec->constraint.damping = desc->damping;
-        rec->constraint.break_force_threshold = desc->break_force_threshold;
-        rec->constraint.break_torque_threshold = desc->break_torque_threshold;
-        rec->constraint.force_exceed_action = desc->force_exceed_action;
+        world_apply_constraint_break_params(&rec->constraint, desc);
         rec->controller = ivp_environment_add_controller(
             ws->env, IVP_CP_CONSTRAINTS, ivp_controller_constraint, &rec->constraint);
         break;
 
-    case IVP_JOINT_SPRING:
+    case IVP_JOINT_SPRING: {
+        ivp_vec3r_t a_os = desc->anchor_a_os;
+        ivp_vec3r_t b_os = desc->anchor_b_os;
+        if (desc->use_world_anchor) {
+            if (obj_a) {
+                ivp_transform_r_t ma;
+                ivp_object_get_m_world_f_object_AT(obj_a, &ma);
+                ivp_transform_inv_point(&a_os, &ma, &desc->anchor_ws);
+            } else {
+                a_os = desc->anchor_ws;
+            }
+            if (obj_b) {
+                ivp_transform_r_t mb;
+                ivp_object_get_m_world_f_object_AT(obj_b, &mb);
+                ivp_transform_inv_point(&b_os, &mb, &desc->anchor_b_ws);
+            } else {
+                b_os = desc->anchor_b_ws;
+            }
+        }
         ivp_spring_state_init(&rec->spring);
-        ivp_spring_state_setup(&rec->spring, obj_a, &desc->anchor_a_os,
-                               obj_b, &desc->anchor_b_os,
+        ivp_spring_state_setup(&rec->spring, obj_a, &a_os, obj_b, &b_os,
                                desc->stiffness, desc->spring_damping,
                                desc->rest_length);
         rec->spring.rel_pos_damp = desc->rel_pos_damp;
@@ -1556,18 +2064,48 @@ ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
         rec->controller = ivp_environment_add_controller(
             ws->env, IVP_CP_ACTUATOR, ivp_controller_spring, &rec->spring);
         break;
+    }
 
-    case IVP_JOINT_POINT_FORCE:
-        rec->force_obj = obj_b;
+    case IVP_JOINT_POINT_FORCE: {
+        ivp_object_t *target = obj_b ? obj_b : obj_a;
+        rec->force_obj = target;
         rec->force_pos_cs = desc->force_pos_cs;
         rec->force_ws = desc->force_ws;
         rec->controller = ivp_environment_create_core_controller(
             ws->env, IVP_CP_FORCEFIELDS, world_point_force_controller, rec);
         if (ivp_controller_handle_is_valid(rec->controller)) {
-            ivp_environment_add_controller_to_core(ws->env, rec->controller, obj_b);
-            ivp_object_ensure_in_simulation(obj_b);
+            if (!ivp_environment_add_controller_to_core(ws->env, rec->controller, target)) {
+                ivp_environment_remove_controller(ws->env, rec->controller);
+                rec->controller = ivp_controller_handle_invalid();
+            } else {
+                ivp_object_ensure_in_simulation(target);
+            }
         }
         break;
+    }
+
+    case IVP_JOINT_CORE_IMPULSE_FORCE: {
+        ivp_object_t *target = obj_b ? obj_b : obj_a;
+        rec->force_obj = target;
+        if (desc->use_world_anchor) {
+            ivp_transform_r_t core_m;
+            ivp_core_t *core = ivp_object_get_core(target);
+            ivp_core_calc_at_matrix(core, ivp_environment_get_time(ws->env), &core_m);
+            ivp_transform_inv_point(&rec->force_pos_cs, &core_m, &desc->anchor_ws);
+        } else {
+            rec->force_pos_cs = desc->force_pos_cs;
+        }
+        rec->force_ws = desc->force_ws;
+        rec->controller = ivp_environment_create_core_controller(
+            ws->env, IVP_CP_ACTUATOR, world_core_impulse_force_controller, rec);
+        if (ivp_controller_handle_is_valid(rec->controller)) {
+            if (!ivp_environment_add_controller_to_core(ws->env, rec->controller, target)) {
+                ivp_environment_remove_controller(ws->env, rec->controller);
+                rec->controller = ivp_controller_handle_invalid();
+            }
+        }
+        break;
+    }
 
     default:
         break;
@@ -1633,7 +2171,8 @@ bool ivp_world_joint_is_broken(const ivp_world_t *world, ivp_joint_h_t joint)
     if (rec->kind == IVP_JOINT_SPRING) {
         return rec->broken || rec->spring.broken;
     }
-    if (rec->kind == IVP_JOINT_POINT_FORCE) {
+    if (rec->kind == IVP_JOINT_POINT_FORCE ||
+        rec->kind == IVP_JOINT_CORE_IMPULSE_FORCE) {
         return false;
     }
     return rec->broken || rec->constraint.is_broken;
@@ -1647,13 +2186,14 @@ ivp_result_t ivp_world_joint_set_force(ivp_world_t *world,
     if (!world || !force_pos_cs || !force_ws) return IVP_ERR_INVALID_ARG;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_joint_record_t *rec = world_get_joint_rec(world_state_of(world), joint);
-    if (!rec || rec->kind != IVP_JOINT_POINT_FORCE) {
+    if (!rec || (rec->kind != IVP_JOINT_POINT_FORCE &&
+                 rec->kind != IVP_JOINT_CORE_IMPULSE_FORCE)) {
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
     }
     rec->force_pos_cs = *force_pos_cs;
     rec->force_ws = *force_ws;
-    if (rec->force_obj) {
+    if (rec->kind == IVP_JOINT_POINT_FORCE && rec->force_obj) {
         ivp_object_ensure_in_simulation(rec->force_obj);
     }
     ivp_world_arena_tls_leave(scope);
@@ -1668,6 +2208,7 @@ void ivp_liquid_desc_init(ivp_liquid_desc_t *desc,
 {
     if (!desc) return;
     memset(desc, 0, sizeof(*desc));
+    desc->phantom_body = ivp_body_invalid();
     desc->surface_normal = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(-1.0), IVP_REAL(0.0));
     desc->surface_height = -surface_y;
     desc->fluid_density = fluid_density > IVP_REAL(0.0) ? fluid_density : IVP_REAL(0.3);
@@ -1676,6 +2217,9 @@ void ivp_liquid_desc_init(ivp_liquid_desc_t *desc,
     desc->angular_drag = IVP_REAL(0.01);
     desc->torque_factor = IVP_REAL(1.0);
     desc->viscosity_factor = IVP_REAL(0.01);
+    desc->viscosity_input_factor = IVP_REAL(2.0);
+    desc->buoyancy_eps = (ivp_real_t)1.0e-10;
+    desc->simulate_wing_behavior = false;
 }
 
 ivp_liquid_h_t ivp_world_create_liquid(ivp_world_t *world,
@@ -1688,6 +2232,17 @@ ivp_liquid_h_t ivp_world_create_liquid(ivp_world_t *world,
     }
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
+
+    const bool uses_phantom = ivp_body_h_is_valid(desc->phantom_body);
+    world_body_slot_t *phantom_slot = NULL;
+    if (uses_phantom) {
+        phantom_slot = world_get_body_slot(ws, desc->phantom_body);
+        if (!phantom_slot) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_NOT_FOUND);
+            return ivp_liquid_invalid();
+        }
+    }
 
     if (ws->liquid_free_head == UINT32_MAX) {
         uint32_t next_cap = ws->liquid_cap ? ws->liquid_cap * 2u : 8u;
@@ -1706,17 +2261,67 @@ ivp_liquid_h_t ivp_world_create_liquid(ivp_world_t *world,
         return ivp_liquid_invalid();
     }
 
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
+    ivp_set_active_t *target_core_set = NULL;
+    bool new_phantom = false;
+    if (uses_phantom) {
+        ivp_controller_phantom_t *phantom = ivp_object_get_controller_phantom(phantom_slot->obj);
+        new_phantom = (phantom == NULL);
+        if (new_phantom) {
+            ivp_template_phantom_t pt;
+            ivp_template_phantom_init(&pt);
+            pt.manage_intruding_cores = true;
+            phantom = ivp_object_convert_to_phantom(phantom_slot->obj, &pt);
+        }
+        if (!phantom) {
+            ivp_free(ra, rec, sizeof(*rec));
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result,
+                           ivp_world_arena_failures(world->arena) != failures_before
+                               ? IVP_ERR_OUT_OF_MEMORY
+                               : IVP_ERR_INVALID_ARG);
+            return ivp_liquid_invalid();
+        }
+        if (new_phantom && ivp_world_arena_failures(world->arena) != failures_before) {
+            ivp_object_rollback_phantom_conversion(phantom_slot->obj);
+            ivp_free(ra, rec, sizeof(*rec));
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return ivp_liquid_invalid();
+        }
+        target_core_set = ivp_controller_phantom_get_intruding_cores(phantom);
+        if (!target_core_set) {
+            if (new_phantom) {
+                ivp_object_rollback_phantom_conversion(phantom_slot->obj);
+            }
+            ivp_free(ra, rec, sizeof(*rec));
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_INVALID_STATE);
+            return ivp_liquid_invalid();
+        }
+    } else {
+        ivp_set_active_init(&rec->core_set, ra, 16);
+        if (!rec->core_set.set.hash.elems) {
+            ivp_set_active_destroy(&rec->core_set);
+            ivp_free(ra, rec, sizeof(*rec));
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return ivp_liquid_invalid();
+        }
+        target_core_set = &rec->core_set;
+    }
+
     uint32_t slot = ws->liquid_free_head;
     ws->liquid_free_head = ws->liquids[slot].next_free;
     rec->slot = slot;
     rec->gen = ws->liquids[slot].gen;
     rec->alive = true;
+    rec->uses_phantom = uses_phantom;
+    rec->phantom_body = uses_phantom ? desc->phantom_body : ivp_body_invalid();
 
     ivp_liquid_surface_simple_init_plane(&rec->surface, &desc->surface_normal,
                                          desc->surface_height, desc->fluid_density);
     rec->surface.flow_velocity = desc->flow_velocity;
-
-    ivp_set_active_init(&rec->core_set, ra, 16);
 
     ivp_buoyancy_state_t tmpl;
     ivp_buoyancy_init_plane(&tmpl, &desc->surface_normal,
@@ -1727,18 +2332,39 @@ ivp_liquid_h_t ivp_world_create_liquid(ivp_world_t *world,
     tmpl.angular_drag = desc->angular_drag;
     tmpl.torque_factor = desc->torque_factor;
     tmpl.viscosity_factor = desc->viscosity_factor;
+    tmpl.viscosity_input_factor = desc->viscosity_input_factor;
+    if (desc->buoyancy_eps > IVP_REAL(0.0)) {
+        tmpl.buoyancy_eps = desc->buoyancy_eps;
+    }
+    tmpl.simulate_wing_behavior = desc->simulate_wing_behavior;
     ivp_buoyancy_set_liquid_surface(&tmpl, &rec->surface.base);
 
-    rec->attacher = ivp_buoyancy_attacher_create(ws->env, &tmpl, &rec->core_set);
-    if (!rec->attacher) {
-        ivp_set_active_destroy(&rec->core_set);
+    rec->attacher = ivp_buoyancy_attacher_create(ws->env, &tmpl, target_core_set);
+    if (!rec->attacher || ivp_world_arena_failures(world->arena) != failures_before) {
+        const ivp_result_t cause =
+            ivp_world_arena_failures(world->arena) != failures_before
+                ? IVP_ERR_OUT_OF_MEMORY
+                : IVP_ERR_INVALID_ARG;
+        if (rec->attacher) {
+            ivp_buoyancy_attacher_destroy(rec->attacher);
+            rec->attacher = NULL;
+        }
+        if (!uses_phantom) {
+            ivp_set_active_destroy(&rec->core_set);
+        } else if (new_phantom) {
+            ivp_object_rollback_phantom_conversion(phantom_slot->obj);
+        }
         ivp_free(ra, rec, sizeof(*rec));
         ws->liquids[slot].next_free = ws->liquid_free_head;
         ws->liquid_free_head = slot;
         ivp_world_arena_tls_leave(scope);
-        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        ivp_result_set(result, cause);
         return ivp_liquid_invalid();
     }
+
+    ivp_buoyancy_attacher_set_deleted_listener(
+        rec->attacher, world_on_buoyancy_attacher_deleted,
+        (void *)(uintptr_t)(slot + 1u));
 
     ws->liquids[slot].rec = rec;
     ws->liquid_count++;
@@ -1762,10 +2388,13 @@ ivp_result_t ivp_world_destroy_liquid(ivp_world_t *world, ivp_liquid_h_t liquid)
         return IVP_NOT_FOUND;
     }
     if (rec->attacher) {
+        ivp_buoyancy_attacher_set_deleted_listener(rec->attacher, NULL, NULL);
         ivp_buoyancy_attacher_destroy(rec->attacher);
         rec->attacher = NULL;
     }
-    ivp_set_active_destroy(&rec->core_set);
+    if (!rec->uses_phantom) {
+        ivp_set_active_destroy(&rec->core_set);
+    }
     rec->alive = false;
     ivp_free(ivp_world_global_allocator(), rec, sizeof(*rec));
     ws->liquids[liquid.slot].rec = NULL;
@@ -1777,6 +2406,11 @@ ivp_result_t ivp_world_destroy_liquid(ivp_world_t *world, ivp_liquid_h_t liquid)
 
     ivp_world_arena_tls_leave(scope);
     return IVP_OK;
+}
+
+bool ivp_world_liquid_is_alive(const ivp_world_t *world, ivp_liquid_h_t liquid)
+{
+    return world && world_get_liquid_rec(world_state_of(world), liquid) != NULL;
 }
 
 ivp_result_t ivp_world_liquid_add_body(ivp_world_t *world,
@@ -1791,6 +2425,10 @@ ivp_result_t ivp_world_liquid_add_body(ivp_world_t *world,
     if (!rec || !bs) {
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
+    }
+    if (rec->uses_phantom) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_ERR_INVALID_STATE;
     }
     ivp_core_t *core = ivp_object_get_core(bs->obj);
     if (core && !core->physical_unmoveable) {
@@ -1813,6 +2451,10 @@ ivp_result_t ivp_world_liquid_remove_body(ivp_world_t *world,
     if (!rec || !bs) {
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
+    }
+    if (rec->uses_phantom) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_ERR_INVALID_STATE;
     }
     ivp_core_t *core = ivp_object_get_core(bs->obj);
     if (core && ivp_set_find(&rec->core_set.set, core)) {
@@ -1871,7 +2513,30 @@ static void world_clear_idle_arena(ivp_arena_t *arena)
     }
 }
 
-ivp_world_snapshot_t *ivp_world_capture(ivp_world_t *world, ivp_result_t *result)
+static size_t world_collect_no_reloc_spans(const ivp_world_t *world,
+                                           const world_state_t *ws,
+                                           ivp_no_reloc_span_t spans[2])
+{
+    const uintptr_t base_u = (uintptr_t)ivp_world_arena_base(world->arena);
+    size_t span_count = 0u;
+    if (ws->body_client_ids && ws->body_cap > 0u) {
+        size_t start = (size_t)((uintptr_t)ws->body_client_ids - base_u);
+        spans[span_count].start = start;
+        spans[span_count].end = start + (size_t)ws->body_cap * sizeof(uint64_t);
+        span_count++;
+    }
+    if (ws->events && ws->event_cap > 0u) {
+        size_t start = (size_t)((uintptr_t)ws->events - base_u);
+        spans[span_count].start = start;
+        spans[span_count].end = start + (size_t)ws->event_cap * sizeof(ivp_world_event_t);
+        span_count++;
+    }
+    return span_count;
+}
+
+ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
+                                                    const ivp_world_snapshot_t *parent,
+                                                    ivp_result_t *result)
 {
     if (!world) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
@@ -1935,24 +2600,12 @@ ivp_world_snapshot_t *ivp_world_capture(ivp_world_t *world, ivp_result_t *result
         ivp_free(host, tmp, (size_t)ws->body_count * sizeof(*tmp));
     }
 
-    const uintptr_t base_u = (uintptr_t)ivp_world_arena_base(world->arena);
     ivp_no_reloc_span_t spans[2];
-    size_t span_count = 0u;
-    if (ws->body_client_ids && ws->body_cap > 0u) {
-        size_t start = (size_t)((uintptr_t)ws->body_client_ids - base_u);
-        spans[span_count].start = start;
-        spans[span_count].end = start + (size_t)ws->body_cap * sizeof(uint64_t);
-        span_count++;
-    }
-    if (ws->events && ws->event_cap > 0u) {
-        size_t start = (size_t)((uintptr_t)ws->events - base_u);
-        spans[span_count].start = start;
-        spans[span_count].end = start + (size_t)ws->event_cap * sizeof(ivp_world_event_t);
-        span_count++;
-    }
+    size_t span_count = world_collect_no_reloc_spans(world, ws, spans);
 
     const ivp_world_image_t *parent_img =
-        world->last_snap ? &world->last_snap->image : NULL;
+        parent ? &parent->image
+               : (world->last_snap ? &world->last_snap->image : NULL);
     ivp_result_t cap_res = ivp_world_arena_capture(
         world->arena, parent_img, spans, span_count, &snap->image);
     if (cap_res != IVP_OK) {
@@ -1969,17 +2622,45 @@ ivp_world_snapshot_t *ivp_world_capture(ivp_world_t *world, ivp_result_t *result
     return snap;
 }
 
-ivp_result_t ivp_world_restore(ivp_world_t *world,
-                               const ivp_world_snapshot_t *snap)
+ivp_world_snapshot_t *ivp_world_capture(ivp_world_t *world, ivp_result_t *result)
+{
+    return ivp_world_capture_with_parent(world, NULL, result);
+}
+
+ivp_result_t ivp_world_validate_snapshot(const ivp_world_t *world,
+                                         const ivp_world_snapshot_t *snap)
 {
     if (!world || !snap) return IVP_ERR_INVALID_ARG;
+    return ivp_world_arena_validate_image(world->arena, &snap->image);
+}
 
-    ivp_result_t valid = ivp_world_arena_validate_image(world->arena, &snap->image);
-    if (valid != IVP_OK) return valid;
-
+ivp_result_t ivp_world_prepare_restore(ivp_world_t *world,
+                                       const ivp_world_snapshot_t *snap)
+{
+    if (!world || !snap) return IVP_ERR_INVALID_ARG;
+    ivp_result_t prep = ivp_world_arena_prepare_restore(world->arena, &snap->image);
+    if (prep != IVP_OK) return prep;
     if (!world_reserve_shapes(world, snap->shape_count)) {
         return IVP_ERR_OUT_OF_MEMORY;
     }
+    return IVP_OK;
+}
+
+bool ivp_world_matches_snapshot(const ivp_world_t *world,
+                                const ivp_world_snapshot_t *snap)
+{
+    if (!world || !snap) return false;
+    const world_state_t *ws = world_state_of(world);
+    ivp_no_reloc_span_t spans[2];
+    size_t span_count = world_collect_no_reloc_spans(world, ws, spans);
+    return ivp_world_arena_matches(world->arena, &snap->image, spans, span_count);
+}
+
+ivp_result_t ivp_world_restore(ivp_world_t *world,
+                               const ivp_world_snapshot_t *snap)
+{
+    ivp_result_t prep = ivp_world_prepare_restore(world, snap);
+    if (prep != IVP_OK) return prep;
 
     ivp_result_t res = ivp_world_arena_restore(world->arena, &snap->image);
     if (res != IVP_OK) return res;
@@ -2036,11 +2717,16 @@ void ivp_world_snapshot_get_stats(const ivp_world_snapshot_t *snap,
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!snap) return;
+    const size_t unique_pages = snap->image.page_count - snap->image.shared_pages;
     out->used_bytes = snap->image.used_bytes;
     out->page_size = IVP_COW_PAGE_SIZE;
     out->total_pages = snap->image.page_count;
     out->shared_pages = snap->image.shared_pages;
     out->unique_bytes = snap->image.unique_bytes;
+    out->snapshot_own_bytes = sizeof(struct ivp_world_snapshot) +
+                              snap->image.page_count * sizeof(ivp_cow_page_t *) +
+                              snap->shape_count * sizeof(ivp_shape_t *) +
+                              unique_pages * sizeof(ivp_cow_page_t);
     out->retained_shapes = snap->shape_count;
     out->psi_count = snap->psi_count;
     out->time = snap->time;
