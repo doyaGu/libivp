@@ -1,6 +1,9 @@
 /* test_world_cow.c -- Verification of the handle-based physics world API and
  * cross-thread zero-replay 4 KiB block-level atomic CoW snapshots.
  */
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 199309L /* clock_gettime under -std=c17 */
+#endif
 #include "ivp_test.h"
 
 #include <ivp/builder/ivp_build_ledge.h>
