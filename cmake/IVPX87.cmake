@@ -62,21 +62,22 @@ function(ivp_configure_x87 target)
     if (NOT IVP_X87_LIBRARY)
         return()
     endif ()
-    if (NOT TARGET libx87::x87)
-        if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libx87/CMakeLists.txt")
-            message(FATAL_ERROR "libx87 is required. Run git submodule update --init --recursive")
-        endif ()
-        add_subdirectory(third_party/libx87)
-    endif ()
-    # Keep the C++ dependency and its compiler options private to the backend.
-    add_library(ivp_x87_backend STATIC src/math/ivp_x87.cxx)
+    # Self-contained x87 arithmetic & transcendental backend (zero external libx87).
+    add_library(ivp_x87_backend STATIC src/math/ivp_ext80.c src/math/ivp_x87.cxx)
     set_target_properties(ivp_x87_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(ivp_x87_backend PRIVATE include src)
-    target_include_directories(ivp_x87_backend SYSTEM PRIVATE
-            $<TARGET_PROPERTY:libx87::x87,INTERFACE_INCLUDE_DIRECTORIES>)
     target_compile_definitions(ivp_x87_backend PRIVATE ${ivp_x87_definitions})
     target_compile_features(ivp_x87_backend PRIVATE cxx_std_11)
-    target_link_libraries(ivp_x87_backend PRIVATE libx87::x87)
+    # Certified double-double fast paths require unfused IEEE-754 arithmetic
+    # (-ffp-contract=off -fno-fast-math / /fp:strict) and explicitly verify
+    # FE_TONEAREST via hardware FPCR/MXCSR before executing.  Do not apply
+    # -frounding-math here: LLVM lowers it to constrained FP intrinsics that
+    # scalarize NEON/SSE2 comparisons and inhibit constant folding/inlining.
+    if (MSVC)
+        target_compile_options(ivp_x87_backend PRIVATE /fp:strict)
+    else ()
+        target_compile_options(ivp_x87_backend PRIVATE -ffp-contract=off -fno-fast-math)
+    endif ()
     ivp_apply_project_warnings(ivp_x87_backend)
     target_link_libraries(${target} PRIVATE ivp_x87_backend)
     # The per-language IPO checks do not check whether the C++ linker

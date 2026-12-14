@@ -48,8 +48,9 @@ static inline double ivp_fast_sqrt(double x) { return sqrt(x); }
 
 /* ── IVP_Inline_Math double-precision wrappers (reference double build) ─── *
  * These wrappers use double even when ivp_real_t is float. The original
- * IVP_Inline_Math transcendental wrappers select libm or libx87 through
- * IVP_X87_ARITHMETIC_TRANSCENDENTAL. Square root uses libm here. */
+ * IVP_Inline_Math transcendental wrappers select libm or the self-contained
+ * x87 backend through IVP_X87_ARITHMETIC_TRANSCENDENTAL. Square root uses
+ * libm here. */
 static inline double ivp_fabsd(double f)   { return fabs(f); }
 static inline double ivp_sqrtd(double f)   { return sqrt(f); }  /* also IVP_Inline_Math::ivp_sqrtf */
 #if IVP_X87_ARITHMETIC_TRANSCENDENTAL
