@@ -200,6 +200,7 @@ set(IVP_BASE_SOURCES
         src/base/ivp_allocator.c
         src/base/ivp_arena.c
         src/base/ivp_message.c
+        src/base/ivp_reloc.c
         src/base/ivp_worker_runtime.c
         src/base/ivp_worker_group.c
         src/base/ivp_task_pool.c
@@ -292,6 +293,8 @@ set(IVP_DYNAMICS_SOURCES
         src/dynamics/ivp_universe_manager.c
         src/dynamics/ivp_cluster.c
         src/dynamics/ivp_world_scheduler.c
+        src/dynamics/ivp_world_arena.c
+        src/dynamics/ivp_world.c
 )
 if (IVP_ENABLE_CHECKPOINTS)
     list(APPEND IVP_BASE_SOURCES src/base/ivp_memory_region.c)
@@ -750,6 +753,11 @@ if (IVP_BUILD_TESTS)
     ivp_add_test(test_internal_parallel tests/test_internal_parallel.c)
     target_include_directories(test_internal_parallel PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    ivp_add_test(test_world_cow tests/test_world_cow.c)
+    target_include_directories(test_world_cow PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_world_cow PRIVATE Threads::Threads)
+    set_tests_properties(test_world_cow PROPERTIES LABELS "unit;threading")
     if (IVP_STABLE_INTERNAL_STATE)
         ivp_add_test(test_internal_state_stability tests/test_internal_state_stability.c)
         target_include_directories(test_internal_state_stability PRIVATE

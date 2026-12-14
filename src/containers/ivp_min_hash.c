@@ -1,12 +1,13 @@
 /* ivp_min_hash.c — IVP_U_Min_Hash port (ivu_min_hash.cxx) */
 #include <ivp/containers/ivp_min_hash.h>
 #include <ivp/base/ivp_assert.h>
+#include "base/ivp_reloc_internal.h"
 #include <stdint.h>
 #include <string.h>
 
 static inline unsigned int min_hash_index(const ivp_min_hash_t *h, const void *key) {
     /* IVP_U_Min_Hash::hash_index (64-bit platform), on intp bit patterns */
-    uint64_t k = (uint64_t)(uintptr_t)key;
+    uint64_t k = (uint64_t)ivp_reloc_hash_key((uintptr_t)key);
     unsigned int x = (unsigned int)(k * 101u);
     unsigned int y = (x >> 8) + (unsigned int)(k * 1001u);
 #if UINTPTR_MAX > 0xFFFFFFFFu

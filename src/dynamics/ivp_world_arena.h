@@ -1,0 +1,87 @@
+/* ivp_world_arena.h -- Relocatable world arena & canonical 4 KiB atomic CoW
+ * snapshot engine.
+ */
+#ifndef IVP_WORLD_ARENA_H
+#define IVP_WORLD_ARENA_H
+
+#include <ivp/base/ivp_allocator.h>
+#include <ivp/base/ivp_result.h>
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define IVP_COW_PAGE_SIZE      4096u
+#define IVP_COW_WORDS_PER_PAGE (IVP_COW_PAGE_SIZE / sizeof(uintptr_t))
+#define IVP_COW_MASK_WORDS     ((IVP_COW_WORDS_PER_PAGE + 63u) / 64u)
+#define IVP_MAX_NO_RELOC_SPANS 8u
+
+typedef struct ivp_world_arena ivp_world_arena_t;
+
+typedef struct ivp_no_reloc_span {
+    size_t start; /* inclusive byte offset inside arena */
+    size_t end;   /* exclusive byte offset inside arena */
+} ivp_no_reloc_span_t;
+
+typedef struct ivp_cow_page {
+    _Alignas(64) atomic_uint_fast32_t refcount;
+    _Alignas(64) uint64_t reloc_mask[IVP_COW_MASK_WORDS];
+    _Alignas(64) unsigned char data[IVP_COW_PAGE_SIZE];
+} ivp_cow_page_t;
+
+typedef struct ivp_world_image {
+    uint64_t         magic;
+    uint32_t         version;
+    uint32_t         ptr_size;
+    size_t           used_bytes;
+    size_t           page_count;
+    size_t           shared_pages;
+    size_t           unique_bytes;
+    ivp_cow_page_t **pages;
+} ivp_world_image_t;
+
+/* Process-global stateless allocator bound via TLS active arena. */
+const ivp_allocator_t *ivp_world_global_allocator(void);
+
+typedef struct ivp_world_arena_scope {
+    ivp_world_arena_t *prev_arena;
+    void              *prev_world;
+    uintptr_t          prev_reloc_base;
+    size_t             prev_reloc_cap;
+} ivp_world_arena_scope_t;
+
+ivp_world_arena_scope_t ivp_world_arena_tls_enter(ivp_world_arena_t *arena, void *world);
+void                    ivp_world_arena_tls_leave(ivp_world_arena_scope_t scope);
+void                   *ivp_world_arena_tls_world(void);
+
+ivp_world_arena_t *ivp_world_arena_create(size_t capacity, ivp_result_t *result);
+void               ivp_world_arena_destroy(ivp_world_arena_t *arena);
+
+unsigned char *ivp_world_arena_base(const ivp_world_arena_t *arena);
+size_t         ivp_world_arena_capacity(const ivp_world_arena_t *arena);
+size_t         ivp_world_arena_used(const ivp_world_arena_t *arena);
+size_t         ivp_world_arena_header_size(void);
+
+/* Capture canonical 4 KiB CoW pages from arena.  If parent != NULL, pages with
+ * identical canonical bytes and relocation mask are shared atomically without
+ * allocation or copy. */
+ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
+                                     const ivp_world_image_t *parent,
+                                     const ivp_no_reloc_span_t *no_reloc,
+                                     size_t no_reloc_count,
+                                     ivp_world_image_t *out_image);
+
+/* Validate image against arena without modifying live state. */
+ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
+                                            const ivp_world_image_t *image);
+
+/* Restore canonical CoW image into arena (any VA / any thread).
+ * Validates and commits memory before modifying any live bytes. */
+ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
+                                     const ivp_world_image_t *image);
+
+/* Release all CoW pages owned by image. */
+void ivp_world_image_destroy(ivp_world_image_t *image);
+
+#endif /* IVP_WORLD_ARENA_H */

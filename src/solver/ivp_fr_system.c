@@ -23,6 +23,7 @@
 #include <ivp/diagnostics/ivp_debug_manager.h>
 #include <ivp/diagnostics/ivp_statistic_manager.h>
 #include "base/ivp_arena_internal.h"
+#include "base/ivp_reloc_internal.h"
 #include <ivp/controllers/ivp_controller.h>
 #include <ivp/collision/ivp_collision_core.h>
 #include <ivp/solver/ivp_great_matrix.h>
@@ -1000,8 +1001,8 @@ static void fs_recalc_all_contact_points(ivp_fr_system_t *fs)
 
 static inline uint64_t fs_pair_hash(const ivp_core_t *c0, const ivp_core_t *c1)
 {
-    uintptr_t a = (uintptr_t)c0;
-    uintptr_t b = (uintptr_t)c1;
+    uintptr_t a = ivp_reloc_hash_key((uintptr_t)c0);
+    uintptr_t b = ivp_reloc_hash_key((uintptr_t)c1);
     if (a > b) {
         uintptr_t tmp = a;
         a = b;

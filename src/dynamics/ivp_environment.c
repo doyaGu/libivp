@@ -54,6 +54,7 @@
 #include "dynamics/ivp_environment_parallel.h"
 #include "dynamics/ivp_env_parallel_tasks.h"
 #include "base/ivp_task_pool.h"
+#include "base/ivp_reloc_internal.h"
 #if IVP_ENABLE_CHECKPOINTS
 #include <ivp/base/ivp_memory_region.h>
 #endif
@@ -1306,7 +1307,7 @@ static void slot_fill_event_sim(ivp_controller_slot_t *slot,
     } else {
         pub->island_identity =
             es->sim_unit
-                ? (int)((uintptr_t)es->sim_unit & 0x7fffffff)
+                ? (int)(ivp_reloc_hash_key((uintptr_t)es->sim_unit) & 0x7fffffff)
                 : -1;
     }
     pub->associated_core_handles = slot->dispatch_handles;

@@ -1,6 +1,7 @@
 /* ivp_hash.c -- Shared hash/CRC utilities for IVP C17 */
 #include <ivp/utility/ivp_hash.h>
 #include <ivp/base/ivp_assert.h>
+#include "base/ivp_reloc_internal.h"
 
 #include <string.h>
 
@@ -120,6 +121,7 @@ uint32_t ivp_vhash_index(const void *key, int key_size) {
 }
 
 uint32_t ivp_vhash_fast_index(uintptr_t key) {
+    key = ivp_reloc_hash_key(key);
     int index = (int)(((key * 1001) >> (sizeof(uintptr_t) * 4)) + key * 75);
     return (uint32_t)index | IVP_VHASH_TOUCH_BIT;
 }
