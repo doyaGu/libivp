@@ -142,6 +142,5 @@ tools/testdata/ref_*.jsonl
 reference/
 *.cxx
 *.hxx
-!tests/test_x87_certified.cxx
 !tests/data/lcs_ref_harness.cxx
 __pycache__/
