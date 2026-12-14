@@ -2182,9 +2182,9 @@ void ivp_x87_contact_normal_jacobian(const ivp_mat3r_t *rotation, const ivp_vec3
             double p2b;
             const double p2a = ln1 * px; /* float * float is exact in double */
             float out[3];
-            bool p2b_ok = (p2b_dd.hi == 0.0 && p2b_dd.lo == 0.0 && p2b_dd.err == 0.0)
-                ? ((p2b = 0.0), true) : ivp_x87_cert::to_double(p2b_dd, &p2b);
-            if (p2b_ok) {
+            /* to_double keeps the sign of an exact zero: x87 rounds
+             * ln0 * (-0) to -0.0, and -0 - (-0) must give +0. */
+            if (ivp_x87_cert::to_double(p2b_dd, &p2b)) {
                 const auto j2 = ivp_x87_cert::dd_sub_f64(ivp_x87_cert::dd_exact(p2a), p2b);
                 if (ivp_x87_cert::to_float(j0, &out[0]) &&
                     ivp_x87_cert::to_float(j1, &out[1]) &&

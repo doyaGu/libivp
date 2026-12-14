@@ -229,6 +229,36 @@ static int test_rounding_modes(void)
     return 0;
 }
 
+/* ivp_x87_contact_normal_jacobian evaluated on the 80-bit reference path. */
+static int check_contact_normal_jacobian(const X87_Arithmetic &fp, const char *tag,
+                                         const ivp_mat3r_t *rot, const ivp_vec3f_t *normal,
+                                         const ivp_vec3f_t *point, bool second_body)
+{
+    ivp_vec3f_t got;
+    ivp_x87_contact_normal_jacobian(rot, normal, point, second_body, &got);
+    X87_Float80 ln[3];
+    for (int axis = 0; axis < 3; ++axis) {
+        const X87_Float80 x = fp.multiply(fp.load(rot->rows[0].k[axis]), fp.load(normal->k[0]));
+        const X87_Float80 y = fp.multiply(fp.load(rot->rows[1].k[axis]), fp.load(normal->k[1]));
+        const X87_Float80 z = fp.multiply(fp.load(rot->rows[2].k[axis]), fp.load(normal->k[2]));
+        if (axis == 0)
+            ln[axis] = second_body ? fp.add(fp.add(x, y), z) : fp.add(fp.add(z, y), x);
+        else
+            ln[axis] = fp.load(fp.store_float(fp.add(fp.add(y, x), z)));
+    }
+    const X87_Float80 px = fp.load(point->k[0]);
+    const X87_Float80 py = fp.load(point->k[1]);
+    const X87_Float80 pz = fp.load(point->k[2]);
+    CHECK_EQ_F32(tag, got.k[0],
+                 fp.store_float(fp.subtract(fp.multiply(ln[2], py), fp.multiply(ln[1], pz))));
+    CHECK_EQ_F32(tag, got.k[1],
+                 fp.store_float(fp.subtract(fp.multiply(ln[0], pz), fp.multiply(ln[2], px))));
+    CHECK_EQ_F32(tag, got.k[2],
+                 fp.store_float(fp.subtract(fp.load(fp.store_double(fp.multiply(ln[1], px))),
+                                            fp.load(fp.store_double(fp.multiply(ln[0], py))))));
+    return 0;
+}
+
 static int test_adversarial_and_fuzz(void)
 {
     fesetround(FE_TONEAREST);
@@ -258,6 +288,22 @@ static int test_adversarial_and_fuzz(void)
                              ivp_x87_divide_double(a, b),
                              fp.store_double(fp.divide(fp.load(a), fp.load(b))));
             }
+        }
+    }
+
+    /* Exact-zero product ln0 * (-0): x87 gives -0 - (-0) = +0 in jacobian.z */
+    {
+        ivp_mat3r_t ident;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                ident.rows[r].k[c] = static_cast<ivp_real_t>(r == c ? 1.0 : 0.0);
+        ivp_vec3f_t nrm, pnt;
+        nrm.k[0] = 1.0f; nrm.k[1] = -1.0f; nrm.k[2] = 0.5f;
+        pnt.k[0] = 0.0f; pnt.k[1] = -0.0f; pnt.k[2] = 1.0f;
+        for (int second = 0; second < 2; ++second) {
+            if (check_contact_normal_jacobian(fp, "special/contact_normal_jacobian_zero_sign",
+                                              &ident, &nrm, &pnt, second != 0) != 0)
+                return 1;
         }
     }
 
@@ -375,6 +421,19 @@ static int test_adversarial_and_fuzz(void)
             ang.k[a] = rng.next_f32();
         }
         ivp_x87_surface_speed(&mat, &pt, &lin, &ang, &vel_g);
+
+        /* ivp_x87_contact_normal_jacobian, with signed zeros in the point */
+        {
+            ivp_vec3f_t jn, jp;
+            for (int a = 0; a < 3; ++a) {
+                jn.k[a] = rng.next_f32();
+                const uint64_t pick = rng.next_u64() & 7u;
+                jp.k[a] = pick == 0u ? 0.0f : pick == 1u ? -0.0f : rng.next_f32();
+            }
+            if (check_contact_normal_jacobian(fp, "fuzz/contact_normal_jacobian",
+                                              &mat, &jn, &jp, (trial & 1) != 0) != 0)
+                return 1;
+        }
         X87_Float80 cr[3];
         for (int a = 0; a < 3; ++a) {
             const int y = (a + 1) % 3, z = (a + 2) % 3;
