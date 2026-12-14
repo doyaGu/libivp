@@ -70,6 +70,7 @@ unsigned char *ivp_world_arena_base(const ivp_world_arena_t *arena);
 bool           ivp_world_arena_cross_base_safe(const ivp_world_arena_t *arena);
 size_t         ivp_world_arena_capacity(const ivp_world_arena_t *arena);
 size_t         ivp_world_arena_used(const ivp_world_arena_t *arena);
+size_t         ivp_world_arena_failures(const ivp_world_arena_t *arena);
 size_t         ivp_world_arena_header_size(void);
 
 /* Capture canonical 4 KiB CoW pages from arena.  If parent != NULL, pages with
@@ -86,6 +87,19 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
  * arena's base differs from the image's source_base. */
 ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
                                             const ivp_world_image_t *image);
+
+/* Validate image and commit backing memory up to image->used_bytes without
+ * modifying live bytes.  Once this succeeds, ivp_world_arena_restore() for the
+ * same image will not fail. */
+ivp_result_t ivp_world_arena_prepare_restore(ivp_world_arena_t *arena,
+                                             const ivp_world_image_t *image);
+
+/* Zero-allocation canonical full-byte equality check between live arena bytes
+ * and image (valid even across distinct virtual addresses when portable). */
+bool         ivp_world_arena_matches(const ivp_world_arena_t *arena,
+                                     const ivp_world_image_t *image,
+                                     const ivp_no_reloc_span_t *no_reloc,
+                                     size_t no_reloc_count);
 
 /* Restore canonical CoW image into arena (any VA / any thread).
  * Validates and commits memory before modifying any live bytes. */

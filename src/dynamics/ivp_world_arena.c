@@ -99,6 +99,7 @@ struct ivp_world_arena {
     size_t         capacity;
     size_t         committed;
     size_t         page_size;
+    size_t         allocation_failures;
     bool           cross_base_safe;
 #if defined(__EMSCRIPTEN__)
     void          *raw_backing;
@@ -355,7 +356,11 @@ static void *arena_alloc_cb(size_t size, void *ctx)
 {
     (void)ctx;
     ivp_world_arena_t *arena = g_tls_arena;
-    if (!arena || size > arena->capacity) return NULL;
+    if (!arena) return NULL;
+    if (size > arena->capacity) {
+        arena->allocation_failures++;
+        return NULL;
+    }
     size_t block = arena_block_size(size);
     world_arena_header_t *hdr = arena_header(arena);
     void *ptr = NULL;
@@ -377,6 +382,7 @@ static void *arena_alloc_cb(size_t size, void *ctx)
     }
     if (!ptr) {
         if (block > arena->capacity - hdr->top || !arena_commit(arena, hdr->top + block)) {
+            arena->allocation_failures++;
             return NULL;
         }
         ptr = arena->base + hdr->top;
@@ -422,7 +428,11 @@ static void *arena_realloc_cb(void *ptr, size_t old_size, size_t new_size, void 
 {
     if (!ptr) return arena_alloc_cb(new_size, ctx);
     ivp_world_arena_t *arena = g_tls_arena;
-    if (!arena || new_size > arena->capacity) return NULL;
+    if (!arena) return NULL;
+    if (new_size > arena->capacity) {
+        arena->allocation_failures++;
+        return NULL;
+    }
     if (arena_block_size(old_size) == arena_block_size(new_size)) {
         if (new_size > old_size) {
             memset((unsigned char *)ptr + old_size, 0, new_size - old_size);
@@ -539,6 +549,11 @@ size_t ivp_world_arena_used(const ivp_world_arena_t *arena)
     return arena ? arena_header(arena)->top : 0u;
 }
 
+size_t ivp_world_arena_failures(const ivp_world_arena_t *arena)
+{
+    return arena ? arena->allocation_failures : 0u;
+}
+
 size_t ivp_world_arena_header_size(void)
 {
     return arena_header_bytes();
@@ -557,6 +572,97 @@ static bool offset_in_no_reloc(size_t byte_off,
         }
     }
     return false;
+}
+
+static void arena_canonicalize_page(const ivp_world_arena_t *arena,
+                                    size_t page_idx,
+                                    size_t used,
+                                    size_t hdr_size,
+                                    const ivp_no_reloc_span_t *no_reloc,
+                                    size_t no_reloc_count,
+                                    unsigned char canon[IVP_COW_PAGE_SIZE],
+                                    uint64_t mask[IVP_COW_MASK_WORDS])
+{
+    const uintptr_t base_u = (uintptr_t)arena->base;
+    const size_t page_off = page_idx * IVP_COW_PAGE_SIZE;
+    const size_t rem = used - page_off;
+    const size_t chunk = rem < IVP_COW_PAGE_SIZE ? rem : IVP_COW_PAGE_SIZE;
+
+    arena_copy_out(canon, arena->base + page_off, chunk);
+    if (chunk < IVP_COW_PAGE_SIZE) {
+        memset(canon + chunk, 0, IVP_COW_PAGE_SIZE - chunk);
+    }
+    memset(mask, 0, IVP_COW_MASK_WORDS * sizeof(uint64_t));
+
+    bool page_has_no_reloc = false;
+    const size_t page_end = page_off + chunk;
+    for (size_t s = 0; s < no_reloc_count; ++s) {
+        if (page_off < no_reloc[s].end && page_end > no_reloc[s].start) {
+            page_has_no_reloc = true;
+            break;
+        }
+    }
+
+    const size_t word_count = chunk / sizeof(uintptr_t);
+    const uintptr_t rel_span = (uintptr_t)(used - hdr_size);
+    const uintptr_t rel_base = base_u + (uintptr_t)hdr_size;
+    if (!page_has_no_reloc) {
+        size_t w = 0u;
+#ifdef IVP_WORLD_USE_NEON
+        const uint64x2_t v_rbase = vdupq_n_u64((uint64_t)rel_base);
+        const uint64x2_t v_rspan = vdupq_n_u64((uint64_t)rel_span);
+        const uint64x2_t v_base = vdupq_n_u64((uint64_t)base_u);
+        for (; w + 4u <= word_count; w += 4u) {
+            uint64_t *wp = (uint64_t *)(void *)(canon + w * 8u);
+            uint64x2_t v0 = vld1q_u64(wp);
+            uint64x2_t v1 = vld1q_u64(wp + 2u);
+            uint64x2_t m0 = vcleq_u64(vsubq_u64(v0, v_rbase), v_rspan);
+            uint64x2_t m1 = vcleq_u64(vsubq_u64(v1, v_rbase), v_rspan);
+            uint64x2_t any = vorrq_u64(m0, m1);
+            if ((vgetq_lane_u64(any, 0) | vgetq_lane_u64(any, 1)) == 0u) {
+                continue;
+            }
+            uint64_t h0 = vgetq_lane_u64(m0, 0);
+            uint64_t h1 = vgetq_lane_u64(m0, 1);
+            uint64_t h2 = vgetq_lane_u64(m1, 0);
+            uint64_t h3 = vgetq_lane_u64(m1, 1);
+            if (h0 | h1) {
+                vst1q_u64(wp, vbslq_u64(m0, vsubq_u64(v0, v_base), v0));
+                if (h0) mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
+                if (h1) mask[(w + 1u) >> 6u] |= (UINT64_C(1) << ((w + 1u) & 63u));
+            }
+            if (h2 | h3) {
+                vst1q_u64(wp + 2u, vbslq_u64(m1, vsubq_u64(v1, v_base), v1));
+                if (h2) mask[(w + 2u) >> 6u] |= (UINT64_C(1) << ((w + 2u) & 63u));
+                if (h3) mask[(w + 3u) >> 6u] |= (UINT64_C(1) << ((w + 3u) & 63u));
+            }
+        }
+#endif
+        for (; w < word_count; ++w) {
+            const size_t w_off = w * sizeof(uintptr_t);
+            uintptr_t val;
+            memcpy(&val, canon + w_off, sizeof(val));
+            if ((val - rel_base) <= rel_span) {
+                uintptr_t rel = val - base_u;
+                memcpy(canon + w_off, &rel, sizeof(rel));
+                mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
+            }
+        }
+    } else {
+        for (size_t w = 0; w < word_count; ++w) {
+            const size_t w_off = w * sizeof(uintptr_t);
+            if (offset_in_no_reloc(page_off + w_off, no_reloc, no_reloc_count)) {
+                continue;
+            }
+            uintptr_t val;
+            memcpy(&val, canon + w_off, sizeof(val));
+            if ((val - rel_base) <= rel_span) {
+                uintptr_t rel = val - base_u;
+                memcpy(canon + w_off, &rel, sizeof(rel));
+                mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
+            }
+        }
+    }
 }
 
 ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
@@ -590,85 +696,8 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
     uint64_t mask[IVP_COW_MASK_WORDS];
 
     for (size_t p = 0; p < page_count; ++p) {
-        const size_t page_off = p * IVP_COW_PAGE_SIZE;
-        const size_t rem = used - page_off;
-        const size_t chunk = rem < IVP_COW_PAGE_SIZE ? rem : IVP_COW_PAGE_SIZE;
-
-        arena_copy_out(canon, arena->base + page_off, chunk);
-        if (chunk < IVP_COW_PAGE_SIZE) {
-            memset(canon + chunk, 0, IVP_COW_PAGE_SIZE - chunk);
-        }
-        memset(mask, 0, sizeof(mask));
-
-        bool page_has_no_reloc = false;
-        const size_t page_end = page_off + chunk;
-        for (size_t s = 0; s < no_reloc_count; ++s) {
-            if (page_off < no_reloc[s].end && page_end > no_reloc[s].start) {
-                page_has_no_reloc = true;
-                break;
-            }
-        }
-
-        const size_t word_count = chunk / sizeof(uintptr_t);
-        const uintptr_t rel_span = (uintptr_t)(used - hdr_size);
-        const uintptr_t rel_base = base_u + (uintptr_t)hdr_size;
-        if (!page_has_no_reloc) {
-            size_t w = 0u;
-#ifdef IVP_WORLD_USE_NEON
-            const uint64x2_t v_rbase = vdupq_n_u64((uint64_t)rel_base);
-            const uint64x2_t v_rspan = vdupq_n_u64((uint64_t)rel_span);
-            const uint64x2_t v_base = vdupq_n_u64((uint64_t)base_u);
-            for (; w + 4u <= word_count; w += 4u) {
-                uint64_t *wp = (uint64_t *)(void *)(canon + w * 8u);
-                uint64x2_t v0 = vld1q_u64(wp);
-                uint64x2_t v1 = vld1q_u64(wp + 2u);
-                uint64x2_t m0 = vcleq_u64(vsubq_u64(v0, v_rbase), v_rspan);
-                uint64x2_t m1 = vcleq_u64(vsubq_u64(v1, v_rbase), v_rspan);
-                uint64x2_t any = vorrq_u64(m0, m1);
-                if ((vgetq_lane_u64(any, 0) | vgetq_lane_u64(any, 1)) == 0u) {
-                    continue;
-                }
-                uint64_t h0 = vgetq_lane_u64(m0, 0);
-                uint64_t h1 = vgetq_lane_u64(m0, 1);
-                uint64_t h2 = vgetq_lane_u64(m1, 0);
-                uint64_t h3 = vgetq_lane_u64(m1, 1);
-                if (h0 | h1) {
-                    vst1q_u64(wp, vbslq_u64(m0, vsubq_u64(v0, v_base), v0));
-                    if (h0) mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
-                    if (h1) mask[(w + 1u) >> 6u] |= (UINT64_C(1) << ((w + 1u) & 63u));
-                }
-                if (h2 | h3) {
-                    vst1q_u64(wp + 2u, vbslq_u64(m1, vsubq_u64(v1, v_base), v1));
-                    if (h2) mask[(w + 2u) >> 6u] |= (UINT64_C(1) << ((w + 2u) & 63u));
-                    if (h3) mask[(w + 3u) >> 6u] |= (UINT64_C(1) << ((w + 3u) & 63u));
-                }
-            }
-#endif
-            for (; w < word_count; ++w) {
-                const size_t w_off = w * sizeof(uintptr_t);
-                uintptr_t val;
-                memcpy(&val, canon + w_off, sizeof(val));
-                if ((val - rel_base) <= rel_span) {
-                    uintptr_t rel = val - base_u;
-                    memcpy(canon + w_off, &rel, sizeof(rel));
-                    mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
-                }
-            }
-        } else {
-            for (size_t w = 0; w < word_count; ++w) {
-                const size_t w_off = w * sizeof(uintptr_t);
-                if (offset_in_no_reloc(page_off + w_off, no_reloc, no_reloc_count)) {
-                    continue;
-                }
-                uintptr_t val;
-                memcpy(&val, canon + w_off, sizeof(val));
-                if ((val - rel_base) <= rel_span) {
-                    uintptr_t rel = val - base_u;
-                    memcpy(canon + w_off, &rel, sizeof(rel));
-                    mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
-                }
-            }
-        }
+        arena_canonicalize_page(arena, p, used, hdr_size,
+                                no_reloc, no_reloc_count, canon, mask);
 
         if (parent && p < parent->page_count && parent->pages[p] != NULL) {
             ivp_cow_page_t *pp = parent->pages[p];
@@ -748,8 +777,8 @@ ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
     return IVP_OK;
 }
 
-ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
-                                     const ivp_world_image_t *image)
+ivp_result_t ivp_world_arena_prepare_restore(ivp_world_arena_t *arena,
+                                             const ivp_world_image_t *image)
 {
     ivp_result_t valid = ivp_world_arena_validate_image(arena, image);
     if (valid != IVP_OK) return valid;
@@ -757,6 +786,42 @@ ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
     if (!arena_commit(arena, image->used_bytes)) {
         return IVP_ERR_OUT_OF_MEMORY;
     }
+    return IVP_OK;
+}
+
+bool ivp_world_arena_matches(const ivp_world_arena_t *arena,
+                             const ivp_world_image_t *image,
+                             const ivp_no_reloc_span_t *no_reloc,
+                             size_t no_reloc_count)
+{
+    if (ivp_world_arena_validate_image(arena, image) != IVP_OK) {
+        return false;
+    }
+    const size_t used = arena_header(arena)->top;
+    const size_t hdr_size = arena_header_bytes();
+    if (used != image->used_bytes || used < hdr_size || used > arena->committed) {
+        return false;
+    }
+
+    _Alignas(64) unsigned char canon[IVP_COW_PAGE_SIZE];
+    uint64_t mask[IVP_COW_MASK_WORDS];
+    for (size_t p = 0; p < image->page_count; ++p) {
+        arena_canonicalize_page(arena, p, used, hdr_size,
+                                no_reloc, no_reloc_count, canon, mask);
+        const ivp_cow_page_t *page = image->pages[p];
+        if (memcmp(page->reloc_mask, mask, sizeof(mask)) != 0 ||
+            memcmp(page->data, canon, IVP_COW_PAGE_SIZE) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
+                                     const ivp_world_image_t *image)
+{
+    ivp_result_t prep = ivp_world_arena_prepare_restore(arena, image);
+    if (prep != IVP_OK) return prep;
 
 #ifdef IVP_WORLD_ASAN
     const size_t old_top = arena_header(arena)->top;
