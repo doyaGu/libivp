@@ -207,16 +207,24 @@ static inline void ivp_surman_remove_reference_to_ledge(const ivp_surman_t *sm,
 
 /* ── Polygon surface manager ────────────────────────────────────────────── */
 
+struct ivp_qbvh;
+
 /* Surface manager for polygon objects (wraps an ivp_compact_surface_t). */
 typedef struct ivp_surman_polygon {
-    ivp_surman_t             base;
+    ivp_surman_t                 base;
     const ivp_compact_surface_t *compact_surface;
+    const struct ivp_qbvh       *qbvh; /* optional borrowed read-only QBVH accelerator */
 } ivp_surman_polygon_t;
 
 /* Initialize a polygon surface manager. The compact surface must outlive
  * the surface manager. */
 void ivp_surman_polygon_init(ivp_surman_polygon_t *sm,
                               const ivp_compact_surface_t *surface);
+
+/* Attach or detach an optional borrowed immutable QBVH accelerator built over
+ * sm->compact_surface.  The QBVH must outlive the surface manager while set. */
+void ivp_surman_polygon_set_qbvh(ivp_surman_polygon_t *sm,
+                                  const struct ivp_qbvh *qbvh);
 
 /* The compact surface of a plain polygon surface manager; NULL for every
  * other kind (balls, compact grids ...).  Surface managers of other kinds

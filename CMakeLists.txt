@@ -230,6 +230,7 @@ set(IVP_GEOMETRY_SOURCES
         src/geometry/ivp_compact_edge.c
         src/geometry/ivp_compact_surface.c
         src/geometry/ivp_ledgetree.c
+        src/geometry/ivp_qbvh.c
         src/geometry/ivp_surman.c
         src/geometry/ivp_surman_grid.c
         src/geometry/ivp_compact_ledge_geom.c
@@ -701,6 +702,7 @@ if (IVP_BUILD_TESTS)
     ivp_apply_strict_fp(test_math)
     ivp_add_test(test_containers tests/test_containers.c)
     ivp_add_test(test_geometry tests/test_geometry.c)
+    ivp_add_test(test_qbvh tests/test_qbvh.c)
     ivp_add_test(test_geometry_parity tests/test_geometry_parity.c)
     ivp_add_test(test_ray_solver tests/test_ray_solver.c)
     ivp_add_test(test_convex_decompose tests/test_convex_decompose.c)
@@ -967,7 +969,7 @@ if (IVP_BUILD_TESTS)
     # browser:    the WebAssembly example pages in headless Chrome
 
     set(IVP_UNIT_TESTS
-            test_base test_math test_containers test_geometry
+            test_base test_math test_containers test_geometry test_qbvh
             test_geometry_parity test_ray_solver test_convex_decompose
             test_compact_grid test_collision
             test_dynamics test_solver test_utility test_lvec

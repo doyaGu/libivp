@@ -122,24 +122,64 @@ static const ivp_compact_ledge_t *obj_get_single_convex(const ivp_object_t *o)
 }
 
 /* IVP_SurfaceManager_Polygon_Solver::traverse_cluster */
+#define LEDGE_COLLECTION_INLINE_CAP 32
+
 typedef struct ledge_collection {
-    ivp_pvec_t ledges;
+    const ivp_compact_ledge_t *inline_items[LEDGE_COLLECTION_INLINE_CAP];
+    const ivp_compact_ledge_t **items;
+    int count;
+    ivp_pvec_t overflow;
+    bool using_overflow;
     bool failed;
 } ledge_collection_t;
+
+static void ledge_collection_init(ledge_collection_t *collection,
+                                  const ivp_allocator_t *allocator)
+{
+    collection->items = collection->inline_items;
+    collection->count = 0;
+    collection->using_overflow = false;
+    collection->failed = false;
+    ivp_pvec_init_with_allocator(&collection->overflow, allocator);
+}
+
+static void ledge_collection_destroy(ledge_collection_t *collection)
+{
+    if (collection->using_overflow) {
+        ivp_pvec_clear(&collection->overflow);
+    }
+}
 
 static bool ledge_collection_add(ledge_collection_t *collection,
                                  const ivp_compact_ledge_t *ledge)
 {
     if (collection->failed) return false;
-    if (ivp_pvec_add(&collection->ledges, (void *)ledge) < 0) {
+    if (!collection->using_overflow) {
+        if (collection->count < LEDGE_COLLECTION_INLINE_CAP) {
+            collection->inline_items[collection->count++] = ledge;
+            return true;
+        }
+        if (!ivp_pvec_reserve(&collection->overflow, LEDGE_COLLECTION_INLINE_CAP * 2)) {
+            collection->failed = true;
+            return false;
+        }
+        for (int i = 0; i < collection->count; ++i) {
+            (void)ivp_pvec_add(&collection->overflow, (void *)collection->inline_items[i]);
+        }
+        collection->using_overflow = true;
+    }
+    if (ivp_pvec_add(&collection->overflow, (void *)ledge) < 0) {
         collection->failed = true;
         return false;
     }
+    collection->items = (const ivp_compact_ledge_t **)collection->overflow.elems;
+    collection->count = collection->overflow.n;
     return true;
 }
 
-static void traverse_cluster(const ivp_compact_ledgetree_node_t *node, const ivp_vec3r_t *visitor_pos_os, D radius,
-                             ledge_collection_t *out)
+static void traverse_cluster_recursive(const ivp_compact_ledgetree_node_t *node,
+                                       const ivp_vec3r_t *visitor_pos_os, D radius,
+                                       ledge_collection_t *out)
 {
     if (out->failed) return;
     const D work = (D)IVP_COMPACT_BOUNDINGBOX_STEP_SIZE;
@@ -168,8 +208,54 @@ static void traverse_cluster(const ivp_compact_ledgetree_node_t *node, const ivp
         (void)ledge_collection_add(out, ledge);
         return;
     }
-    traverse_cluster(ivp_ledgetree_left_son(node), visitor_pos_os, radius, out);
-    traverse_cluster(ivp_ledgetree_right_son(node), visitor_pos_os, radius, out);
+    traverse_cluster_recursive(ivp_ledgetree_left_son(node), visitor_pos_os, radius, out);
+    traverse_cluster_recursive(ivp_ledgetree_right_son(node), visitor_pos_os, radius, out);
+}
+
+static void traverse_cluster(const ivp_compact_ledgetree_node_t *root,
+                             const ivp_vec3r_t *visitor_pos_os, D radius,
+                             ledge_collection_t *out)
+{
+    const D work = (D)IVP_COMPACT_BOUNDINGBOX_STEP_SIZE;
+    const ivp_compact_ledgetree_node_t *stack[128];
+    unsigned sp = 0u;
+    stack[sp++] = root;
+    while (sp > 0u && !out->failed) {
+        const ivp_compact_ledgetree_node_t *node = stack[--sp];
+        ivp_vec3r_t dist_vec;
+        ivp_vec3f_t center;
+        lvf_set3(&center, node->center[0], node->center[1], node->center[2]);
+        lvp_subtract2_fp(&dist_vec, &center, visitor_pos_os);
+        D check_dist = radius + (D)node->radius;
+        if (lvp_quad_length(&dist_vec) > check_dist * check_dist) continue;
+        float work2 = (float)(work * (D)node->radius);
+        if ((D)fabs((double)dist_vec.k[0]) >= ((D)((float)node->box_sizes[0] * work2) + radius)) continue;
+        if ((D)fabs((double)dist_vec.k[1]) >= ((D)((float)node->box_sizes[1] * work2) + radius)) continue;
+        if ((D)fabs((double)dist_vec.k[2]) >= ((D)((float)node->box_sizes[2] * work2) + radius)) continue;
+        const ivp_compact_ledge_t *hull = ivp_ledgetree_get_compact_hull(node);
+        if (hull) {
+            (void)ledge_collection_add(out, hull);
+            continue;
+        }
+        if (ivp_ledgetree_is_terminal(node)) {
+            const ivp_compact_ledge_t *ledge = ivp_ledgetree_get_compact_ledge(node);
+            if (ivp_ledge_get_n_triangles(ledge) == 2) {
+                D qdist = ivp_lcls_calc_qlen_PF_F_space(ledge, ivp_ledge_get_first_triangle(ledge), visitor_pos_os);
+                if (qdist > radius * radius) continue;
+            }
+            (void)ledge_collection_add(out, ledge);
+            continue;
+        }
+        const ivp_compact_ledgetree_node_t *left = ivp_ledgetree_left_son(node);
+        const ivp_compact_ledgetree_node_t *right = ivp_ledgetree_right_son(node);
+        if (sp + 2u <= 128u) {
+            stack[sp++] = right;
+            stack[sp++] = left;
+        } else {
+            traverse_cluster_recursive(left, visitor_pos_os, radius, out);
+            traverse_cluster_recursive(right, visitor_pos_os, radius, out);
+        }
+    }
 }
 
 static const ivp_compact_ledgetree_node_t *ledge_get_ledgetree_node(const ivp_compact_ledge_t *l)
@@ -691,12 +777,17 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
 {
     struct ivp_environment *env = pop0->owner;
     const ivp_allocator_t *allocator = ivp_env_get_allocator(env);
-    ledge_collection_t ledges0 = {0}, ledges1 = {0};
-    ivp_pvec_init_with_allocator(&ledges0.ledges, allocator);
-    ivp_pvec_init_with_allocator(&ledges1.ledges, allocator);
-    ivp_pvec_t pending_collisions;
+    ledge_collection_t ledges0, ledges1;
+    ledge_collection_init(&ledges0, allocator);
+    ledge_collection_init(&ledges1, allocator);
+    ivp_mindist_t *inline_pending[LEDGE_COLLECTION_INLINE_CAP];
+    ivp_mindist_t **pending_items = inline_pending;
+    int pending_count = 0;
+    ivp_pvec_t pending_overflow;
+    bool pending_using_overflow = false;
+    ivp_pvec_init_with_allocator(&pending_overflow, allocator);
+    ivp_collision_t *inline_existing[LEDGE_COLLECTION_INLINE_CAP];
     ivp_coll_fvector_t existing_order;
-    ivp_pvec_init_with_allocator(&pending_collisions, allocator);
     ivp_coll_fvector_init_with_allocator(&existing_order, allocator);
     bool committed = false;
     ivp_time_t now = ivp_env_get_current_time(env);
@@ -755,45 +846,63 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
     /* Work out every allocation before changing the live collision vector.
      * The working copy reproduces Diff_Hash's swaps without touching collision
      * backlink indices. */
-    if (!ivp_coll_fvector_reserve(&existing_order, mindists->n)) goto cleanup;
+    ivp_collision_t **existing_elems = inline_existing;
+    if (mindists->n > LEDGE_COLLECTION_INLINE_CAP) {
+        if (!ivp_coll_fvector_reserve(&existing_order, mindists->n)) goto cleanup;
+        existing_elems = existing_order.elems;
+        existing_order.n = mindists->n;
+    }
     if (mindists->n > 0) {
-        memcpy(existing_order.elems, mindists->elems,
+        memcpy(existing_elems, mindists->elems,
                (size_t)mindists->n * sizeof(*mindists->elems));
     }
-    existing_order.n = mindists->n;
     ivp_ledge_partition_t pending_partition = {
-        .elements = existing_order.elems,
-        .count = existing_order.n,
+        .elements = existing_elems,
+        .count = mindists->n,
         .found = 0,
         .live_vector = NULL
     };
-    for (int i = ivp_pvec_len(&ledges0.ledges) - 1; i >= 0; i--) {
-        const ivp_compact_ledge_t *l0 =
-            (const ivp_compact_ledge_t *)ivp_pvec_at(&ledges0.ledges, i);
-        for (int j = ivp_pvec_len(&ledges1.ledges) - 1; j >= 0; j--) {
-            const ivp_compact_ledge_t *l1 =
-                (const ivp_compact_ledge_t *)ivp_pvec_at(&ledges1.ledges, j);
+    for (int i = ledges0.count - 1; i >= 0; i--) {
+        const ivp_compact_ledge_t *l0 = ledges0.items[i];
+        for (int j = ledges1.count - 1; j >= 0; j--) {
+            const ivp_compact_ledge_t *l1 = ledges1.items[j];
             if (ledge_partition_check(&pending_partition, l0, l1)) continue;
             bool recursive = !ivp_ledge_is_terminal(l0) || !ivp_ledge_is_terminal(l1);
             ivp_mindist_t *pending = ivp_mindist_create(env, oo_watcher, recursive);
             if (!pending) goto cleanup;
-            if (ivp_pvec_add(&pending_collisions, pending) < 0) {
-                mindist_discard_uninitialized(pending);
-                goto cleanup;
+            if (!pending_using_overflow && pending_count < LEDGE_COLLECTION_INLINE_CAP) {
+                inline_pending[pending_count++] = pending;
+            } else {
+                if (!pending_using_overflow) {
+                    if (!ivp_pvec_reserve(&pending_overflow, LEDGE_COLLECTION_INLINE_CAP * 2)) {
+                        mindist_discard_uninitialized(pending);
+                        goto cleanup;
+                    }
+                    for (int k = 0; k < pending_count; ++k) {
+                        (void)ivp_pvec_add(&pending_overflow, inline_pending[k]);
+                    }
+                    pending_using_overflow = true;
+                }
+                if (ivp_pvec_add(&pending_overflow, pending) < 0) {
+                    mindist_discard_uninitialized(pending);
+                    goto cleanup;
+                }
+                pending_items = (ivp_mindist_t **)pending_overflow.elems;
+                pending_count = pending_overflow.n;
             }
         }
     }
-    if (pending_collisions.n > INT_MAX - mindists->n ||
-        !ivp_coll_fvector_reserve(mindists, mindists->n + pending_collisions.n)) {
+    if (pending_count > INT_MAX - mindists->n ||
+        !ivp_coll_fvector_reserve(mindists, mindists->n + pending_count)) {
         goto cleanup;
     }
     if ((pop0->physical_core->car_wheel || pop1->physical_core->car_wheel) &&
-        pending_collisions.n > 0) {
+        pending_count > 0) {
         ivp_mindist_mgr_t *manager = ivp_env_get_mindist_mgr(env);
-        if (pending_collisions.n > INT_MAX - manager->wheel_look_ahead_mindists.n ||
+        if (pending_count > INT_MAX - manager->wheel_look_ahead_mindists.n ||
             !ivp_pvec_reserve(&manager->wheel_look_ahead_mindists,
                               manager->wheel_look_ahead_mindists.n +
-                                  pending_collisions.n)) {
+                                  pending_count)) {
             goto cleanup;
         }
     }
@@ -805,13 +914,11 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
         .live_vector = mindists
     };
     int next_pending = 0;
-    for (int i = ivp_pvec_len(&ledges0.ledges) - 1; i >= 0; i--) {
-        const ivp_compact_ledge_t *l0 =
-            (const ivp_compact_ledge_t *)ivp_pvec_at(&ledges0.ledges, i);
+    for (int i = ledges0.count - 1; i >= 0; i--) {
+        const ivp_compact_ledge_t *l0 = ledges0.items[i];
         const ivp_compact_triangle_t *tri0 = ivp_ledge_get_first_triangle(l0);
-        for (int j = ivp_pvec_len(&ledges1.ledges) - 1; j >= 0; j--) {
-            const ivp_compact_ledge_t *l1 =
-                (const ivp_compact_ledge_t *)ivp_pvec_at(&ledges1.ledges, j);
+        for (int j = ledges1.count - 1; j >= 0; j--) {
+            const ivp_compact_ledge_t *l1 = ledges1.items[j];
             if (ledge_partition_check(&live_partition, l0, l1)) {
 #ifdef IVP_DEBUG_BUILD
                 {
@@ -825,18 +932,15 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
 #endif
                 continue;
             }
-            IVP_ASSERT(next_pending < pending_collisions.n);
-            ivp_mindist_t *nm = (ivp_mindist_t *)ivp_pvec_at(
-                &pending_collisions, next_pending++);
-            IVP_ASSERT(pending_collisions.n <= pending_collisions.cap);
+            IVP_ASSERT(next_pending < pending_count);
+            ivp_mindist_t *nm = pending_items[next_pending++];
             const ivp_compact_triangle_t *tri1 = ivp_ledge_get_first_triangle(l1);
             ivp_mindist_init_mindist(nm, pop0, pop1,
                                      ivp_tri_get_first_edge(tri0),
                                      ivp_tri_get_first_edge(tri1));
-            IVP_ASSERT(pending_collisions.n <= pending_collisions.cap);
         }
     }
-    IVP_ASSERT(next_pending == pending_collisions.n);
+    IVP_ASSERT(next_pending == pending_count);
     /* delete unused collisions */
     for (int x = mindists->n - 1; x >= live_partition.found; x--) {
         if (x >= mindists->n) continue;
@@ -844,9 +948,9 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
         ivp_collision_delete(c);
     }
     /* add new collisions */
-    for (int x = ivp_pvec_len(&pending_collisions) - 1; x >= 0; x--) {
+    for (int x = pending_count - 1; x >= 0; x--) {
         int added = ivp_coll_fvector_add(
-            mindists, (ivp_collision_t *)ivp_pvec_at(&pending_collisions, x));
+            mindists, (ivp_collision_t *)pending_items[x]);
         IVP_ASSERT(added >= 0);
         IVP_USE(added);
     }
@@ -854,15 +958,16 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
 
 cleanup:
     if (!committed) {
-        for (int i = pending_collisions.n - 1; i >= 0; i--) {
-            mindist_discard_uninitialized(
-                (ivp_mindist_t *)ivp_pvec_at(&pending_collisions, i));
+        for (int i = pending_count - 1; i >= 0; i--) {
+            mindist_discard_uninitialized(pending_items[i]);
         }
     }
-    ivp_pvec_clear(&pending_collisions);
+    if (pending_using_overflow) {
+        ivp_pvec_clear(&pending_overflow);
+    }
     ivp_coll_fvector_clear(&existing_order);
-    ivp_pvec_clear(&ledges0.ledges);
-    ivp_pvec_clear(&ledges1.ledges);
+    ledge_collection_destroy(&ledges0);
+    ledge_collection_destroy(&ledges1);
 }
 
 void ivp_mindist_mgr_insert_exact_mindist(ivp_mindist_mgr_t *mm, ivp_mindist_t *md)

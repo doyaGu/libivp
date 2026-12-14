@@ -502,13 +502,15 @@ static void exact_mindist_allocation_attempt(int fail_at, bool expect_collision,
 }
 
 IVP_TEST(exact_mindist_allocation_failures_leave_collision_set_unchanged) {
-    /* Ledge vectors, mindist object, pending vector and destination vector. */
-    int attempts = 0;
-    for (int fail_at = 1; fail_at <= 5; fail_at++) {
+    /* Discover the exact allocation count for a successful call, then fail
+     * every allocation point individually and assert atomic rollback. */
+    int total_attempts = 0;
+    exact_mindist_allocation_attempt(INT_MAX, true, &total_attempts, _fail_count);
+    IVP_ASSERT_TRUE(total_attempts >= 2);
+    for (int fail_at = 1; fail_at <= total_attempts; fail_at++) {
+        int attempts = 0;
         exact_mindist_allocation_attempt(fail_at, false, &attempts, _fail_count);
     }
-    exact_mindist_allocation_attempt(INT_MAX, true, &attempts, _fail_count);
-    IVP_ASSERT_TRUE(attempts >= 5);
 }
 
 static void friction_creation_allocation_attempt(int fail_at, int *attempts_out,

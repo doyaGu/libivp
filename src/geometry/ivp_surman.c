@@ -5,6 +5,7 @@
  */
 
 #include <ivp/geometry/ivp_surman.h>
+#include <ivp/geometry/ivp_qbvh.h>
 #include <ivp/geometry/ivp_compact_edge.h>
 #include <ivp/geometry/ivp_compact_ledge.h>
 #include <ivp/geometry/ivp_compact_ledge_geom.h>
@@ -41,40 +42,22 @@ void ivp_surman_polygon_surface_radius_and_deviation(const ivp_compact_surface_t
 #endif
 }
 
-/* IVP_SurfaceManager_Polygon_Solver::traverse_cluster (ivp_surman_polygon.cxx:38) */
-static void traverse_cluster(const ivp_compact_ledgetree_node_t *node,
-                             const double pos[3], double radius,
-                             ivp_surman_ledge_fn add_fn, void *ctx)
+/* IVP_SurfaceManager_Polygon_Solver::traverse_cluster (ivp_surman_polygon.cxx:38)
+ * Iterative zero-allocation traversal preserving exact left-to-right DFS order. */
+static void traverse_cluster_recursive(const ivp_compact_ledgetree_node_t *node,
+                                       const double pos[3], double radius,
+                                       ivp_surman_ledge_fn add_fn, void *ctx)
 {
     const double work = (double)IVP_COMPACT_BOUNDINGBOX_STEP_SIZE;
-
-    /* sphere against sphere */
     double dist_vec[3];
     for (int i = 0; i < 3; i++) dist_vec[i] = (double)node->center[i] - pos[i];
     double check_dist = radius + (double)node->radius;
     double ql = dist_vec[0] * dist_vec[0] + dist_vec[1] * dist_vec[1] + dist_vec[2] * dist_vec[2];
-    if (ql > check_dist * check_dist) {
-        IVP_IF(0) {
-            ivp_debug_printf("Sphere\n");
-        }
-        return;
-    }
-
-    /* box against box */
+    if (ql > check_dist * check_dist) return;
     float work2 = (float)(work * (double)node->radius);
     for (int i = 0; i < 3; i++) {
-        if (fabs(dist_vec[i]) >= (double)((float)node->box_sizes[i] * work2) + radius) {
-            IVP_IF(0) {
-                ivp_debug_printf("Box\n");
-            }
-            return;
-        }
+        if (fabs(dist_vec[i]) >= (double)((float)node->box_sizes[i] * work2) + radius) return;
     }
-
-    /* Note: like the reference, get_compact_hull() is checked first; for a
-     * terminal node it returns the terminal ledge itself, so the
-     * two-triangle distance test below is only reached for (impossible)
-     * terminal nodes without ledge offset. */
     const ivp_compact_ledge_t *hull = ivp_ledgetree_get_compact_hull(node);
     if (hull) {
         add_fn(ctx, hull);
@@ -89,8 +72,64 @@ static void traverse_cluster(const ivp_compact_ledgetree_node_t *node,
         add_fn(ctx, ledge);
         return;
     }
-    traverse_cluster(ivp_ledgetree_left_son(node), pos, radius, add_fn, ctx);
-    traverse_cluster(ivp_ledgetree_right_son(node), pos, radius, add_fn, ctx);
+    traverse_cluster_recursive(ivp_ledgetree_left_son(node), pos, radius, add_fn, ctx);
+    traverse_cluster_recursive(ivp_ledgetree_right_son(node), pos, radius, add_fn, ctx);
+}
+
+static void traverse_cluster(const ivp_compact_ledgetree_node_t *root,
+                             const double pos[3], double radius,
+                             ivp_surman_ledge_fn add_fn, void *ctx)
+{
+    const double work = (double)IVP_COMPACT_BOUNDINGBOX_STEP_SIZE;
+    const ivp_compact_ledgetree_node_t *stack[128];
+    unsigned sp = 0u;
+    stack[sp++] = root;
+
+    while (sp > 0u) {
+        const ivp_compact_ledgetree_node_t *node = stack[--sp];
+        double dx = (double)node->center[0] - pos[0];
+        double dy = (double)node->center[1] - pos[1];
+        double dz = (double)node->center[2] - pos[2];
+        double check_dist = radius + (double)node->radius;
+        if (dx * dx + dy * dy + dz * dz > check_dist * check_dist) {
+            IVP_IF(0) {
+                ivp_debug_printf("Sphere\n");
+            }
+            continue;
+        }
+        float work2 = (float)(work * (double)node->radius);
+        if (fabs(dx) >= (double)((float)node->box_sizes[0] * work2) + radius ||
+            fabs(dy) >= (double)((float)node->box_sizes[1] * work2) + radius ||
+            fabs(dz) >= (double)((float)node->box_sizes[2] * work2) + radius) {
+            IVP_IF(0) {
+                ivp_debug_printf("Box\n");
+            }
+            continue;
+        }
+        const ivp_compact_ledge_t *hull = ivp_ledgetree_get_compact_hull(node);
+        if (hull) {
+            add_fn(ctx, hull);
+            continue;
+        }
+        if (ivp_ledgetree_is_terminal(node)) {
+            const ivp_compact_ledge_t *ledge = ivp_ledgetree_get_compact_ledge(node);
+            if (ivp_ledge_get_n_triangles(ledge) == 2) {
+                double qdist = ivp_ledge_calc_qlen_pf(ledge, ivp_ledge_get_first_triangle(ledge), pos);
+                if (qdist > radius * radius) continue;
+            }
+            add_fn(ctx, ledge);
+            continue;
+        }
+        const ivp_compact_ledgetree_node_t *left = ivp_ledgetree_left_son(node);
+        const ivp_compact_ledgetree_node_t *right = ivp_ledgetree_right_son(node);
+        if (sp + 2u <= 128u) {
+            stack[sp++] = right;
+            stack[sp++] = left;
+        } else {
+            traverse_cluster_recursive(left, pos, radius, add_fn, ctx);
+            traverse_cluster_recursive(right, pos, radius, add_fn, ctx);
+        }
+    }
 }
 
 void ivp_surman_polygon_surface_ledges_within_radius(const ivp_compact_surface_t *surface,
@@ -196,6 +235,10 @@ static void polygon_ledges_within_radius(const ivp_surman_t *sm, const double po
 {
     (void)other_reference_ledge;
     const ivp_surman_polygon_t *poly = (const ivp_surman_polygon_t *)sm;
+    if (poly->qbvh) {
+        ivp_qbvh_query_ledges_within_radius(poly->qbvh, pos, radius, root_ledge, add_fn, ctx);
+        return;
+    }
     ivp_surman_polygon_surface_ledges_within_radius(poly->compact_surface, pos, radius,
                                                     root_ledge, add_fn, ctx);
 }
@@ -244,6 +287,13 @@ void ivp_surman_polygon_init(ivp_surman_polygon_t *sm,
 {
     sm->base.vtable = &s_polygon_vtable;
     sm->compact_surface = surface;
+    sm->qbvh = NULL;
+}
+
+void ivp_surman_polygon_set_qbvh(ivp_surman_polygon_t *sm,
+                                  const struct ivp_qbvh *qbvh)
+{
+    if (sm) sm->qbvh = qbvh;
 }
 
 const ivp_compact_surface_t *ivp_surman_get_polygon_surface(const ivp_surman_t *sm)
