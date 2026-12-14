@@ -675,6 +675,27 @@ void ivp_vecfpu_add_multiple_row(double *target_base, int target_off,
         t += GM_BLOCK;
         s += GM_BLOCK;
     }
+#elif IVP_X86_AVX2 && IVP_GM_VECFPU_SIZE == 4
+    const __m256d factors = _mm256_set1_pd(factor);
+    for (int i = size; i > 0; i -= GM_BLOCK) {
+        __m256d a = _mm256_mul_pd(_mm256_loadu_pd(s), factors);
+        a = _mm256_add_pd(a, _mm256_loadu_pd(t));
+        _mm256_storeu_pd(t, a);
+        t += GM_BLOCK;
+        s += GM_BLOCK;
+    }
+#elif IVP_X86_SSE2 && IVP_GM_VECFPU_SIZE == 4
+    const __m128d factors = _mm_set1_pd(factor);
+    for (int i = size; i > 0; i -= GM_BLOCK) {
+        __m128d a0 = _mm_mul_pd(_mm_loadu_pd(s), factors);
+        __m128d a1 = _mm_mul_pd(_mm_loadu_pd(s + 2), factors);
+        a0 = _mm_add_pd(a0, _mm_loadu_pd(t));
+        a1 = _mm_add_pd(a1, _mm_loadu_pd(t + 2));
+        _mm_storeu_pd(t, a0);
+        _mm_storeu_pd(t + 2, a1);
+        t += GM_BLOCK;
+        s += GM_BLOCK;
+    }
 #else
     for (int i = size; i > 0; i -= GM_BLOCK) {
         for (int k = 0; k < GM_BLOCK; k++) {
@@ -693,6 +714,27 @@ void ivp_vecfpu_multiply_row(double *base, int off, double factor,
 {
     size = gm_scale_row_window(&off, size, aligned);
     double *t = base + off;
+#if IVP_ARM64_NEON && IVP_GM_VECFPU_SIZE == 4
+    const float64x2_t factors = vdupq_n_f64(factor);
+    for (int i = size; i > 0; i -= GM_BLOCK) {
+        vst1q_f64(t, vmulq_f64(vld1q_f64(t), factors));
+        vst1q_f64(t + 2, vmulq_f64(vld1q_f64(t + 2), factors));
+        t += GM_BLOCK;
+    }
+#elif IVP_X86_AVX2 && IVP_GM_VECFPU_SIZE == 4
+    const __m256d factors = _mm256_set1_pd(factor);
+    for (int i = size; i > 0; i -= GM_BLOCK) {
+        _mm256_storeu_pd(t, _mm256_mul_pd(_mm256_loadu_pd(t), factors));
+        t += GM_BLOCK;
+    }
+#elif IVP_X86_SSE2 && IVP_GM_VECFPU_SIZE == 4
+    const __m128d factors = _mm_set1_pd(factor);
+    for (int i = size; i > 0; i -= GM_BLOCK) {
+        _mm_storeu_pd(t, _mm_mul_pd(_mm_loadu_pd(t), factors));
+        _mm_storeu_pd(t + 2, _mm_mul_pd(_mm_loadu_pd(t + 2), factors));
+        t += GM_BLOCK;
+    }
+#else
     for (int i = size; i > 0; i -= GM_BLOCK) {
         for (int k = 0; k < GM_BLOCK; k++) {
             double a = t[k] * factor;
@@ -700,6 +742,7 @@ void ivp_vecfpu_multiply_row(double *base, int off, double factor,
         }
         t += GM_BLOCK;
     }
+#endif
 }
 
 void ivp_vecfpu_exchange_rows(double *base1, int off1, double *base2, int off2,
@@ -713,6 +756,42 @@ void ivp_vecfpu_exchange_rows(double *base1, int off1, double *base2, int off2,
     }
     double *t1 = base1 + off1;
     double *t2 = base2 + off2;
+#if IVP_ARM64_NEON && IVP_GM_VECFPU_SIZE == 4
+    for (int i = size; i > 0; i -= GM_BLOCK) {
+        float64x2_t a0 = vld1q_f64(t1);
+        float64x2_t a1 = vld1q_f64(t1 + 2);
+        float64x2_t b0 = vld1q_f64(t2);
+        float64x2_t b1 = vld1q_f64(t2 + 2);
+        vst1q_f64(t1, b0);
+        vst1q_f64(t1 + 2, b1);
+        vst1q_f64(t2, a0);
+        vst1q_f64(t2 + 2, a1);
+        t1 += GM_BLOCK;
+        t2 += GM_BLOCK;
+    }
+#elif IVP_X86_AVX2 && IVP_GM_VECFPU_SIZE == 4
+    for (int i = size; i > 0; i -= GM_BLOCK) {
+        __m256d a = _mm256_loadu_pd(t1);
+        __m256d b = _mm256_loadu_pd(t2);
+        _mm256_storeu_pd(t1, b);
+        _mm256_storeu_pd(t2, a);
+        t1 += GM_BLOCK;
+        t2 += GM_BLOCK;
+    }
+#elif IVP_X86_SSE2 && IVP_GM_VECFPU_SIZE == 4
+    for (int i = size; i > 0; i -= GM_BLOCK) {
+        __m128d a0 = _mm_loadu_pd(t1);
+        __m128d a1 = _mm_loadu_pd(t1 + 2);
+        __m128d b0 = _mm_loadu_pd(t2);
+        __m128d b1 = _mm_loadu_pd(t2 + 2);
+        _mm_storeu_pd(t1, b0);
+        _mm_storeu_pd(t1 + 2, b1);
+        _mm_storeu_pd(t2, a0);
+        _mm_storeu_pd(t2 + 2, a1);
+        t1 += GM_BLOCK;
+        t2 += GM_BLOCK;
+    }
+#else
     for (int i = size; i > 0; i -= GM_BLOCK) {
         for (int k = 0; k < GM_BLOCK; k++) {
             double h = t1[k];
@@ -722,6 +801,7 @@ void ivp_vecfpu_exchange_rows(double *base1, int off1, double *base2, int off2,
         t1 += GM_BLOCK;
         t2 += GM_BLOCK;
     }
+#endif
 }
 
 void ivp_vecfpu_copy_rows(double *target_base, int target_off,
@@ -736,6 +816,27 @@ void ivp_vecfpu_copy_rows(double *target_base, int target_off,
     }
     double *t = target_base + target_off;
     const double *s = source_base + source_off;
+#if IVP_ARM64_NEON && IVP_GM_VECFPU_SIZE == 4
+    for (int i = size - 1; i >= 0; i -= GM_BLOCK) {
+        vst1q_f64(t, vld1q_f64(s));
+        vst1q_f64(t + 2, vld1q_f64(s + 2));
+        t += GM_BLOCK;
+        s += GM_BLOCK;
+    }
+#elif IVP_X86_AVX2 && IVP_GM_VECFPU_SIZE == 4
+    for (int i = size - 1; i >= 0; i -= GM_BLOCK) {
+        _mm256_storeu_pd(t, _mm256_loadu_pd(s));
+        t += GM_BLOCK;
+        s += GM_BLOCK;
+    }
+#elif IVP_X86_SSE2 && IVP_GM_VECFPU_SIZE == 4
+    for (int i = size - 1; i >= 0; i -= GM_BLOCK) {
+        _mm_storeu_pd(t, _mm_loadu_pd(s));
+        _mm_storeu_pd(t + 2, _mm_loadu_pd(s + 2));
+        t += GM_BLOCK;
+        s += GM_BLOCK;
+    }
+#else
     for (int i = size - 1; i >= 0; i -= GM_BLOCK) {
         for (int j = 0; j < GM_BLOCK; j++) {
             t[j] = s[j];
@@ -743,6 +844,7 @@ void ivp_vecfpu_copy_rows(double *target_base, int target_off,
         t += GM_BLOCK;
         s += GM_BLOCK;
     }
+#endif
 }
 
 void ivp_vecfpu_set_row_to_zero(double *base, int off, int size, bool aligned)
@@ -753,12 +855,34 @@ void ivp_vecfpu_set_row_to_zero(double *base, int off, int size, bool aligned)
         off -= shift;
     }
     double *t = base + off;
+#if IVP_ARM64_NEON && IVP_GM_VECFPU_SIZE == 4
+    const float64x2_t zero = vdupq_n_f64(0.0);
+    for (int i = size - 1; i >= 0; i -= GM_BLOCK) {
+        vst1q_f64(t, zero);
+        vst1q_f64(t + 2, zero);
+        t += GM_BLOCK;
+    }
+#elif IVP_X86_AVX2 && IVP_GM_VECFPU_SIZE == 4
+    const __m256d zero = _mm256_setzero_pd();
+    for (int i = size - 1; i >= 0; i -= GM_BLOCK) {
+        _mm256_storeu_pd(t, zero);
+        t += GM_BLOCK;
+    }
+#elif IVP_X86_SSE2 && IVP_GM_VECFPU_SIZE == 4
+    const __m128d zero = _mm_setzero_pd();
+    for (int i = size - 1; i >= 0; i -= GM_BLOCK) {
+        _mm_storeu_pd(t, zero);
+        _mm_storeu_pd(t + 2, zero);
+        t += GM_BLOCK;
+    }
+#else
     for (int i = size - 1; i >= 0; i -= GM_BLOCK) {
         for (int j = 0; j < GM_BLOCK; j++) {
             t[j] = 0.0;
         }
         t += GM_BLOCK;
     }
+#endif
 }
 
 double ivp_vecfpu_large_dot_product(const double *base_a, int off_a,
@@ -1025,82 +1149,72 @@ void ivp_gmmz_exchange_rows(ivp_gmmz_t *m, int a, int b)
     m->desired_vector[b] = h;
 }
 
-#if IVP_ARM64_NEON && IVP_GM_VECFPU_SIZE == 4 && !IVP_X87_ARITHMETIC
-#define GMMZ_BATCHED_ROWS_MIN_COLUMNS 64
+#if (IVP_ARM64_NEON || IVP_X86_AVX2 || IVP_X86_SSE2) && IVP_GM_VECFPU_SIZE == 4 && !IVP_X87_ARITHMETIC
+#define GMMZ_BATCHED_ROWS_MIN_COLUMNS 12
 
-/* Apply the same pivot row to two target rows while loading each source
- * block once.  This is only used from column four onward: the reference
- * VecFPU window can write into columns 0..3 of the following row, but those
- * entries are already dead by then and never overlap another target window.
- * Each live element keeps the original rounded multiply followed by add. */
-static void gmmz_add_two_multiple_lines(ivp_gmmz_t *m, int first,
-                                        int second, double factor0,
-                                        double factor1)
+/* Shared helper: add factor0/factor1 * source_row to two consecutive target rows
+ * starting at target0 and target0 + stride, loading each source block once. */
+static inline void gm_add_two_rows_simd(const double *source,
+                                        double *target0, double *target1,
+                                        double factor0, double factor1,
+                                        int size)
 {
-    int arl = m->aligned_row_len;
-    int source_off = first * arl + first;
-    int target_off = second * arl + first;
-    int size = m->columns - first;
-    int shift = gm_misalign(source_off);
-    target_off -= gm_misalign(target_off);
-    size += GM_SIZE_ADJUST(shift);
-    source_off -= shift;
-
-    const double *source = m->matrix_values + source_off;
-    double *target0 = m->matrix_values + target_off;
-    double *target1 = target0 + arl;
+#if IVP_ARM64_NEON
     const float64x2_t factors0 = vdupq_n_f64(factor0);
     const float64x2_t factors1 = vdupq_n_f64(factor1);
     for (int remaining = size; remaining > 0; remaining -= GM_BLOCK) {
         float64x2_t source0 = vld1q_f64(source);
         float64x2_t source1 = vld1q_f64(source + 2);
 
-        float64x2_t value00 = vmulq_f64(source0, factors0);
-        float64x2_t value01 = vmulq_f64(source1, factors0);
-        value00 = vaddq_f64(value00, vld1q_f64(target0));
-        value01 = vaddq_f64(value01, vld1q_f64(target0 + 2));
-        vst1q_f64(target0, value00);
-        vst1q_f64(target0 + 2, value01);
+        vst1q_f64(target0, vaddq_f64(vmulq_f64(source0, factors0), vld1q_f64(target0)));
+        vst1q_f64(target0 + 2, vaddq_f64(vmulq_f64(source1, factors0), vld1q_f64(target0 + 2)));
 
-        float64x2_t value10 = vmulq_f64(source0, factors1);
-        float64x2_t value11 = vmulq_f64(source1, factors1);
-        value10 = vaddq_f64(value10, vld1q_f64(target1));
-        value11 = vaddq_f64(value11, vld1q_f64(target1 + 2));
-        vst1q_f64(target1, value10);
-        vst1q_f64(target1 + 2, value11);
+        vst1q_f64(target1, vaddq_f64(vmulq_f64(source0, factors1), vld1q_f64(target1)));
+        vst1q_f64(target1 + 2, vaddq_f64(vmulq_f64(source1, factors1), vld1q_f64(target1 + 2)));
 
         source += GM_BLOCK;
         target0 += GM_BLOCK;
         target1 += GM_BLOCK;
     }
-    double *desired = m->desired_vector;
-    desired[second] = GM_FMA(desired[first], factor0, desired[second]);
-    desired[second + 1] =
-        GM_FMA(desired[first], factor1, desired[second + 1]);
+#elif IVP_X86_AVX2
+    const __m256d factors0 = _mm256_set1_pd(factor0);
+    const __m256d factors1 = _mm256_set1_pd(factor1);
+    for (int remaining = size; remaining > 0; remaining -= GM_BLOCK) {
+        __m256d src = _mm256_loadu_pd(source);
+        _mm256_storeu_pd(target0, _mm256_add_pd(_mm256_mul_pd(src, factors0), _mm256_loadu_pd(target0)));
+        _mm256_storeu_pd(target1, _mm256_add_pd(_mm256_mul_pd(src, factors1), _mm256_loadu_pd(target1)));
+        source += GM_BLOCK;
+        target0 += GM_BLOCK;
+        target1 += GM_BLOCK;
+    }
+#else
+    const __m128d factors0 = _mm_set1_pd(factor0);
+    const __m128d factors1 = _mm_set1_pd(factor1);
+    for (int remaining = size; remaining > 0; remaining -= GM_BLOCK) {
+        __m128d source0 = _mm_loadu_pd(source);
+        __m128d source1 = _mm_loadu_pd(source + 2);
+
+        _mm_storeu_pd(target0, _mm_add_pd(_mm_mul_pd(source0, factors0), _mm_loadu_pd(target0)));
+        _mm_storeu_pd(target0 + 2, _mm_add_pd(_mm_mul_pd(source1, factors0), _mm_loadu_pd(target0 + 2)));
+
+        _mm_storeu_pd(target1, _mm_add_pd(_mm_mul_pd(source0, factors1), _mm_loadu_pd(target1)));
+        _mm_storeu_pd(target1 + 2, _mm_add_pd(_mm_mul_pd(source1, factors1), _mm_loadu_pd(target1 + 2)));
+
+        source += GM_BLOCK;
+        target0 += GM_BLOCK;
+        target1 += GM_BLOCK;
+    }
+#endif
 }
 
-/* Four target rows are independent once the pivot row is fixed.  Reuse the
- * two source vectors across all four rows without changing the multiply/add
- * sequence of any target element. */
-static void gmmz_add_four_multiple_lines(ivp_gmmz_t *m, int first,
-                                         int second, double factor0,
-                                         double factor1, double factor2,
-                                         double factor3)
+static inline void gm_add_four_rows_simd(const double *source,
+                                         double *target0, double *target1,
+                                         double *target2, double *target3,
+                                         double factor0, double factor1,
+                                         double factor2, double factor3,
+                                         int size)
 {
-    int arl = m->aligned_row_len;
-    int source_off = first * arl + first;
-    int target_off = second * arl + first;
-    int size = m->columns - first;
-    int shift = gm_misalign(source_off);
-    target_off -= gm_misalign(target_off);
-    size += GM_SIZE_ADJUST(shift);
-    source_off -= shift;
-
-    const double *source = m->matrix_values + source_off;
-    double *target0 = m->matrix_values + target_off;
-    double *target1 = target0 + arl;
-    double *target2 = target1 + arl;
-    double *target3 = target2 + arl;
+#if IVP_ARM64_NEON
     const float64x2_t factors0 = vdupq_n_f64(factor0);
     const float64x2_t factors1 = vdupq_n_f64(factor1);
     const float64x2_t factors2 = vdupq_n_f64(factor2);
@@ -1109,33 +1223,17 @@ static void gmmz_add_four_multiple_lines(ivp_gmmz_t *m, int first,
         float64x2_t source0 = vld1q_f64(source);
         float64x2_t source1 = vld1q_f64(source + 2);
 
-        float64x2_t value00 = vmulq_f64(source0, factors0);
-        float64x2_t value01 = vmulq_f64(source1, factors0);
-        value00 = vaddq_f64(value00, vld1q_f64(target0));
-        value01 = vaddq_f64(value01, vld1q_f64(target0 + 2));
-        vst1q_f64(target0, value00);
-        vst1q_f64(target0 + 2, value01);
+        vst1q_f64(target0, vaddq_f64(vmulq_f64(source0, factors0), vld1q_f64(target0)));
+        vst1q_f64(target0 + 2, vaddq_f64(vmulq_f64(source1, factors0), vld1q_f64(target0 + 2)));
 
-        float64x2_t value10 = vmulq_f64(source0, factors1);
-        float64x2_t value11 = vmulq_f64(source1, factors1);
-        value10 = vaddq_f64(value10, vld1q_f64(target1));
-        value11 = vaddq_f64(value11, vld1q_f64(target1 + 2));
-        vst1q_f64(target1, value10);
-        vst1q_f64(target1 + 2, value11);
+        vst1q_f64(target1, vaddq_f64(vmulq_f64(source0, factors1), vld1q_f64(target1)));
+        vst1q_f64(target1 + 2, vaddq_f64(vmulq_f64(source1, factors1), vld1q_f64(target1 + 2)));
 
-        float64x2_t value20 = vmulq_f64(source0, factors2);
-        float64x2_t value21 = vmulq_f64(source1, factors2);
-        value20 = vaddq_f64(value20, vld1q_f64(target2));
-        value21 = vaddq_f64(value21, vld1q_f64(target2 + 2));
-        vst1q_f64(target2, value20);
-        vst1q_f64(target2 + 2, value21);
+        vst1q_f64(target2, vaddq_f64(vmulq_f64(source0, factors2), vld1q_f64(target2)));
+        vst1q_f64(target2 + 2, vaddq_f64(vmulq_f64(source1, factors2), vld1q_f64(target2 + 2)));
 
-        float64x2_t value30 = vmulq_f64(source0, factors3);
-        float64x2_t value31 = vmulq_f64(source1, factors3);
-        value30 = vaddq_f64(value30, vld1q_f64(target3));
-        value31 = vaddq_f64(value31, vld1q_f64(target3 + 2));
-        vst1q_f64(target3, value30);
-        vst1q_f64(target3 + 2, value31);
+        vst1q_f64(target3, vaddq_f64(vmulq_f64(source0, factors3), vld1q_f64(target3)));
+        vst1q_f64(target3 + 2, vaddq_f64(vmulq_f64(source1, factors3), vld1q_f64(target3 + 2)));
 
         source += GM_BLOCK;
         target0 += GM_BLOCK;
@@ -1143,79 +1241,137 @@ static void gmmz_add_four_multiple_lines(ivp_gmmz_t *m, int first,
         target2 += GM_BLOCK;
         target3 += GM_BLOCK;
     }
-    double *desired = m->desired_vector;
-    desired[second] = GM_FMA(desired[first], factor0, desired[second]);
-    desired[second + 1] =
-        GM_FMA(desired[first], factor1, desired[second + 1]);
-    desired[second + 2] =
-        GM_FMA(desired[first], factor2, desired[second + 2]);
-    desired[second + 3] =
-        GM_FMA(desired[first], factor3, desired[second + 3]);
+#elif IVP_X86_AVX2
+    const __m256d factors0 = _mm256_set1_pd(factor0);
+    const __m256d factors1 = _mm256_set1_pd(factor1);
+    const __m256d factors2 = _mm256_set1_pd(factor2);
+    const __m256d factors3 = _mm256_set1_pd(factor3);
+    for (int remaining = size; remaining > 0; remaining -= GM_BLOCK) {
+        __m256d src = _mm256_loadu_pd(source);
+        _mm256_storeu_pd(target0, _mm256_add_pd(_mm256_mul_pd(src, factors0), _mm256_loadu_pd(target0)));
+        _mm256_storeu_pd(target1, _mm256_add_pd(_mm256_mul_pd(src, factors1), _mm256_loadu_pd(target1)));
+        _mm256_storeu_pd(target2, _mm256_add_pd(_mm256_mul_pd(src, factors2), _mm256_loadu_pd(target2)));
+        _mm256_storeu_pd(target3, _mm256_add_pd(_mm256_mul_pd(src, factors3), _mm256_loadu_pd(target3)));
+        source += GM_BLOCK;
+        target0 += GM_BLOCK;
+        target1 += GM_BLOCK;
+        target2 += GM_BLOCK;
+        target3 += GM_BLOCK;
+    }
+#else
+    const __m128d factors0 = _mm_set1_pd(factor0);
+    const __m128d factors1 = _mm_set1_pd(factor1);
+    const __m128d factors2 = _mm_set1_pd(factor2);
+    const __m128d factors3 = _mm_set1_pd(factor3);
+    for (int remaining = size; remaining > 0; remaining -= GM_BLOCK) {
+        __m128d source0 = _mm_loadu_pd(source);
+        __m128d source1 = _mm_loadu_pd(source + 2);
+
+        _mm_storeu_pd(target0, _mm_add_pd(_mm_mul_pd(source0, factors0), _mm_loadu_pd(target0)));
+        _mm_storeu_pd(target0 + 2, _mm_add_pd(_mm_mul_pd(source1, factors0), _mm_loadu_pd(target0 + 2)));
+
+        _mm_storeu_pd(target1, _mm_add_pd(_mm_mul_pd(source0, factors1), _mm_loadu_pd(target1)));
+        _mm_storeu_pd(target1 + 2, _mm_add_pd(_mm_mul_pd(source1, factors1), _mm_loadu_pd(target1 + 2)));
+
+        _mm_storeu_pd(target2, _mm_add_pd(_mm_mul_pd(source0, factors2), _mm_loadu_pd(target2)));
+        _mm_storeu_pd(target2 + 2, _mm_add_pd(_mm_mul_pd(source1, factors2), _mm_loadu_pd(target2 + 2)));
+
+        _mm_storeu_pd(target3, _mm_add_pd(_mm_mul_pd(source0, factors3), _mm_loadu_pd(target3)));
+        _mm_storeu_pd(target3 + 2, _mm_add_pd(_mm_mul_pd(source1, factors3), _mm_loadu_pd(target3 + 2)));
+
+        source += GM_BLOCK;
+        target0 += GM_BLOCK;
+        target1 += GM_BLOCK;
+        target2 += GM_BLOCK;
+        target3 += GM_BLOCK;
+    }
+#endif
 }
 
-/* Keep the common small-matrix reference loop compact.  This separate large
- * path pays for its extra branching only where source-row reuse is material. */
+/* Gather non-zero target rows in column j (for j >= IVP_GM_VECFPU_SIZE, where
+ * every row's VecFPU window is strictly disjoint from all other target rows)
+ * and eliminate them in 4-row / 2-row SIMD batches so sparse contact matrices
+ * still get full source-row register reuse with 100% bit-exact arithmetic. */
+#define GM_NZ_BATCH_CAP 64
+
+static void gmmz_flush_nz_rows(ivp_gmmz_t *m, int j, const int *rows,
+                               const double *factors, int count)
+{
+    int arl = m->aligned_row_len;
+    int src_off = j * arl + j;
+    int dummy_off = (j + 1) * arl + j;
+    int size = gm_add_row_window(&dummy_off, &src_off, m->columns - j, false);
+    int col_start = src_off - j * arl;
+    const double *src = m->matrix_values + src_off;
+    double *mat = m->matrix_values;
+    double *desired = m->desired_vector;
+    const double dj = desired[j];
+    int k = 0;
+    for (; k + 3 < count; k += 4) {
+        int r0 = rows[k], r1 = rows[k + 1], r2 = rows[k + 2], r3 = rows[k + 3];
+        double f0 = factors[k], f1 = factors[k + 1], f2 = factors[k + 2], f3 = factors[k + 3];
+        gm_add_four_rows_simd(src,
+                              mat + r0 * arl + col_start,
+                              mat + r1 * arl + col_start,
+                              mat + r2 * arl + col_start,
+                              mat + r3 * arl + col_start,
+                              f0, f1, f2, f3, size);
+        desired[r0] = GM_FMA(dj, f0, desired[r0]);
+        desired[r1] = GM_FMA(dj, f1, desired[r1]);
+        desired[r2] = GM_FMA(dj, f2, desired[r2]);
+        desired[r3] = GM_FMA(dj, f3, desired[r3]);
+    }
+    for (; k + 1 < count; k += 2) {
+        int r0 = rows[k], r1 = rows[k + 1];
+        double f0 = factors[k], f1 = factors[k + 1];
+        gm_add_two_rows_simd(src,
+                             mat + r0 * arl + col_start,
+                             mat + r1 * arl + col_start,
+                             f0, f1, size);
+        desired[r0] = GM_FMA(dj, f0, desired[r0]);
+        desired[r1] = GM_FMA(dj, f1, desired[r1]);
+    }
+    for (; k < count; k++) {
+        ivp_gmmz_add_multiple_line(m, j, rows[k], factors[k]);
+    }
+}
+
 __attribute__((noinline))
 static void gmmz_transform_batched_rows(ivp_gmmz_t *m)
 {
     int arl = m->aligned_row_len;
+    int nz_rows[GM_NZ_BATCH_CAP];
+    double nz_factors[GM_NZ_BATCH_CAP];
     for (int j = 0; j < m->columns; j++) {
         ivp_gmmz_find_pivot_in_column(m, j);
         double diagonal_elem = m->matrix_values[j * arl + j];
         if (fabs(diagonal_elem) < m->matrix_eps) continue;
         double negativ_inv_diagonal = -1.0 / diagonal_elem;
-        int i = j + 1;
-        for (; j >= IVP_GM_VECFPU_SIZE && i + 3 < m->columns;
-             i += 4) {
-            double value0 = m->matrix_values[i * arl + j];
-            double value1 = m->matrix_values[(i + 1) * arl + j];
-            double value2 = m->matrix_values[(i + 2) * arl + j];
-            double value3 = m->matrix_values[(i + 3) * arl + j];
-            if (fabs(value0) > m->matrix_eps &&
-                fabs(value1) > m->matrix_eps &&
-                fabs(value2) > m->matrix_eps &&
-                fabs(value3) > m->matrix_eps) {
-                gmmz_add_four_multiple_lines(
-                    m, j, i,
-                    value0 * negativ_inv_diagonal,
-                    value1 * negativ_inv_diagonal,
-                    value2 * negativ_inv_diagonal,
-                    value3 * negativ_inv_diagonal);
-                continue;
-            }
-            for (int row = i; row < i + 4; row++) {
-                double value = m->matrix_values[row * arl + j];
+        if (j < IVP_GM_VECFPU_SIZE) {
+            for (int i = j + 1; i < m->columns; i++) {
+                double value = m->matrix_values[i * arl + j];
                 if (fabs(value) > m->matrix_eps) {
                     ivp_gmmz_add_multiple_line(
-                        m, j, row, value * negativ_inv_diagonal);
+                        m, j, i, value * negativ_inv_diagonal);
                 }
             }
+            continue;
         }
-        for (; j >= IVP_GM_VECFPU_SIZE && i + 1 < m->columns;
-             i += 2) {
-            double value0 = m->matrix_values[i * arl + j];
-            double value1 = m->matrix_values[(i + 1) * arl + j];
-            if (fabs(value0) > m->matrix_eps &&
-                fabs(value1) > m->matrix_eps) {
-                double factor0 = value0 * negativ_inv_diagonal;
-                double factor1 = value1 * negativ_inv_diagonal;
-                gmmz_add_two_multiple_lines(m, j, i, factor0, factor1);
-                continue;
-            }
-            for (int row = i; row < i + 2; row++) {
-                double value = m->matrix_values[row * arl + j];
-                if (fabs(value) > m->matrix_eps) {
-                    ivp_gmmz_add_multiple_line(
-                        m, j, row, value * negativ_inv_diagonal);
-                }
-            }
-        }
-        for (; i < m->columns; i++) {
+        int nz = 0;
+        for (int i = j + 1; i < m->columns; i++) {
             double value = m->matrix_values[i * arl + j];
             if (fabs(value) > m->matrix_eps) {
-                ivp_gmmz_add_multiple_line(
-                    m, j, i, value * negativ_inv_diagonal);
+                nz_rows[nz] = i;
+                nz_factors[nz] = value * negativ_inv_diagonal;
+                nz++;
+                if (nz == GM_NZ_BATCH_CAP) {
+                    gmmz_flush_nz_rows(m, j, nz_rows, nz_factors, nz);
+                    nz = 0;
+                }
             }
+        }
+        if (nz > 0) {
+            gmmz_flush_nz_rows(m, j, nz_rows, nz_factors, nz);
         }
     }
 }
@@ -1224,7 +1380,7 @@ static void gmmz_transform_batched_rows(ivp_gmmz_t *m)
 /* Gauss: upper triangle with zeros in the lower part (always pivots) */
 void ivp_gmmz_transform_to_lower_null_triangle(ivp_gmmz_t *m)
 {
-#if IVP_ARM64_NEON && IVP_GM_VECFPU_SIZE == 4 && !IVP_X87_ARITHMETIC
+#if (IVP_ARM64_NEON || IVP_X86_AVX2 || IVP_X86_SSE2) && IVP_GM_VECFPU_SIZE == 4 && !IVP_X87_ARITHMETIC
     if (m->columns >= GMMZ_BATCHED_ROWS_MIN_COLUMNS) {
         gmmz_transform_batched_rows(m);
         return;
@@ -1451,14 +1607,48 @@ int ivp_gmmz_print_great_matrix(const ivp_gmmz_t *m, const char *comment)
 
 void ivp_gmmz_mult_aligned(ivp_gmmz_t *m)
 {
+#if IVP_X87_ARITHMETIC
     for (int j = 0; j < m->columns; j++) {
         const double *source = &m->matrix_values[j * m->aligned_row_len];
-#if IVP_X87_ARITHMETIC
         m->result_vector[j] = ivp_x87_dot_product_forward(source, m->desired_vector, m->columns);
-#else
-        m->result_vector[j] = gm_reduce_add(0.0, source, m->desired_vector, m->columns);
-#endif
     }
+#else
+    const int n = m->columns;
+    const int arl = m->aligned_row_len;
+    const double *dv = m->desired_vector;
+    const int unfused = gm_unfused_terms(n, GM_VEC_MIN);
+    int j = 0;
+    for (; j + 3 < n; j += 4) {
+        const double *r0 = &m->matrix_values[j * arl];
+        const double *r1 = r0 + arl;
+        const double *r2 = r1 + arl;
+        const double *r3 = r2 + arl;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        int k = 0;
+        for (; k < unfused; k++) {
+            double d = dv[k];
+            s0 = s0 + (r0[k] * d);
+            s1 = s1 + (r1[k] * d);
+            s2 = s2 + (r2[k] * d);
+            s3 = s3 + (r3[k] * d);
+        }
+        for (; k < n; k++) {
+            double d = dv[k];
+            s0 = GM_FMA(r0[k], d, s0);
+            s1 = GM_FMA(r1[k], d, s1);
+            s2 = GM_FMA(r2[k], d, s2);
+            s3 = GM_FMA(r3[k], d, s3);
+        }
+        m->result_vector[j]     = s0;
+        m->result_vector[j + 1] = s1;
+        m->result_vector[j + 2] = s2;
+        m->result_vector[j + 3] = s3;
+    }
+    for (; j < n; j++) {
+        const double *source = &m->matrix_values[j * arl];
+        m->result_vector[j] = gm_reduce_add(0.0, source, dv, n);
+    }
+#endif
 }
 
 void ivp_gmmz_mult(ivp_gmmz_t *m)
@@ -1771,6 +1961,56 @@ void ivp_incr_lu_subtract_row_L(ivp_incr_lu_t *lu, int from, int dest, double fa
     lu->L_matrix[base_b + from] = 0.0;
 }
 
+#if (IVP_ARM64_NEON || IVP_X86_AVX2 || IVP_X86_SSE2) && IVP_GM_VECFPU_SIZE == 4 && !IVP_X87_ARITHMETIC
+static void incr_lu_flush_nz_rows(ivp_incr_lu_t *lu, int pivot_elem,
+                                  const double *u_src, int u_col_start, int u_size,
+                                  const double *l_src, int l_size,
+                                  const int *rows, const double *neg_factors, int count)
+{
+    int arl = lu->aligned_row_len;
+    double *u_mat = lu->U_matrix;
+    double *l_mat = lu->L_matrix;
+    int k = 0;
+    for (; k + 3 < count; k += 4) {
+        int r0 = rows[k], r1 = rows[k + 1], r2 = rows[k + 2], r3 = rows[k + 3];
+        double f0 = neg_factors[k], f1 = neg_factors[k + 1], f2 = neg_factors[k + 2], f3 = neg_factors[k + 3];
+        gm_add_four_rows_simd(u_src,
+                              u_mat + r0 * arl + u_col_start,
+                              u_mat + r1 * arl + u_col_start,
+                              u_mat + r2 * arl + u_col_start,
+                              u_mat + r3 * arl + u_col_start,
+                              f0, f1, f2, f3, u_size);
+        gm_add_four_rows_simd(l_src,
+                              l_mat + r0 * arl,
+                              l_mat + r1 * arl,
+                              l_mat + r2 * arl,
+                              l_mat + r3 * arl,
+                              f0, f1, f2, f3, l_size);
+        u_mat[r0 * arl + pivot_elem] = 0.0;
+        u_mat[r1 * arl + pivot_elem] = 0.0;
+        u_mat[r2 * arl + pivot_elem] = 0.0;
+        u_mat[r3 * arl + pivot_elem] = 0.0;
+    }
+    for (; k + 1 < count; k += 2) {
+        int r0 = rows[k], r1 = rows[k + 1];
+        double f0 = neg_factors[k], f1 = neg_factors[k + 1];
+        gm_add_two_rows_simd(u_src,
+                             u_mat + r0 * arl + u_col_start,
+                             u_mat + r1 * arl + u_col_start,
+                             f0, f1, u_size);
+        gm_add_two_rows_simd(l_src,
+                             l_mat + r0 * arl,
+                             l_mat + r1 * arl,
+                             f0, f1, l_size);
+        u_mat[r0 * arl + pivot_elem] = 0.0;
+        u_mat[r1 * arl + pivot_elem] = 0.0;
+    }
+    for (; k < count; k++) {
+        ivp_incr_lu_add_neg_row_to_row(lu, pivot_elem, rows[k], -neg_factors[k]);
+    }
+}
+#endif
+
 ivp_result_t ivp_incr_lu_decompose(ivp_incr_lu_t *lu)
 {
     if (lu->n_sub == 0) {
@@ -1783,12 +2023,51 @@ ivp_result_t ivp_incr_lu_decompose(ivp_incr_lu_t *lu)
         lu->L_matrix[i * arl + i] = 1.0;
     }
 
+#if (IVP_ARM64_NEON || IVP_X86_AVX2 || IVP_X86_SSE2) && IVP_GM_VECFPU_SIZE == 4 && !IVP_X87_ARITHMETIC
+    int nz_rows[GM_NZ_BATCH_CAP];
+    double nz_factors[GM_NZ_BATCH_CAP];
+#endif
     for (int rows_to_do = 1; rows_to_do < lu->n_sub; rows_to_do++) {
         int pivot_elem = rows_to_do - 1;
         ivp_incr_lu_pivot_search(lu, pivot_elem);
         if (ivp_incr_lu_normize_row(lu, pivot_elem) == IVP_GM_FAULT) {
             return IVP_GM_FAULT;
         }
+#if (IVP_ARM64_NEON || IVP_X86_AVX2 || IVP_X86_SSE2) && IVP_GM_VECFPU_SIZE == 4 && !IVP_X87_ARITHMETIC
+        if (lu->n_sub >= GMMZ_BATCHED_ROWS_MIN_COLUMNS &&
+            pivot_elem + 1 >= IVP_GM_VECFPU_SIZE) {
+            int u_src_off = pivot_elem * arl + pivot_elem + 1;
+            int u_dummy_off = rows_to_do * arl + pivot_elem + 1;
+            int u_size = gm_add_row_window(&u_dummy_off, &u_src_off,
+                                           lu->n_sub - pivot_elem - 1, false);
+            int u_col_start = u_src_off - pivot_elem * arl;
+            int l_src_off = pivot_elem * arl;
+            int l_dummy_off = rows_to_do * arl;
+            int l_size = gm_add_row_window(&l_dummy_off, &l_src_off,
+                                           lu->n_sub, false);
+            const double *u_src = lu->U_matrix + u_src_off;
+            const double *l_src = lu->L_matrix + l_src_off;
+            int nz = 0;
+            for (int r = lu->n_sub - 1; r >= rows_to_do; r--) {
+                double factor = lu->U_matrix[r * arl + pivot_elem];
+                if (factor != 0.0) {
+                    nz_rows[nz] = r;
+                    nz_factors[nz] = -factor;
+                    nz++;
+                    if (nz == GM_NZ_BATCH_CAP) {
+                        incr_lu_flush_nz_rows(lu, pivot_elem, u_src, u_col_start, u_size,
+                                              l_src, l_size, nz_rows, nz_factors, nz);
+                        nz = 0;
+                    }
+                }
+            }
+            if (nz > 0) {
+                incr_lu_flush_nz_rows(lu, pivot_elem, u_src, u_col_start, u_size,
+                                      l_src, l_size, nz_rows, nz_factors, nz);
+            }
+            continue;
+        }
+#endif
         for (int rows_become_zero = lu->n_sub - 1; rows_become_zero >= rows_to_do;
              rows_become_zero--) {
             double factor = lu->U_matrix[rows_become_zero * arl + pivot_elem];
@@ -1915,15 +2194,39 @@ void ivp_incr_lu_exchange_columns_U(ivp_incr_lu_t *lu, int col0, int col1)
 
 void ivp_incr_lu_mult_vec_with_L(ivp_incr_lu_t *lu)
 {
-    for (int i = lu->n_sub - 1; i >= 0; i--) {
 #if IVP_X87_ARITHMETIC
+    for (int i = lu->n_sub - 1; i >= 0; i--) {
         lu->temp_vec[i] = ivp_x87_dot_product_backward(lu->L_matrix + i * lu->aligned_row_len,
                                                       lu->mult_vec, lu->n_sub);
-#else
-        lu->temp_vec[i] = ivp_vecfpu_large_dot_product(lu->L_matrix, i * lu->aligned_row_len,
-                                                      lu->mult_vec, 0, lu->n_sub, true);
-#endif
     }
+#else
+    const int n = lu->n_sub;
+    const int arl = lu->aligned_row_len;
+    const double *mult = lu->mult_vec;
+    int i = n - 1;
+    for (; i >= 3; i -= 4) {
+        const double *r0 = lu->L_matrix + i * arl;
+        const double *r1 = r0 - arl;
+        const double *r2 = r1 - arl;
+        const double *r3 = r2 - arl;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (int k = n - 1; k >= 0; k--) {
+            double mv = mult[k];
+            s0 = GM_FMA(r0[k], mv, s0);
+            s1 = GM_FMA(r1[k], mv, s1);
+            s2 = GM_FMA(r2[k], mv, s2);
+            s3 = GM_FMA(r3[k], mv, s3);
+        }
+        lu->temp_vec[i]     = s0;
+        lu->temp_vec[i - 1] = s1;
+        lu->temp_vec[i - 2] = s2;
+        lu->temp_vec[i - 3] = s3;
+    }
+    for (; i >= 0; i--) {
+        lu->temp_vec[i] = ivp_vecfpu_large_dot_product(lu->L_matrix, i * arl,
+                                                      mult, 0, n, true);
+    }
+#endif
 }
 
 void ivp_incr_lu_solve_vec_with_U(ivp_incr_lu_t *lu)

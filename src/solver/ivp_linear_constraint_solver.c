@@ -27,6 +27,7 @@
 #include <ivp/base/ivp_message.h>
 
 #include "base/ivp_arena_internal.h"
+#include "base/ivp_simd_internal.h"
 #include "math/ivp_x87.h"
 
 #include <math.h>
@@ -224,42 +225,101 @@ static void lcs_move_not_necessary_actives_to_inactives(lcs_state_t *s)
 
 /* ── products ───────────────────────────────────────────────────────────── */
 
-/* indexed access, cannot be vectorized */
+/* indexed access; accumulate 4 inactive rows in parallel while keeping each
+ * row's exact reference term order and rounding. */
 static void lcs_mult_active_x_for_accel(lcs_state_t *s)
 {
+#if IVP_X87_ARITHMETIC
     for (int i = s->r_actives; i < s->n_variables; i++) {
         int row_of_A = s->actives_inactives_ignored[i];
         const double *row_vals = &s->full_solver_mat.matrix_values[row_of_A * s->aligned_size];
-#if IVP_X87_ARITHMETIC
         int ignored = s->actives_inactives_ignored[s->ignored_pos];
         s->delta_accel[row_of_A] = ivp_x87_indexed_dot_product_with_bias(
             s->delta_f, row_vals, s->actives_inactives_ignored, s->r_actives, row_vals[ignored]);
-#else
-        double sum = 0.0;
-        int real_pos;
-        for (int j = 0; j < s->r_actives; j++) {
-            real_pos = s->actives_inactives_ignored[j];
-            sum = LCS_FMA(s->delta_f[real_pos], row_vals[real_pos], sum);
-        }
-        real_pos = s->actives_inactives_ignored[s->ignored_pos];
-        sum = LCS_FMA(row_vals[real_pos], 1.0, sum);
-        s->delta_accel[row_of_A] = sum;
-#endif
     }
+#else
+    const int *aii = s->actives_inactives_ignored;
+    const double *mat = s->full_solver_mat.matrix_values;
+    const double *df = s->delta_f;
+    const int as = s->aligned_size;
+    const int r_act = s->r_actives;
+    const int n_var = s->n_variables;
+    const int ignored = aii[s->ignored_pos];
+    int i = r_act;
+    for (; i + 3 < n_var; i += 4) {
+        const int r0 = aii[i];
+        const int r1 = aii[i + 1];
+        const int r2 = aii[i + 2];
+        const int r3 = aii[i + 3];
+        const double *v0 = mat + r0 * as;
+        const double *v1 = mat + r1 * as;
+        const double *v2 = mat + r2 * as;
+        const double *v3 = mat + r3 * as;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (int j = 0; j < r_act; j++) {
+            const int rp = aii[j];
+            const double d = df[rp];
+            s0 = LCS_FMA(d, v0[rp], s0);
+            s1 = LCS_FMA(d, v1[rp], s1);
+            s2 = LCS_FMA(d, v2[rp], s2);
+            s3 = LCS_FMA(d, v3[rp], s3);
+        }
+        s->delta_accel[r0] = LCS_FMA(v0[ignored], 1.0, s0);
+        s->delta_accel[r1] = LCS_FMA(v1[ignored], 1.0, s1);
+        s->delta_accel[r2] = LCS_FMA(v2[ignored], 1.0, s2);
+        s->delta_accel[r3] = LCS_FMA(v3[ignored], 1.0, s3);
+    }
+    for (; i < n_var; i++) {
+        int row_of_A = aii[i];
+        const double *row_vals = mat + row_of_A * as;
+        double sum = 0.0;
+        for (int j = 0; j < r_act; j++) {
+            int real_pos = aii[j];
+            sum = LCS_FMA(df[real_pos], row_vals[real_pos], sum);
+        }
+        sum = LCS_FMA(row_vals[ignored], 1.0, sum);
+        s->delta_accel[row_of_A] = sum;
+    }
+#endif
 }
 
 static void lcs_mult_x_with_full_A_minus_b(lcs_state_t *s)
 {
-    for (int i = 0; i < s->n_variables; i++) {
 #if IVP_X87_ARITHMETIC
+    for (int i = 0; i < s->n_variables; i++) {
         s->temp[i] = ivp_x87_dot_product_residual(s->full_A + i * s->aligned_size,
                                                   s->full_x, s->n_variables, s->full_b[i]);
-#else
-        double sum = ivp_vecfpu_large_dot_product(s->full_A, i * s->aligned_size,
-                                                  s->full_x, 0, s->n_variables, true);
-        s->temp[i] = sum - s->full_b[i];
-#endif
     }
+#else
+    const int n = s->n_variables;
+    const int as = s->aligned_size;
+    const double *fx = s->full_x;
+    const double *fb = s->full_b;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        const double *r0 = s->full_A + i * as;
+        const double *r1 = r0 + as;
+        const double *r2 = r1 + as;
+        const double *r3 = r2 + as;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (int k = n - 1; k >= 0; k--) {
+            double xk = fx[k];
+            s0 = LCS_FMA(r0[k], xk, s0);
+            s1 = LCS_FMA(r1[k], xk, s1);
+            s2 = LCS_FMA(r2[k], xk, s2);
+            s3 = LCS_FMA(r3[k], xk, s3);
+        }
+        s->temp[i]     = s0 - fb[i];
+        s->temp[i + 1] = s1 - fb[i + 1];
+        s->temp[i + 2] = s2 - fb[i + 2];
+        s->temp[i + 3] = s3 - fb[i + 3];
+    }
+    for (; i < n; i++) {
+        double sum = ivp_vecfpu_large_dot_product(s->full_A, i * as,
+                                                  fx, 0, n, true);
+        s->temp[i] = sum - fb[i];
+    }
+#endif
 }
 
 static bool lcs_numerical_stability_ok(lcs_state_t *s)
@@ -318,10 +378,57 @@ static void lcs_update_step_vars(lcs_state_t *s, double step_size)
     ivp_x87_add_scaled_row(s->accel, s->delta_accel, step_size, s->n_variables);
     ivp_x87_add_scaled_row(s->full_x, s->delta_f, step_size, s->n_variables);
 #else
-    for (i = 0; i < s->n_variables; i++) {
-        IVP_IF(s->debug_lcs) {
+    IVP_IF(s->debug_lcs) {
+        for (i = 0; i < s->n_variables; i++) {
             ivp_debug_printf("%f ", s->delta_accel[i]);
         }
+    }
+    i = 0;
+#if IVP_ARM64_NEON
+    {
+        const float64x2_t vstep = vdupq_n_f64(step_size);
+        for (; i + 1 < s->n_variables; i += 2) {
+            float64x2_t va = vld1q_f64(s->accel + i);
+            float64x2_t vda = vld1q_f64(s->delta_accel + i);
+            float64x2_t vx = vld1q_f64(s->full_x + i);
+            float64x2_t vdf = vld1q_f64(s->delta_f + i);
+#if IVP_GM_USE_FMA
+            va = vfmaq_f64(va, vstep, vda);
+            vx = vfmaq_f64(vx, vstep, vdf);
+#else
+            va = vaddq_f64(vmulq_f64(vstep, vda), va);
+            vx = vaddq_f64(vmulq_f64(vstep, vdf), vx);
+#endif
+            vst1q_f64(s->accel + i, va);
+            vst1q_f64(s->full_x + i, vx);
+        }
+    }
+#elif IVP_X86_AVX2 && !IVP_GM_USE_FMA
+    {
+        const __m256d vstep = _mm256_set1_pd(step_size);
+        for (; i + 3 < s->n_variables; i += 4) {
+            __m256d va = _mm256_add_pd(_mm256_mul_pd(vstep, _mm256_loadu_pd(s->delta_accel + i)),
+                                       _mm256_loadu_pd(s->accel + i));
+            __m256d vx = _mm256_add_pd(_mm256_mul_pd(vstep, _mm256_loadu_pd(s->delta_f + i)),
+                                       _mm256_loadu_pd(s->full_x + i));
+            _mm256_storeu_pd(s->accel + i, va);
+            _mm256_storeu_pd(s->full_x + i, vx);
+        }
+    }
+#elif IVP_X86_SSE2 && !IVP_GM_USE_FMA
+    {
+        const __m128d vstep = _mm_set1_pd(step_size);
+        for (; i + 1 < s->n_variables; i += 2) {
+            __m128d va = _mm_add_pd(_mm_mul_pd(vstep, _mm_loadu_pd(s->delta_accel + i)),
+                                    _mm_loadu_pd(s->accel + i));
+            __m128d vx = _mm_add_pd(_mm_mul_pd(vstep, _mm_loadu_pd(s->delta_f + i)),
+                                    _mm_loadu_pd(s->full_x + i));
+            _mm_storeu_pd(s->accel + i, va);
+            _mm_storeu_pd(s->full_x + i, vx);
+        }
+    }
+#endif
+    for (; i < s->n_variables; i++) {
         s->accel[i] = LCS_FMA(step_size, s->delta_accel[i], s->accel[i]);
         s->full_x[i] = LCS_FMA(step_size, s->delta_f[i], s->full_x[i]);
     }
@@ -556,18 +663,21 @@ static ivp_result_t lcs_setup_l_u_solver(lcs_state_t *s)
     return ivp_incr_lu_decompose(lu);
 }
 
-/* The friction solver overwhelmingly starts with a fully active 16-variable
- * system.  At startup both permutation arrays are still the identity, so the
- * indexed gather above is a straight row copy.  Keep the decomposition itself
- * shared: this shortcut changes only the copy, not a single floating-point
- * operation. */
-static ivp_result_t lcs_setup_l_u_solver_identity_16(lcs_state_t *s)
+/* At startup both permutation arrays are the identity (0..n-1), so the
+ * indexed gather is a straight contiguous copy of the top-left r_actives block.
+ * Keep the decomposition itself shared: this shortcut changes only the copy,
+ * not a single floating-point operation. */
+static ivp_result_t lcs_setup_l_u_solver_identity(lcs_state_t *s)
 {
     ivp_incr_lu_t *lu = &s->lu_sub_solver;
-    for (int i = 0; i < 16; i++) {
-        lu->input_vec[i] = s->full_b[i];
-        memcpy(&lu->U_matrix[i * 16], &s->full_A[i * 16],
-               16u * sizeof(double));
+    const int r = s->r_actives;
+    if (r > 0) {
+        memcpy(lu->input_vec, s->full_b, (size_t)r * sizeof(double));
+        const size_t row_bytes = (size_t)r * sizeof(double);
+        for (int i = 0; i < r; i++) {
+            memcpy(&lu->U_matrix[i * lu->aligned_row_len],
+                   &s->full_A[i * s->aligned_size], row_bytes);
+        }
     }
     return ivp_incr_lu_decompose(lu);
 }
@@ -638,12 +748,7 @@ static void lcs_startup_setup(lcs_state_t *s, int try_actives)
     for (i = 0; i < s->aligned_size; i++) {
         s->reset_x[i] = 0.0;
     }
-    ivp_result_t setup_result;
-    if (s->n_variables == 16 && try_actives == 16) {
-        setup_result = lcs_setup_l_u_solver_identity_16(s);
-    } else {
-        setup_result = lcs_setup_l_u_solver(s);
-    }
+    ivp_result_t setup_result = lcs_setup_l_u_solver_identity(s);
     if (setup_result == IVP_OK) {
         s->sub_solver_status = 0;
         /* input vec for lu_sub_solver is filled within setup_l_u_solver */

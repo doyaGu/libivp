@@ -961,6 +961,13 @@ void ivp_fr_system_destroy(ivp_fr_system_t *fs)
         fprintf(fr_dm(fs->l_environment)->out_deb_file, "delete_fs %f %p\n",
                 ivp_env_get_current_time(fs->l_environment), (void *)fs);
     }
+    if (fs->pair_map_slots) {
+        ivp_free(ivp_env_get_allocator(fs->l_environment), fs->pair_map_slots,
+                 (size_t)fs->pair_map_cap * sizeof(*fs->pair_map_slots));
+        fs->pair_map_slots = NULL;
+        fs->pair_map_cap = 0;
+        fs->pair_map_count = 0;
+    }
     ivp_pvec_clear(&fs->cores_of_friction_system);
     ivp_pvec_clear(&fs->moveable_cores_of_friction_system);
     ivp_pvec_clear(&fs->fr_pairs_of_objs);
@@ -989,9 +996,99 @@ static void fs_recalc_all_contact_points(ivp_fr_system_t *fs)
     }
 }
 
+#define FS_PAIR_MAP_MIN_PAIRS 16
+
+static inline uint64_t fs_pair_hash(const ivp_core_t *c0, const ivp_core_t *c1)
+{
+    uintptr_t a = (uintptr_t)c0;
+    uintptr_t b = (uintptr_t)c1;
+    if (a > b) {
+        uintptr_t tmp = a;
+        a = b;
+        b = tmp;
+    }
+    uint64_t h = ((uint64_t)a * UINT64_C(0x9e3779b97f4a7c15)) ^
+                 ((uint64_t)b * UINT64_C(0xbf58476d1ce4e5b9));
+    h ^= h >> 30u;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 27u;
+    return h;
+}
+
+static void fs_pair_map_insert_unchecked(ivp_fr_core_pair_t **slots, int cap,
+                                         ivp_fr_core_pair_t *pair)
+{
+    const uint32_t mask = (uint32_t)(cap - 1);
+    uint32_t idx = (uint32_t)fs_pair_hash(pair->objs[0], pair->objs[1]) & mask;
+    while (slots[idx] != NULL) {
+        idx = (idx + 1u) & mask;
+    }
+    slots[idx] = pair;
+}
+
+static bool fs_pair_map_rebuild(ivp_fr_system_t *fs)
+{
+    const int n = ivp_pvec_len(&fs->fr_pairs_of_objs);
+    int cap = 32;
+    while (cap < n * 2 && cap < (1 << 20)) {
+        cap <<= 1;
+    }
+    if (cap <= n) return false;
+    const ivp_allocator_t *alloc = ivp_env_get_allocator(fs->l_environment);
+    if (fs->pair_map_cap != cap || !fs->pair_map_slots) {
+        ivp_fr_core_pair_t **next = (ivp_fr_core_pair_t **)ivp_alloc(
+            alloc, (size_t)cap * sizeof(*next));
+        if (!next) return false;
+        if (fs->pair_map_slots) {
+            ivp_free(alloc, fs->pair_map_slots,
+                     (size_t)fs->pair_map_cap * sizeof(*fs->pair_map_slots));
+        }
+        fs->pair_map_slots = next;
+        fs->pair_map_cap = cap;
+    }
+    memset(fs->pair_map_slots, 0, (size_t)fs->pair_map_cap * sizeof(*fs->pair_map_slots));
+    for (int i = 0; i < n; i++) {
+        fs_pair_map_insert_unchecked(fs->pair_map_slots, fs->pair_map_cap,
+                                     pair_at(&fs->fr_pairs_of_objs, i));
+    }
+    fs->pair_map_count = n;
+    fs->pair_map_dirty = false;
+    return true;
+}
+
+static ivp_fr_core_pair_t *fs_pair_map_lookup(ivp_fr_system_t *fs,
+                                              const ivp_core_t *core0,
+                                              const ivp_core_t *core1)
+{
+    if (!fs->pair_map_slots || fs->pair_map_dirty) {
+        if (!fs_pair_map_rebuild(fs)) {
+            return NULL;
+        }
+    }
+    const uint32_t mask = (uint32_t)(fs->pair_map_cap - 1);
+    uint32_t idx = (uint32_t)fs_pair_hash(core0, core1) & mask;
+    for (;;) {
+        ivp_fr_core_pair_t *p = fs->pair_map_slots[idx];
+        if (!p) return NULL;
+        if ((p->objs[0] == core0 && p->objs[1] == core1) ||
+            (p->objs[0] == core1 && p->objs[1] == core0)) {
+            return p;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
 static bool fs_add_fr_pair(ivp_fr_system_t *fs, ivp_fr_core_pair_t *pair)
 {
     if (ivp_pvec_add(&fs->fr_pairs_of_objs, pair) < 0) return false;
+    if (fs->pair_map_slots && !fs->pair_map_dirty) {
+        if ((fs->pair_map_count + 1) * 10 >= fs->pair_map_cap * 7) {
+            fs->pair_map_dirty = true;
+        } else {
+            fs_pair_map_insert_unchecked(fs->pair_map_slots, fs->pair_map_cap, pair);
+            fs->pair_map_count++;
+        }
+    }
     ivp_env_fire_friction_pair_created(ivp_core_env(pair->objs[0]), pair);
     return true;
 }
@@ -1000,10 +1097,20 @@ static void fs_del_fr_pair(ivp_fr_system_t *fs, ivp_fr_core_pair_t *pair)
 {
     ivp_env_fire_friction_pair_deleted(ivp_core_env(pair->objs[0]), pair);
     ivp_pvec_remove(&fs->fr_pairs_of_objs, pair);
+    if (fs->pair_map_slots) {
+        fs->pair_map_dirty = true;
+    }
 }
 
 ivp_fr_core_pair_t *ivp_fr_system_get_pair_info_for_objs(ivp_fr_system_t *fs, ivp_core_t *core0, ivp_core_t *core1)
 {
+    if (core0 != core1 && ivp_pvec_len(&fs->fr_pairs_of_objs) >= FS_PAIR_MAP_MIN_PAIRS) {
+        if ((!fs->pair_map_slots || fs->pair_map_dirty) && !fs_pair_map_rebuild(fs)) {
+            /* Best-effort: fall through to linear scan under OOM. */
+        } else {
+            return fs_pair_map_lookup(fs, core0, core1);
+        }
+    }
     for (int i = ivp_pvec_len(&fs->fr_pairs_of_objs) - 1; i >= 0; i--) {
         ivp_fr_core_pair_t *my_pair = pair_at(&fs->fr_pairs_of_objs, i);
         if ((my_pair->objs[0] == core0) || (my_pair->objs[1] == core0)) {
@@ -1015,6 +1122,13 @@ ivp_fr_core_pair_t *ivp_fr_system_get_pair_info_for_objs(ivp_fr_system_t *fs, iv
 
 ivp_fr_core_pair_t *ivp_fr_system_find_pair_of_cores(ivp_fr_system_t *fs, ivp_core_t *core0, ivp_core_t *core1)
 {
+    if (core0 != core1 && ivp_pvec_len(&fs->fr_pairs_of_objs) >= FS_PAIR_MAP_MIN_PAIRS) {
+        if ((!fs->pair_map_slots || fs->pair_map_dirty) && !fs_pair_map_rebuild(fs)) {
+            /* Best-effort: fall through to linear scan under OOM. */
+        } else {
+            return fs_pair_map_lookup(fs, core0, core1);
+        }
+    }
     for (int m = ivp_pvec_len(&fs->fr_pairs_of_objs) - 1; m >= 0; m--) {
         ivp_fr_core_pair_t *my_pair = pair_at(&fs->fr_pairs_of_objs, m);
         if (((my_pair->objs[0] == core0) && (my_pair->objs[1] == core1)) ||
@@ -1742,12 +1856,18 @@ static void fs_apply_real_friction(ivp_fr_system_t *fs, const ivp_sim_es_t *es)
 
 /* ── IVP_Friction_Solver (ivp_friction_gaps.cxx) ───────────────────────── */
 
+#define FRS_INLINE_CONTACT_CAP 160
+
 typedef struct fr_solver {
     ivp_gmmz_t  dist_change_mat;
     double      correct_x_factor;
     struct ivp_environment *l_environment;
     const ivp_sim_es_t *es;
-    ivp_pvec_t  contact_info_vector;   /* ivp_impact_solver_lt_t* */
+    ivp_impact_solver_lt_t **contact_infos;
+    int         contact_info_count;
+    bool        contact_infos_overflow;
+    ivp_pvec_t  contact_info_vector;   /* overflow storage if columns > 160 */
+    ivp_impact_solver_lt_t *contact_infos_inline[FRS_INLINE_CONTACT_CAP];
     int         gauss_succed;          /* for perf test (debug builds count it) */
 } fr_solver_t;
 
@@ -1775,19 +1895,25 @@ static void frs_align_matrix_values_debug_fill(ivp_gmmz_t *m)
 static bool frs_init(fr_solver_t *s, ivp_fr_system_t *fs,
                      const ivp_sim_es_t *es, ivp_arena_t *arena)
 {
-    memset(s, 0, sizeof(*s));
+    s->dist_change_mat = (ivp_gmmz_t){0};
     s->correct_x_factor = 0;
     s->l_environment = fs->l_environment;
     s->es = es;
+    s->contact_infos = s->contact_infos_inline;
+    s->contact_info_count = 0;
+    s->contact_infos_overflow = false;
 #ifdef IVP_DEBUG_BUILD
     s->gauss_succed = 0;
 #endif
-    ivp_pvec_init_with_allocator(&s->contact_info_vector,
-                                 ivp_env_get_allocator(s->l_environment));
     ivp_gmmz_t *m = &s->dist_change_mat;
     m->matrix_eps = IVP_GMMZ_DEFAULT_EPS;
     m->columns = fs->friction_dist_number - fs->complex_not_necessary_number;
-    if (!ivp_pvec_reserve(&s->contact_info_vector, m->columns)) return false;
+    if (m->columns > FRS_INLINE_CONTACT_CAP) {
+        ivp_pvec_init_with_allocator(&s->contact_info_vector,
+                                     ivp_env_get_allocator(s->l_environment));
+        if (!ivp_pvec_reserve(&s->contact_info_vector, m->columns)) return false;
+        s->contact_infos_overflow = true;
+    }
     ivp_gmmz_calc_aligned_row_len(m);
     size_t arl = (size_t)m->aligned_row_len;
     m->matrix_values = (double *)ivp_arena_alloc(
@@ -1808,11 +1934,13 @@ static bool frs_init(fr_solver_t *s, ivp_fr_system_t *fs,
 
 static void frs_destroy(fr_solver_t *s)
 {
-    ivp_pvec_clear(&s->contact_info_vector);
+    if (s->contact_infos_overflow) {
+        ivp_pvec_clear(&s->contact_info_vector);
+    }
 }
 
-static ivp_impact_solver_lt_t *frs_info_at(fr_solver_t *s, int i) {
-    return (ivp_impact_solver_lt_t *)ivp_pvec_at(&s->contact_info_vector, i);
+static inline ivp_impact_solver_lt_t *frs_info_at(fr_solver_t *s, int i) {
+    return s->contact_infos[i];
 }
 
 static void frs_setup_coords_mindists(fr_solver_t *s, ivp_fr_system_t *fs)
@@ -1829,10 +1957,18 @@ static void frs_setup_coords_mindists(fr_solver_t *s, ivp_fr_system_t *fs)
         info->friction.friction_infos[1] = ivp_core_get_friction_info(cp_core(my_dist, 1), fs);
         info->friction.dist_len = ivp_cp_get_gap_length(my_dist);
         info->friction.has_negative_pull_since = my_dist->has_negative_pull_since;
-        int added = ivp_pvec_add(&s->contact_info_vector, info);
-        IVP_ASSERT(added >= 0);
-        IVP_ASSERT(added == index_of_contact_point);
-        IVP_USE(added);
+        if (s->contact_infos_overflow) {
+            int added = ivp_pvec_add(&s->contact_info_vector, info);
+            IVP_ASSERT(added >= 0);
+            IVP_ASSERT(added == index_of_contact_point);
+            IVP_USE(added);
+            s->contact_infos = (ivp_impact_solver_lt_t **)s->contact_info_vector.elems;
+            s->contact_info_count = s->contact_info_vector.n;
+        } else {
+            IVP_ASSERT(index_of_contact_point < FRS_INLINE_CONTACT_CAP);
+            s->contact_infos_inline[index_of_contact_point] = info;
+            s->contact_info_count = index_of_contact_point + 1;
+        }
         info->index_in_fs = (short)index_of_contact_point++;
     }
 }
@@ -1972,7 +2108,7 @@ static int frs_calc_solver_psi(fr_solver_t *s, ivp_fr_system_t *fs,
         int counter = ivp_env_next_global_friction_debug_counter(s->l_environment);
         ivp_debug_printf("\ndoing_friction_calc %d\n", counter);
     }
-    const int contact_count = ivp_pvec_len(&s->contact_info_vector);
+    const int contact_count = s->contact_info_count;
     size_t minimum_tasks = 8u;
     int worker_count = ivp_env_parallel_worker_count(s->l_environment);
     if (worker_count > 0 && minimum_tasks < (size_t)worker_count) {
@@ -2022,8 +2158,8 @@ static int frs_calc_solver_psi(fr_solver_t *s, ivp_fr_system_t *fs,
         }
     } else {
         int mat_width = (m->aligned_row_len * m->columns);
-        for (int d = mat_width - 1; d >= 0; d--) {
-            m->matrix_values[d] = 0.0;
+        if (mat_width > 0) {
+            memset(m->matrix_values, 0, (size_t)mat_width * sizeof(double));
         }
         /* Preserve the reference loop order on the default serial path:
          * desired value, active-set append, then matrix-column effects. */
@@ -2074,9 +2210,9 @@ static void frs_normize_constraint_equ(fr_solver_t *s)
     const double a_norm = 1.0 / matrix_divisor;
     const double b_norm = 1.0 / desired_divisor;
     s->correct_x_factor = a_norm * desired_divisor;
-    for (int i = 0; i < m->columns; i++) {
-        double *base = &m->matrix_values[i * m->aligned_row_len];
-        for (int j = 0; j < m->aligned_row_len; j++) base[j] *= a_norm;
+    if (m->columns > 0) {
+        ivp_vecfpu_multiply_row(m->matrix_values, 0, a_norm,
+                                m->columns * m->aligned_row_len, true);
     }
     for (int i = m->columns - 1; i >= 0; i--) m->desired_vector[i] *= b_norm;
 #endif

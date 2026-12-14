@@ -159,6 +159,10 @@ typedef struct ivp_fr_system {
     ivp_pvec_t             cores_of_friction_system;
     ivp_pvec_t             moveable_cores_of_friction_system;
     ivp_pvec_t             fr_pairs_of_objs;
+    ivp_fr_core_pair_t   **pair_map_slots;
+    int                    pair_map_cap;
+    int                    pair_map_count;
+    bool                   pair_map_dirty;
     short                  friction_obj_number;
     short                  friction_dist_number;
     short                  complex_not_necessary_number;
