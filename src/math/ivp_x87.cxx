@@ -1579,7 +1579,8 @@ static IVP_CERT_COLD_NOINLINE void ivp_x87_add_scaled_row_x87(
         target[i] = fp.store_double(fp.add(fp.multiply(fp.load(source[i]), scale), fp.load(target[i])));
 }
 
-static IVP_CERT_COLD_NOINLINE void ivp_x87_add_scaled_scalar_range(
+/* Not cold: without NEON it carries every row of ivp_x87_add_scaled_row. */
+static void ivp_x87_add_scaled_scalar_range(
     double *target, const double *source, double factor, int count)
 {
     for (int i = 0; i < count; ++i) {
@@ -1635,26 +1636,10 @@ void ivp_x87_add_scaled_row(double *target, const double *source, double factor,
                 }
             }
 #endif
+            /* Everything the pair loop left: the odd last element with NEON,
+             * the whole row without it. */
             if (i < count) {
-                const double s = source[i];
-                const double t = target[i];
-                if (s == 0.0 && std::isfinite(t)) {
-                    target[i] = s * factor + t;
-                } else if (ivp_x87_cert::input_safe(s) && ivp_x87_cert::input_safe(t)) {
-                    const ivp_x87_cert::dd_t p = ivp_x87_cert::two_prod(s, factor);
-                    const ivp_x87_cert::dd_t sum = ivp_x87_cert::two_sum(p.hi, t);
-                    const double lo = sum.lo + p.lo;
-                    const double err = (2.01 * ivp_x87_cert::U64_GUARD) * (std::fabs(p.hi) + std::fabs(sum.hi))
-                                     + (1.01 * ivp_x87_cert::U53_GUARD) * (std::fabs(sum.lo) + std::fabs(p.lo));
-                    double res;
-                    if (ivp_x87_cert::to_double(sum.hi, lo, err, &res)) {
-                        target[i] = res;
-                    } else {
-                        ivp_x87_add_scaled_row_x87(target + i, source + i, factor, 1);
-                    }
-                } else {
-                    ivp_x87_add_scaled_row_x87(target + i, source + i, factor, 1);
-                }
+                ivp_x87_add_scaled_scalar_range(target + i, source + i, factor, count - i);
             }
             return;
         }
