@@ -62,12 +62,12 @@ function(ivp_configure_x87 target)
     if (NOT IVP_X87_LIBRARY)
         return()
     endif ()
-    # Self-contained x87 arithmetic & transcendental backend (zero external libx87).
-    add_library(ivp_x87_backend STATIC src/math/ivp_ext80.c src/math/ivp_x87.cxx)
+    # The x87 arithmetic and transcendental backend: the ivp_ext80 soft-float
+    # and the x87 expression sequences on top of it (src/math/ivp_x87.c).
+    add_library(ivp_x87_backend STATIC src/math/ivp_ext80.c src/math/ivp_x87.c)
     set_target_properties(ivp_x87_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(ivp_x87_backend PRIVATE include src)
     target_compile_definitions(ivp_x87_backend PRIVATE ${ivp_x87_definitions})
-    target_compile_features(ivp_x87_backend PRIVATE cxx_std_11)
     # Certified double-double fast paths require unfused IEEE-754 arithmetic
     # (-ffp-contract=off -fno-fast-math / /fp:strict) and explicitly verify
     # FE_TONEAREST via hardware FPCR/MXCSR before executing.  Do not apply
@@ -80,13 +80,10 @@ function(ivp_configure_x87 target)
     endif ()
     ivp_apply_project_warnings(ivp_x87_backend)
     target_link_libraries(${target} PRIVATE ivp_x87_backend)
-    # The per-language IPO checks do not check whether the C++ linker
-    # can read the C compiler's bitcode.
-    if (CMAKE_C_COMPILER_ID STREQUAL CMAKE_CXX_COMPILER_ID
-            AND CMAKE_C_COMPILER_VERSION VERSION_EQUAL CMAKE_CXX_COMPILER_VERSION
-            AND NOT IVP_ENABLE_ASAN AND NOT IVP_ENABLE_UBSAN AND NOT IVP_ENABLE_TSAN)
+    # Let the engine inline the backend's small entry points.
+    if (NOT IVP_ENABLE_ASAN AND NOT IVP_ENABLE_UBSAN AND NOT IVP_ENABLE_TSAN)
         include(CheckIPOSupported)
-        check_ipo_supported(RESULT ivp_x87_ipo_supported LANGUAGES C CXX)
+        check_ipo_supported(RESULT ivp_x87_ipo_supported LANGUAGES C)
         if (ivp_x87_ipo_supported)
             set_target_properties(${target} ivp_x87_backend
                     PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)

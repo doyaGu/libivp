@@ -142,8 +142,6 @@ tools/testdata/ref_*.jsonl
 reference/
 *.cxx
 *.hxx
-!src/math/ivp_x87.cxx
-!src/math/ivp_x87_cert.hxx
 !tests/test_x87_certified.cxx
 !tests/data/lcs_ref_harness.cxx
 __pycache__/
