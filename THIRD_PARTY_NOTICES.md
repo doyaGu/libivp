@@ -3,12 +3,6 @@
 libivp contains or uses the following third-party code.  Copyright and
 license notices are kept with the relevant source or reproduced here.
 
-## libx87
-
-`third_party/libx87` is the x87 arithmetic library used by the C++ IVP engine.
-Its license and the licenses for its bundled SoftFloat sources are kept in
-the submodule.
-
 ## Qhull
 
 - Default build (`IVP_REENTRANT_QHULL=OFF`): `src/builder/qhull_ipion/`
