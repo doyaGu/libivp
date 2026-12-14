@@ -14,6 +14,9 @@ typedef struct u128 {
 } u128_t;
 
 #define U128_C(h, l) ((u128_t){ UINT64_C(h), UINT64_C(l) })
+/* Brace initializer for objects of static storage duration: a compound
+ * literal is not a constant expression in ISO C (GCC -Wpedantic, MSVC). */
+#define U128_INIT(h, l) { UINT64_C(h), UINT64_C(l) }
 
 static inline u128_t u128_make(uint64_t hi, uint64_t lo)
 {
@@ -837,70 +840,70 @@ ivp_ext80_t ivp_ext80_log2e(ivp_ext80_ctx_t ctx)
 }
 
 /* Exact Q2.126 fixed-point constants (value * 2^126, rounded to nearest). */
-static const u128_t Q126_ONE     = U128_C(0x4000000000000000, 0x0000000000000000);
-static const u128_t Q126_TWO     = U128_C(0x8000000000000000, 0x0000000000000000);
-static const u128_t Q126_PI_HALF = U128_C(0x6487ed5110b4611a, 0x62633145c06e0e69);
-static const u128_t Q126_PI      = U128_C(0xc90fdaa22168c234, 0xc4c6628b80dc1cd1);
-static const u128_t Q126_LN2     = U128_C(0x2c5c85fdf473de6a, 0xf278ece600fcbdac);
+static const u128_t Q126_ONE     = U128_INIT(0x4000000000000000, 0x0000000000000000);
+static const u128_t Q126_TWO     = U128_INIT(0x8000000000000000, 0x0000000000000000);
+static const u128_t Q126_PI_HALF = U128_INIT(0x6487ed5110b4611a, 0x62633145c06e0e69);
+static const u128_t Q126_PI      = U128_INIT(0xc90fdaa22168c234, 0xc4c6628b80dc1cd1);
+static const u128_t Q126_LN2     = U128_INIT(0x2c5c85fdf473de6a, 0xf278ece600fcbdac);
 
 static const u128_t Q126_INV_FACT[23] = {
-    U128_C(0x4000000000000000, 0x0000000000000000), /* 1/0! */
-    U128_C(0x4000000000000000, 0x0000000000000000), /* 1/1! */
-    U128_C(0x2000000000000000, 0x0000000000000000), /* 1/2! */
-    U128_C(0x0aaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaab), /* 1/3! */
-    U128_C(0x02aaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaab), /* 1/4! */
-    U128_C(0x0088888888888888, 0x8888888888888889), /* 1/5! */
-    U128_C(0x0016c16c16c16c16, 0xc16c16c16c16c16c), /* 1/6! */
-    U128_C(0x0003403403403403, 0x4034034034034034), /* 1/7! */
-    U128_C(0x0000680680680680, 0x6806806806806807), /* 1/8! */
-    U128_C(0x00000b8ef1d2ab63, 0x99c7d560e4472801), /* 1/9! */
-    U128_C(0x00000127e4fb7789, 0xf5c72ef016d3ea66), /* 1/10! */
-    U128_C(0x0000001ae64567f5, 0x44e38fe747e4b838), /* 1/11! */
-    U128_C(0x000000023ddb1dff, 0x1b12f6a89b530f5a), /* 1/12! */
-    U128_C(0x000000002c248c27, 0x50da12f9470663a4), /* 1/13! */
-    U128_C(0x0000000003272e95, 0x180f93a4175be28c), /* 1/14! */
-    U128_C(0x000000000035cfe7, 0xce67703e23b0cad6), /* 1/15! */
-    U128_C(0x0000000000035cfe, 0x7ce67703e23b0cad), /* 1/16! */
-    U128_C(0x00000000000032a5, 0x8ee0615a94d64c0a), /* 1/17! */
-    U128_C(0x00000000000002d0, 0x4f0c772fb2ef7601), /* 1/18! */
-    U128_C(0x0000000000000025, 0xe9368d0282ae4994), /* 1/19! */
-    U128_C(0x0000000000000001, 0xe542ba402022507b), /* 1/20! */
-    U128_C(0x0000000000000000, 0x171b8ef6dcf5718c), /* 1/21! */
-    U128_C(0x0000000000000000, 0x010ce396db7f8529)  /* 1/22! */
+    U128_INIT(0x4000000000000000, 0x0000000000000000), /* 1/0! */
+    U128_INIT(0x4000000000000000, 0x0000000000000000), /* 1/1! */
+    U128_INIT(0x2000000000000000, 0x0000000000000000), /* 1/2! */
+    U128_INIT(0x0aaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaab), /* 1/3! */
+    U128_INIT(0x02aaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaab), /* 1/4! */
+    U128_INIT(0x0088888888888888, 0x8888888888888889), /* 1/5! */
+    U128_INIT(0x0016c16c16c16c16, 0xc16c16c16c16c16c), /* 1/6! */
+    U128_INIT(0x0003403403403403, 0x4034034034034034), /* 1/7! */
+    U128_INIT(0x0000680680680680, 0x6806806806806807), /* 1/8! */
+    U128_INIT(0x00000b8ef1d2ab63, 0x99c7d560e4472801), /* 1/9! */
+    U128_INIT(0x00000127e4fb7789, 0xf5c72ef016d3ea66), /* 1/10! */
+    U128_INIT(0x0000001ae64567f5, 0x44e38fe747e4b838), /* 1/11! */
+    U128_INIT(0x000000023ddb1dff, 0x1b12f6a89b530f5a), /* 1/12! */
+    U128_INIT(0x000000002c248c27, 0x50da12f9470663a4), /* 1/13! */
+    U128_INIT(0x0000000003272e95, 0x180f93a4175be28c), /* 1/14! */
+    U128_INIT(0x000000000035cfe7, 0xce67703e23b0cad6), /* 1/15! */
+    U128_INIT(0x0000000000035cfe, 0x7ce67703e23b0cad), /* 1/16! */
+    U128_INIT(0x00000000000032a5, 0x8ee0615a94d64c0a), /* 1/17! */
+    U128_INIT(0x00000000000002d0, 0x4f0c772fb2ef7601), /* 1/18! */
+    U128_INIT(0x0000000000000025, 0xe9368d0282ae4994), /* 1/19! */
+    U128_INIT(0x0000000000000001, 0xe542ba402022507b), /* 1/20! */
+    U128_INIT(0x0000000000000000, 0x171b8ef6dcf5718c), /* 1/21! */
+    U128_INIT(0x0000000000000000, 0x010ce396db7f8529)  /* 1/22! */
 };
 
 static const u128_t Q126_ATAN_TAB[17] = {
-    U128_C(0x0000000000000000, 0x0000000000000000), /* atan( 0/16) */
-    U128_C(0x03feab76e59fbd38, 0xdb2c9e4b7038b835), /* atan( 1/16) */
-    U128_C(0x07f56ea6ab0bdb71, 0x9644bcc4f9f44478), /* atan( 2/16) */
-    U128_C(0x0bdcbda5e72d8113, 0x47b0b4f881c9c748), /* atan( 3/16) */
-    U128_C(0x0fadbafc96406eb1, 0x56dc79ef5f7a217e), /* atan( 4/16) */
-    U128_C(0x1362773707ebcbcd, 0x38b576931a4f5e65), /* atan( 5/16) */
-    U128_C(0x16f61941e4def08e, 0x715464245b9fc890), /* atan( 6/16) */
-    U128_C(0x1a64eec3cc23fcb6, 0xc84f92bd2003ce27), /* atan( 7/16) */
-    U128_C(0x1dac670561bb4f68, 0xadfc88bd978751a0), /* atan( 8/16) */
-    U128_C(0x20cafd29b6619f8a, 0x92da8272d8694570), /* atan( 9/16) */
-    U128_C(0x23c01757bdfd67e6, 0xd720d78599710dd2), /* atan(10/16) */
-    U128_C(0x268be0399c6f7688, 0x1089be388813fcef), /* atan(11/16) */
-    U128_C(0x292f1f464d3dc249, 0x066a1fca915f6b28), /* atan(12/16) */
-    U128_C(0x2bab130e2d363020, 0x051c978bcf9481c3), /* atan(13/16) */
-    U128_C(0x2e014f8af08c679c, 0xf2cb69548429110f), /* atan(14/16) */
-    U128_C(0x3033a16e2b149990, 0x227758b11ba4be89), /* atan(15/16) */
-    U128_C(0x3243f6a8885a308d, 0x313198a2e0370734)  /* atan(16/16) = pi/4 */
+    U128_INIT(0x0000000000000000, 0x0000000000000000), /* atan( 0/16) */
+    U128_INIT(0x03feab76e59fbd38, 0xdb2c9e4b7038b835), /* atan( 1/16) */
+    U128_INIT(0x07f56ea6ab0bdb71, 0x9644bcc4f9f44478), /* atan( 2/16) */
+    U128_INIT(0x0bdcbda5e72d8113, 0x47b0b4f881c9c748), /* atan( 3/16) */
+    U128_INIT(0x0fadbafc96406eb1, 0x56dc79ef5f7a217e), /* atan( 4/16) */
+    U128_INIT(0x1362773707ebcbcd, 0x38b576931a4f5e65), /* atan( 5/16) */
+    U128_INIT(0x16f61941e4def08e, 0x715464245b9fc890), /* atan( 6/16) */
+    U128_INIT(0x1a64eec3cc23fcb6, 0xc84f92bd2003ce27), /* atan( 7/16) */
+    U128_INIT(0x1dac670561bb4f68, 0xadfc88bd978751a0), /* atan( 8/16) */
+    U128_INIT(0x20cafd29b6619f8a, 0x92da8272d8694570), /* atan( 9/16) */
+    U128_INIT(0x23c01757bdfd67e6, 0xd720d78599710dd2), /* atan(10/16) */
+    U128_INIT(0x268be0399c6f7688, 0x1089be388813fcef), /* atan(11/16) */
+    U128_INIT(0x292f1f464d3dc249, 0x066a1fca915f6b28), /* atan(12/16) */
+    U128_INIT(0x2bab130e2d363020, 0x051c978bcf9481c3), /* atan(13/16) */
+    U128_INIT(0x2e014f8af08c679c, 0xf2cb69548429110f), /* atan(14/16) */
+    U128_INIT(0x3033a16e2b149990, 0x227758b11ba4be89), /* atan(15/16) */
+    U128_INIT(0x3243f6a8885a308d, 0x313198a2e0370734)  /* atan(16/16) = pi/4 */
 };
 
 static const u128_t Q126_INV_ODD[11] = {
-    U128_C(0x4000000000000000, 0x0000000000000000), /* 1/1 */
-    U128_C(0x1555555555555555, 0x5555555555555555), /* 1/3 */
-    U128_C(0x0ccccccccccccccc, 0xcccccccccccccccd), /* 1/5 */
-    U128_C(0x0924924924924924, 0x9249249249249249), /* 1/7 */
-    U128_C(0x071c71c71c71c71c, 0x71c71c71c71c71c7), /* 1/9 */
-    U128_C(0x05d1745d1745d174, 0x5d1745d1745d1746), /* 1/11 */
-    U128_C(0x04ec4ec4ec4ec4ec, 0x4ec4ec4ec4ec4ec5), /* 1/13 */
-    U128_C(0x0444444444444444, 0x4444444444444444), /* 1/15 */
-    U128_C(0x03c3c3c3c3c3c3c3, 0xc3c3c3c3c3c3c3c4), /* 1/17 */
-    U128_C(0x035e50d79435e50d, 0x79435e50d79435e5), /* 1/19 */
-    U128_C(0x030c30c30c30c30c, 0x30c30c30c30c30c3)  /* 1/21 */
+    U128_INIT(0x4000000000000000, 0x0000000000000000), /* 1/1 */
+    U128_INIT(0x1555555555555555, 0x5555555555555555), /* 1/3 */
+    U128_INIT(0x0ccccccccccccccc, 0xcccccccccccccccd), /* 1/5 */
+    U128_INIT(0x0924924924924924, 0x9249249249249249), /* 1/7 */
+    U128_INIT(0x071c71c71c71c71c, 0x71c71c71c71c71c7), /* 1/9 */
+    U128_INIT(0x05d1745d1745d174, 0x5d1745d1745d1746), /* 1/11 */
+    U128_INIT(0x04ec4ec4ec4ec4ec, 0x4ec4ec4ec4ec4ec5), /* 1/13 */
+    U128_INIT(0x0444444444444444, 0x4444444444444444), /* 1/15 */
+    U128_INIT(0x03c3c3c3c3c3c3c3, 0xc3c3c3c3c3c3c3c4), /* 1/17 */
+    U128_INIT(0x035e50d79435e50d, 0x79435e50d79435e5), /* 1/19 */
+    U128_INIT(0x030c30c30c30c30c, 0x30c30c30c30c30c3)  /* 1/21 */
 };
 
 /* Unsigned Q2.126 multiplication: round((a * b) / 2^126). */
