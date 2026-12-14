@@ -187,7 +187,9 @@ static int test_rounding_modes(void)
     const int saved_mode = fegetround();
 
     for (int m = 0; m < n_modes; ++m) {
-        if (fesetround(modes[m]) != 0) continue;
+        /* Emscripten's fesetround reports success for directed modes that
+         * WebAssembly cannot use: fegetround stays FE_TONEAREST. */
+        if (fesetround(modes[m]) != 0 || fegetround() != modes[m]) continue;
         X87_Arithmetic fp(X87_Arithmetic::PRECISION_64, ref_rounding(modes[m]), false, false);
 
         for (int iter = 0; iter < 500; ++iter) {
