@@ -21,25 +21,22 @@ trajectory differences from the reference are listed in `tools/parity/`.
 
 ## Building
 
-You need CMake 3.20 or later and a C17 compiler. The x87 backend also
-uses a C++11 compiler. The default build uses the
+You need CMake 3.20 or later and a C17 compiler. The default build uses the
 reference engine's bundled Qhull, kept in `src/builder/qhull_ipion`; with
 `IVP_REENTRANT_QHULL=ON` CMake fetches the pinned Qhull 2020.2 instead. The
 examples also fetch SDL3.
 
 ```bash
-git submodule update --init --recursive
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build
 ```
 
 To use libivp from another CMake project, add it as a subdirectory and link
-the `ivp` target. Enable CXX in the parent project when either x87 backend
-is enabled:
+the `ivp` target:
 
 ```cmake
-project(my_app LANGUAGES C CXX)
+project(my_app LANGUAGES C)
 set(IVP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(libivp)
 target_link_libraries(my_app PRIVATE ivp)
@@ -68,7 +65,9 @@ target_link_libraries(my_app PRIVATE ivp)
 | `IVP_BUILD_RENDER` | OFF | Render module: SDL3 GPU natively, WebGL2 under Emscripten |
 | `IVP_ENABLE_ASAN` / `IVP_ENABLE_UBSAN` | OFF | Sanitizers |
 
-`SOFT` uses libx87, the arithmetic backend shared with the C++ IVP engine. Its
+`SOFT` evaluates the x87 sequences on a C soft-float of the 80-bit format
+(`src/math/ivp_x87.c` on `src/math/ivp_ext80.c`), with certified hardware
+double-double shortcuts that return the same bits. Its
 intermediates use a 64-bit significand and follow the active C rounding
 mode. Scalar `double` results are stored at binary64 precision before
 returning to C on every target. `HARD` requires a 32-bit x86 target and uses
@@ -88,7 +87,7 @@ selections with the same reference target. `IVP_STABLE_INTERNAL_STATE`
 controls allocation- and history-sensitive behavior inside the solver and
 whether the hull builder derives its Qhull roundoff tolerances from the input.
 
-Set both selections to `OFF` for a pure C17 build without libx87. Compare
+Set both selections to `OFF` to use the host's own arithmetic. Compare
 this mode with the original C++ IVP on the same platform using
 `IVP_REFERENCE_TARGET=NATIVE`, both selections set to `OFF`,
 floating-point contraction disabled, and `IVP_STABLE_INTERNAL_STATE=OFF`
