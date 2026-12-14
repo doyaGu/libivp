@@ -22,6 +22,14 @@
 #include "base/ivp_simd_internal.h"
 #include "math/ivp_x87.h"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GM_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define GM_NOINLINE __attribute__((noinline))
+#else
+#define GM_NOINLINE
+#endif
+
 /* ── Lifecycle ──────────────────────────────────────────────────────────── */
 
 ivp_result_t ivp_great_matrix_init(ivp_great_matrix_t *m, int n,
@@ -1336,7 +1344,7 @@ static void gmmz_flush_nz_rows(ivp_gmmz_t *m, int j, const int *rows,
     }
 }
 
-__attribute__((noinline))
+GM_NOINLINE
 static void gmmz_transform_batched_rows(ivp_gmmz_t *m)
 {
     int arl = m->aligned_row_len;
