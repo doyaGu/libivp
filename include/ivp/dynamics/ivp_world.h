@@ -16,9 +16,10 @@
  *   4. ivp_world_capture() produces an immutable, read-only, atomically
  *      refcounted ivp_world_snapshot_t composed of canonical 4 KiB CoW pages.
  *      Unchanged pages are shared atomically across snapshots (even across
- *      different worker threads).  Any worker thread may restore any snapshot
- *      into its own ivp_world_t via ivp_world_restore() with zero replay and
- *      bit-exact simulation parity.
+ *      different worker threads).  Any worker thread may restore a portable
+ *      snapshot into its own ivp_world_t via ivp_world_restore() with zero
+ *      replay and bit-exact simulation parity (see ivp_world_restore for
+ *      the limits of cross-world restores).
  */
 #ifndef IVP_WORLD_H
 #define IVP_WORLD_H
@@ -412,13 +413,32 @@ typedef struct ivp_world_snapshot_stats {
  * Returned snapshot has refcount 1; release with ivp_world_snapshot_release(). */
 ivp_world_snapshot_t *ivp_world_capture(ivp_world_t *world, ivp_result_t *result);
 
-/* Restore world to snap with zero replay.  snap may have been captured from
- * any ivp_world_t on any thread at any virtual address.  Multiple threads may
- * restore the same snap into their own worlds concurrently.
+/* Restore world to snap with zero replay.  A portable snap (see below) may
+ * have been captured from any ivp_world_t on any thread at any virtual
+ * address; any snap may be restored into the world it was captured from.
+ * Multiple threads may restore the same snap into their own worlds
+ * concurrently.
  * If snap is invalid or exceeds world's arena capacity, world is left
- * completely unchanged and an error result is returned. */
+ * completely unchanged and an error result is returned:
+ * IVP_ERR_CAPACITY_EXCEEDED when snap does not fit, IVP_ERR_INVALID_STATE
+ * when snap is not portable and world is not the one it was captured from.
+ *
+ * Restoring into another world moves the world's internal pointers.  They
+ * are found conservatively: every aligned word whose value lies inside the
+ * source world's arena is treated as a pointer.  Portable snapshots come from
+ * arenas placed so that only an implausible value collides (a subnormal
+ * double, or an int32 near INT_MIN followed by one specific integer); such a
+ * value stored in body state would still be corrupted by a cross-world
+ * restore.  Client ids and events are excluded and never collide. */
 ivp_result_t ivp_world_restore(ivp_world_t *world,
                                const ivp_world_snapshot_t *snap);
+
+/* True when snap may be restored into any world of this process.  False on
+ * 32-bit targets (including WebAssembly), for worlds whose arena_capacity
+ * exceeds 2 GiB, and when the OS did not grant the arena an address in the
+ * relocation window (e.g. a reduced 64-bit address space): such a snapshot
+ * restores only into the world it was captured from. */
+bool ivp_world_snapshot_is_portable(const ivp_world_snapshot_t *snap);
 
 ivp_world_snapshot_t *ivp_world_snapshot_retain(ivp_world_snapshot_t *snap);
 void                  ivp_world_snapshot_release(ivp_world_snapshot_t *snap);

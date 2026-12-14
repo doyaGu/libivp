@@ -3,6 +3,24 @@
  *
  * Portable across macOS, Linux, Windows, and Emscripten/WASM, independent of
  * IVP_ENABLE_CHECKPOINTS.
+ *
+ * Relocation is conservative: capture has no type information, so every
+ * aligned pointer-sized word whose value lies inside the live arena range is
+ * taken for a pointer and rewritten when the image is restored at another
+ * base.  A non-pointer word with such a value would be corrupted.  To make
+ * that implausible, 64-bit arenas are reserved inside a relocation window:
+ *
+ *   base = (H << 32) | 0x80000000,  H in [0x4000, 0x7ffe]
+ *
+ * A word in range then has 0x0000 in its top 16 bits, the window index H in
+ * bits 32..47 and a low half in [0x80000000, 0x80000000 + used).  As a double
+ * it is subnormal; as two 32-bit fields it is an int32 near INT_MIN (or a float
+ * of about -1e-38 or less) followed by exactly H.  Default OS placement gives
+ * no such guarantee (macOS arm64 places mappings at 0x1xxxxxxxx, where the
+ * high half is the integer 1), so images from arenas outside the window, from
+ * arenas over 2 GiB and from 32-bit targets (where any word of a double can
+ * collide) are restored only at their own base, where relocation is the
+ * identity and therefore exact.
  */
 #include "dynamics/ivp_world_arena.h"
 #include "base/ivp_reloc_internal.h"
@@ -51,7 +69,19 @@
 #endif
 
 #define WORLD_IMAGE_MAGIC       UINT64_C(0x495650574F524C44) /* "IVPWORLD" */
-#define WORLD_IMAGE_VERSION     1u
+#define WORLD_IMAGE_VERSION     2u
+
+/* Relocation window (64-bit only, see the file comment). */
+#define RELOC_WINDOW_H_FIRST    0x4000u
+#define RELOC_WINDOW_H_COUNT    0x3fffu  /* H in [0x4000, 0x7ffe] */
+#define RELOC_WINDOW_H_START    0x1d3bu  /* first slot tried: H = 0x5d3b */
+/* Successive tries step by a stride coprime to H_COUNT (3 * 43 * 127), so a
+ * few tries sample the whole window: sanitizers and other runtimes reserve
+ * large parts of it (ThreadSanitizer on macOS arm64 leaves about a fifth). */
+#define RELOC_WINDOW_H_STRIDE   3869u    /* 53 * 73 */
+#define RELOC_WINDOW_LOW        UINT64_C(0x80000000)
+#define RELOC_WINDOW_MAX_CAP    ((size_t)1u << 31) /* low half stays below 2^32 */
+#define RELOC_WINDOW_TRIES      64u
 
 typedef struct world_arena_large {
     size_t size;
@@ -69,6 +99,7 @@ struct ivp_world_arena {
     size_t         capacity;
     size_t         committed;
     size_t         page_size;
+    bool           cross_base_safe;
 #if defined(__EMSCRIPTEN__)
     void          *raw_backing;
     size_t         raw_backing_size;
@@ -186,8 +217,64 @@ static size_t arena_os_page_size(void)
 #endif
 }
 
+#if UINTPTR_MAX > UINT32_MAX && !defined(__EMSCRIPTEN__)
+#define IVP_WORLD_RELOC_WINDOW 1
+
+/* Next window slot to try; shared by all threads so concurrent arenas walk
+ * different addresses.  Occupied slots are skipped by the OS refusing them. */
+static atomic_uint_fast32_t g_reloc_window_next = 0u;
+
+static uintptr_t reloc_window_candidate(void)
+{
+    const uint_fast32_t k =
+        atomic_fetch_add_explicit(&g_reloc_window_next, 1u, memory_order_relaxed);
+    const uint64_t h = RELOC_WINDOW_H_FIRST +
+                       (RELOC_WINDOW_H_START + (uint64_t)k * RELOC_WINDOW_H_STRIDE) %
+                           RELOC_WINDOW_H_COUNT;
+    return (uintptr_t)((h << 32) | RELOC_WINDOW_LOW);
+}
+
+/* Reserve at window addresses; true when one was granted. */
+static bool arena_reserve_in_window(ivp_world_arena_t *arena, size_t capacity)
+{
+    if (capacity > RELOC_WINDOW_MAX_CAP) return false;
+    for (unsigned attempt = 0; attempt < RELOC_WINDOW_TRIES; ++attempt) {
+        void *hint = (void *)reloc_window_candidate();
+#if defined(_WIN32)
+        void *p = VirtualAlloc(hint, capacity, MEM_RESERVE, PAGE_NOACCESS);
+        if (p == hint) {
+            arena->base = (unsigned char *)p;
+            return true;
+        }
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+#else
+        int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+#endif
+        /* A hint, not MAP_FIXED: the OS never replaces an existing mapping
+         * and returns another address when the slot is taken. */
+        void *p = mmap(hint, capacity, PROT_NONE, flags, -1, 0);
+        if (p == hint) {
+            arena->base = (unsigned char *)p;
+            return true;
+        }
+        if (p != MAP_FAILED) munmap(p, capacity);
+#endif
+    }
+    return false;
+}
+#endif
+
 static bool arena_reserve(ivp_world_arena_t *arena, size_t capacity)
 {
+    arena->cross_base_safe = false;
+#ifdef IVP_WORLD_RELOC_WINDOW
+    if (arena_reserve_in_window(arena, capacity)) {
+        arena->cross_base_safe = true;
+        return true;
+    }
+#endif
 #if defined(_WIN32)
     arena->base = (unsigned char *)VirtualAlloc(NULL, capacity, MEM_RESERVE,
                                                 PAGE_NOACCESS);
@@ -437,6 +524,11 @@ unsigned char *ivp_world_arena_base(const ivp_world_arena_t *arena)
     return arena ? arena->base : NULL;
 }
 
+bool ivp_world_arena_cross_base_safe(const ivp_world_arena_t *arena)
+{
+    return arena ? arena->cross_base_safe : false;
+}
+
 size_t ivp_world_arena_capacity(const ivp_world_arena_t *arena)
 {
     return arena ? arena->capacity : 0u;
@@ -607,6 +699,8 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
     out_image->magic = WORLD_IMAGE_MAGIC;
     out_image->version = WORLD_IMAGE_VERSION;
     out_image->ptr_size = (uint32_t)sizeof(uintptr_t);
+    out_image->source_base = base_u;
+    out_image->cross_base_safe = arena->cross_base_safe ? 1u : 0u;
     out_image->used_bytes = used;
     out_image->page_count = page_count;
     out_image->shared_pages = shared;
@@ -630,6 +724,11 @@ ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
     }
     if (image->used_bytes > arena->capacity) {
         return IVP_ERR_CAPACITY_EXCEEDED;
+    }
+    /* At another base, words flagged as pointers are rewritten: refuse
+     * unless the source base made false positives implausible. */
+    if (image->source_base != (uintptr_t)arena->base && !image->cross_base_safe) {
+        return IVP_ERR_INVALID_STATE;
     }
     const size_t expected_pages =
         (image->used_bytes + (IVP_COW_PAGE_SIZE - 1u)) / IVP_COW_PAGE_SIZE;

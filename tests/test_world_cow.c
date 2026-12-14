@@ -12,6 +12,8 @@
 #include <ivp/dynamics/ivp_world.h>
 #include <ivp/geometry/ivp_compact_ledge.h>
 
+#include "dynamics/ivp_world_arena.h"
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -172,6 +174,15 @@ IVP_TEST(shapes_handles_and_adversarial_client_ids)
     ivp_shape_release(compound);
     ivp_world_destroy(w1);
 
+    if (!ivp_world_snapshot_is_portable(snap)) {
+        /* 32-bit target or no relocation window: refused, w2 untouched */
+        const uint64_t before = ivp_world_state_hash(w2);
+        IVP_ASSERT_EQ(ivp_world_restore(w2, snap), IVP_ERR_INVALID_STATE);
+        IVP_ASSERT_EQ(ivp_world_state_hash(w2), before);
+        ivp_world_snapshot_release(snap);
+        ivp_world_destroy(w2);
+        return;
+    }
     IVP_ASSERT_EQ(ivp_world_restore(w2, snap), IVP_OK);
     uint64_t got_a = 0, got_b = 0;
     IVP_ASSERT_EQ(ivp_world_body_client_id(w2, h1_new, &got_a), IVP_OK);
@@ -573,6 +584,20 @@ IVP_TEST(cross_thread_zero_replay_8_workers_bit_exact)
     IVP_ASSERT_EQ(res, IVP_OK);
     IVP_ASSERT_TRUE(root_snap != NULL);
 
+    if (!ivp_world_snapshot_is_portable(root_snap)) {
+        /* 32-bit target or no relocation window: workers' worlds refuse it */
+        ivp_world_t *other = ivp_world_create(NULL, &res);
+        IVP_ASSERT_TRUE(other != NULL);
+        IVP_ASSERT_EQ(ivp_world_restore(other, root_snap), IVP_ERR_INVALID_STATE);
+        IVP_ASSERT_EQ(ivp_world_restore(main_w, root_snap), IVP_OK);
+        printf("  [reloc] snapshots not portable here; cross-world restores skipped\n");
+        ivp_world_destroy(other);
+        ivp_world_snapshot_release(root_snap);
+        ivp_world_destroy(main_w);
+        rich_shapes_release(&sh);
+        return;
+    }
+
     /* Compute single-threaded reference hashes for all 8 branches */
     uint64_t ref_phase1[COW_WORKERS];
     uint64_t ref_phase2[COW_WORKERS];
@@ -708,10 +733,17 @@ IVP_TEST(cow_page_sharing_and_latency)
         }
     }
 
+    /* Non-portable snapshots (32-bit, no relocation window) restore only into
+     * their own world: time those restores instead. */
+    ivp_world_t *w_rst = w_dst;
+    if (!ivp_world_snapshot_is_portable(snaps[0])) {
+        IVP_ASSERT_EQ(ivp_world_restore(w_dst, snaps[0]), IVP_ERR_INVALID_STATE);
+        w_rst = w_src;
+    }
     uint64_t t_rst_0 = test_now_ns();
     for (int r = 0; r < 4; ++r) {
         for (int i = 0; i < CHAIN_N; ++i) {
-            IVP_ASSERT_EQ(ivp_world_restore(w_dst, snaps[i]), IVP_OK);
+            IVP_ASSERT_EQ(ivp_world_restore(w_rst, snaps[i]), IVP_OK);
         }
     }
     uint64_t t_rst_1 = test_now_ns();
@@ -723,9 +755,10 @@ IVP_TEST(cow_page_sharing_and_latency)
     double rst_us = (double)(t_rst_1 - t_rst_0) / (1000.0 * (double)(CHAIN_N * 4));
     double share_pct = 100.0 * (double)shared_pages_sum / (double)total_pages_sum;
     double avg_unique_kib = (double)unique_bytes_sum / (1024.0 * (double)(CHAIN_N - 1));
-    printf("  [CoW] used=%.1f KiB  shared=%.1f%%  avg_child=%.1f KiB  capture=%.1f us  xthread_restore=%.1f us\n",
+    printf("  [CoW] used=%.1f KiB  shared=%.1f%%  avg_child=%.1f KiB  capture=%.1f us  %s=%.1f us\n",
            (double)ivp_world_memory_used(w_src) / 1024.0,
-           share_pct, avg_unique_kib, cap_us, rst_us);
+           share_pct, avg_unique_kib, cap_us,
+           w_rst == w_dst ? "xworld_restore" : "self_restore", rst_us);
 
     for (int i = 0; i < CHAIN_N; ++i) {
         ivp_world_snapshot_release(snaps[i]);
@@ -803,8 +836,86 @@ IVP_TEST(breaking_spring_and_dtime_parity)
     ivp_world_destroy(w);
 }
 
+/* Arena placement in the relocation window, and the guard that keeps images
+ * from arenas outside it at their own base. */
+IVP_TEST(relocation_window_and_cross_base_guard)
+{
+    ivp_result_t res = IVP_OK;
+    ivp_world_arena_t *a1 = ivp_world_arena_create(0u, &res);
+    ivp_world_arena_t *a2 = ivp_world_arena_create(0u, &res);
+    IVP_ASSERT_TRUE(a1 != NULL && a2 != NULL);
+    const uintptr_t b1 = (uintptr_t)ivp_world_arena_base(a1);
+    const uintptr_t b2 = (uintptr_t)ivp_world_arena_base(a2);
+    IVP_ASSERT_TRUE(b1 != b2);
+    const bool safe = ivp_world_arena_cross_base_safe(a1);
+
+#if UINTPTR_MAX > UINT32_MAX && !defined(__EMSCRIPTEN__)
+    if (safe) {
+        /* (H << 32) | 0x80000000 with H in [0x4000, 0x7ffe] */
+        const uint64_t h = (uint64_t)b1 >> 32;
+        IVP_ASSERT_EQ((uint64_t)b1 & UINT64_C(0xffffffff), UINT64_C(0x80000000));
+        IVP_ASSERT_TRUE(h >= 0x4000u && h <= 0x7ffeu);
+    } else {
+        printf("  [reloc] window not granted here; cross-base restore disabled\n");
+    }
+#else
+    IVP_ASSERT_TRUE(!safe);
+#endif
+
+    /* blk[0] points into the arena; blk[1] is data. */
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(a1, NULL);
+    uintptr_t *blk = (uintptr_t *)ivp_alloc(ivp_world_global_allocator(),
+                                            4u * sizeof(uintptr_t));
+    ivp_world_arena_tls_leave(scope);
+    IVP_ASSERT_TRUE(blk != NULL);
+    const uintptr_t off = (uintptr_t)blk - b1;
+    blk[0] = (uintptr_t)&blk[2];
+    blk[1] = (uintptr_t)0x2468u;
+#if UINTPTR_MAX > UINT32_MAX
+    if (safe) {
+        /* An int pair (x, 1) whose low half matches the arena's: it collides
+         * with arenas at 0x1xxxxxxxx (default macOS arm64 placement), not with
+         * window arenas. */
+        blk[1] = (uintptr_t)((UINT64_C(1) << 32) | (((uint64_t)b1 + off) & UINT64_C(0xffffffff)));
+    }
+#endif
+    const uintptr_t data_word = blk[1];
+
+    ivp_world_image_t img;
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a1, NULL, NULL, 0u, &img), IVP_OK);
+    IVP_ASSERT_EQ(img.source_base, b1);
+    IVP_ASSERT_EQ(img.cross_base_safe, safe ? 1u : 0u);
+
+    /* Same base: always allowed, relocation is the identity. */
+    blk[0] = 0u;
+    IVP_ASSERT_EQ(ivp_world_arena_restore(a1, &img), IVP_OK);
+    IVP_ASSERT_EQ(blk[0], (uintptr_t)&blk[2]);
+    IVP_ASSERT_EQ(blk[1], data_word);
+
+    /* Another base, image not cross-base safe: refused, target untouched. */
+    const uint32_t saved_safe = img.cross_base_safe;
+    const size_t a2_used = ivp_world_arena_used(a2);
+    img.cross_base_safe = 0u;
+    IVP_ASSERT_EQ(ivp_world_arena_restore(a2, &img), IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_EQ(ivp_world_arena_used(a2), a2_used);
+    img.cross_base_safe = saved_safe;
+
+    /* Another base, safe image: the pointer moves, the data word does not. */
+    if (safe) {
+        IVP_ASSERT_EQ(ivp_world_arena_restore(a2, &img), IVP_OK);
+        const uintptr_t *blk2 = (const uintptr_t *)(b2 + off);
+        IVP_ASSERT_EQ(blk2[0], b2 + off + 2u * sizeof(uintptr_t));
+        IVP_ASSERT_EQ(blk2[1], data_word);
+    }
+
+    ivp_world_image_destroy(&img);
+    ivp_world_arena_destroy(a1);
+    ivp_world_arena_destroy(a2);
+}
+
 int main(void)
 {
+    IVP_REGISTER(relocation_window_and_cross_base_guard);
     IVP_REGISTER(shapes_handles_and_adversarial_client_ids);
     IVP_REGISTER(owned_events_and_awake_tracking);
     IVP_REGISTER(sibling_restores_and_rejected_snapshots);

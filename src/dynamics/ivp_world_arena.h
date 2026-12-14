@@ -34,6 +34,8 @@ typedef struct ivp_world_image {
     uint64_t         magic;
     uint32_t         version;
     uint32_t         ptr_size;
+    uintptr_t        source_base;     /* arena base the image was captured at */
+    uint32_t         cross_base_safe; /* source arena sat in the relocation window */
     size_t           used_bytes;
     size_t           page_count;
     size_t           shared_pages;
@@ -59,6 +61,13 @@ ivp_world_arena_t *ivp_world_arena_create(size_t capacity, ivp_result_t *result)
 void               ivp_world_arena_destroy(ivp_world_arena_t *arena);
 
 unsigned char *ivp_world_arena_base(const ivp_world_arena_t *arena);
+
+/* True when the arena was reserved inside the 64-bit relocation window, so
+ * images captured from it may be restored at a different base (see
+ * ivp_world_arena.c).  False on 32-bit targets, for arenas over 2 GiB and
+ * when the OS did not grant a window address: such images restore only at
+ * their own base. */
+bool           ivp_world_arena_cross_base_safe(const ivp_world_arena_t *arena);
 size_t         ivp_world_arena_capacity(const ivp_world_arena_t *arena);
 size_t         ivp_world_arena_used(const ivp_world_arena_t *arena);
 size_t         ivp_world_arena_header_size(void);
@@ -72,7 +81,9 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
                                      size_t no_reloc_count,
                                      ivp_world_image_t *out_image);
 
-/* Validate image against arena without modifying live state. */
+/* Validate image against arena without modifying live state.  Returns
+ * IVP_ERR_INVALID_STATE for an image that is not cross_base_safe when the
+ * arena's base differs from the image's source_base. */
 ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
                                             const ivp_world_image_t *image);
 

@@ -2002,6 +2002,11 @@ ivp_result_t ivp_world_restore(ivp_world_t *world,
     return IVP_OK;
 }
 
+bool ivp_world_snapshot_is_portable(const ivp_world_snapshot_t *snap)
+{
+    return snap != NULL && snap->image.cross_base_safe != 0u;
+}
+
 ivp_world_snapshot_t *ivp_world_snapshot_retain(ivp_world_snapshot_t *snap)
 {
     if (!snap) return NULL;
