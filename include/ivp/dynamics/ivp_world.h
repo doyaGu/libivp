@@ -187,6 +187,11 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg, ivp_result_t *resul
 void         ivp_world_destroy(ivp_world_t *world);
 
 /* Simulation stepping */
+/* Both return IVP_ERR_OUT_OF_MEMORY when the arena ran out during the step.
+ * The step still finished, but without whatever the failed allocations were
+ * for (contacts, events, ...): restore a snapshot taken before it, or
+ * recreate the world with a larger arena_capacity.  With IVP_ENABLE_ASSERTS
+ * (Debug builds), IVP may stop on a failed assertion instead. */
 ivp_result_t ivp_world_step_psi(ivp_world_t *world);
 ivp_result_t ivp_world_step_dtime(ivp_world_t *world, ivp_real_t elapsed_time);
 

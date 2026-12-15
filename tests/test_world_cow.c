@@ -1981,6 +1981,63 @@ IVP_TEST(event_ring_growth_failure_is_not_an_allocation_failure)
     ivp_shape_release(ball_sh);
 }
 
+/* ── Test 12: A step that runs out of arena reports it ──────────────────── */
+
+/* With asserts, IVP stops on some failed allocations instead of going on. */
+#ifndef IVP_ENABLE_ASSERTS
+IVP_TEST(step_reports_a_full_arena)
+{
+    ivp_result_t res = IVP_OK;
+    ivp_shape_t *ground_sh = ivp_shape_create_ball(IVP_REAL(1000.0), &res);
+    ivp_shape_t *ball_sh = ivp_shape_create_ball(IVP_REAL(0.25), &res);
+    IVP_ASSERT_TRUE(ground_sh && ball_sh && res == IVP_OK);
+
+    ivp_world_config_t cfg;
+    ivp_world_config_init(&cfg);
+    cfg.arena_capacity = (size_t)1u << 20;
+    ivp_world_t *w = ivp_world_create(&cfg, &res);
+    IVP_ASSERT_TRUE(w != NULL);
+
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.shape = ground_sh;
+    bd.unmovable = true;
+    bd.client_id = 1u;
+    bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1000.0), IVP_REAL(0.0));
+    ivp_world_create_body(w, &bd, &res);
+    IVP_ASSERT_EQ(res, IVP_OK);
+
+    /* A pile of balls fits as bodies but not with all its contacts. */
+    for (int i = 0; i < 64; ++i) {
+        ivp_body_desc_init(&bd);
+        bd.shape = ball_sh;
+        bd.client_id = (uint64_t)(100 + i);
+        bd.position = ivp_vec3r((ivp_real_t)(0.6 * (double)(i % 4)),
+                                (ivp_real_t)(-0.3 - 0.6 * (double)(i / 16)),
+                                (ivp_real_t)(0.6 * (double)((i / 4) % 4)));
+        ivp_world_create_body(w, &bd, &res);
+        IVP_ASSERT_EQ(res, IVP_OK);
+    }
+    IVP_ASSERT_EQ(ivp_world_allocation_failures(w), (size_t)0u);
+
+    /* Every step reports exactly whether it lost an allocation. */
+    bool reported = false;
+    for (int step = 0; step < 600 && !reported; ++step) {
+        const size_t before = ivp_world_allocation_failures(w);
+        const ivp_result_t r = ivp_world_step_psi(w);
+        const bool failed = ivp_world_allocation_failures(w) != before;
+        IVP_ASSERT_EQ(r, failed ? IVP_ERR_OUT_OF_MEMORY : IVP_OK);
+        reported = failed;
+    }
+    IVP_ASSERT_TRUE(reported);
+    IVP_ASSERT_EQ(ivp_world_step_dtime(w, IVP_REAL(0.1)), IVP_ERR_OUT_OF_MEMORY);
+
+    ivp_world_destroy(w);
+    ivp_shape_release(ball_sh);
+    ivp_shape_release(ground_sh);
+}
+#endif
+
 int main(void)
 {
     IVP_REGISTER(relocation_window_and_cross_base_guard);
@@ -1994,5 +2051,8 @@ int main(void)
     IVP_REGISTER(phantom_buoyancy_parity_deletion_and_rollback);
     IVP_REGISTER(checkpoint_contract_events_shapes_and_filters);
     IVP_REGISTER(event_ring_growth_failure_is_not_an_allocation_failure);
+#ifndef IVP_ENABLE_ASSERTS
+    IVP_REGISTER(step_reports_a_full_arena);
+#endif
     IVP_RUN_ALL();
 }

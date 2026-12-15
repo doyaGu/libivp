@@ -1031,20 +1031,32 @@ void ivp_world_destroy(ivp_world_t *world)
 
 /* ── Simulation & world queries ─────────────────────────────────────────── */
 
+/* The engine has no failure path for most of its allocations: it skips the
+ * work they were for and goes on.  A step that hit a full arena therefore
+ * finished, but without some contacts or events. */
+static ivp_result_t world_step_result(const ivp_world_t *world, size_t failures_before)
+{
+    return ivp_world_arena_failures(world->arena) != failures_before
+               ? IVP_ERR_OUT_OF_MEMORY
+               : IVP_OK;
+}
+
 ivp_result_t ivp_world_step_psi(ivp_world_t *world)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
     ivp_environment_simulate_one_psi(ws->env);
     ws->psi_count++;
     ivp_world_arena_tls_leave(scope);
-    return IVP_OK;
+    return world_step_result(world, failures_before);
 }
 
 ivp_result_t ivp_world_step_dtime(ivp_world_t *world, ivp_real_t elapsed_time)
 {
     if (!world || !(elapsed_time >= IVP_REAL(0.0))) return IVP_ERR_INVALID_ARG;
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
     ivp_time_t before = ivp_environment_get_time(ws->env);
@@ -1056,7 +1068,7 @@ ivp_result_t ivp_world_step_dtime(ivp_world_t *world, ivp_real_t elapsed_time)
         if (steps > 0.0) ws->psi_count += (uint64_t)steps;
     }
     ivp_world_arena_tls_leave(scope);
-    return IVP_OK;
+    return world_step_result(world, failures_before);
 }
 
 ivp_time_t ivp_world_time(const ivp_world_t *world)
