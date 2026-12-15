@@ -352,13 +352,14 @@ static size_t arena_block_size(size_t size)
                                    : arena_round_up(size, ARENA_LARGE_GRANULE);
 }
 
-static void *arena_alloc_cb(size_t size, void *ctx)
+/* count_failure: false only for callers that handle a NULL result
+ * themselves, so allocation_failures keeps meaning "an allocation that the
+ * engine could not report failed". */
+static void *arena_alloc(ivp_world_arena_t *arena, size_t size, bool count_failure)
 {
-    (void)ctx;
-    ivp_world_arena_t *arena = g_tls_arena;
     if (!arena) return NULL;
     if (size > arena->capacity) {
-        arena->allocation_failures++;
+        if (count_failure) arena->allocation_failures++;
         return NULL;
     }
     size_t block = arena_block_size(size);
@@ -382,7 +383,7 @@ static void *arena_alloc_cb(size_t size, void *ctx)
     }
     if (!ptr) {
         if (block > arena->capacity - hdr->top || !arena_commit(arena, hdr->top + block)) {
-            arena->allocation_failures++;
+            if (count_failure) arena->allocation_failures++;
             return NULL;
         }
         ptr = arena->base + hdr->top;
@@ -393,6 +394,17 @@ static void *arena_alloc_cb(size_t size, void *ctx)
 #endif
     memset(ptr, 0, block);
     return ptr;
+}
+
+static void *arena_alloc_cb(size_t size, void *ctx)
+{
+    (void)ctx;
+    return arena_alloc(g_tls_arena, size, true);
+}
+
+void *ivp_world_arena_try_alloc(size_t size)
+{
+    return arena_alloc(g_tls_arena, size, false);
 }
 
 static void arena_free_cb(void *ptr, size_t size, void *ctx)

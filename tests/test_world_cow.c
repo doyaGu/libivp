@@ -1750,7 +1750,7 @@ IVP_TEST(phantom_buoyancy_parity_deletion_and_rollback)
     ivp_shape_release(box_sh);
 }
 
-/* ── Test 10: Checkpoint contract, explicit parent, auto-grow events, filters */
+/* ── Test 10: Checkpoint contract, explicit parent, event rings, filters */
 
 IVP_TEST(checkpoint_contract_events_shapes_and_filters)
 {
@@ -1774,8 +1774,29 @@ IVP_TEST(checkpoint_contract_events_shapes_and_filters)
     IVP_ASSERT_EQ(ivp_shape_surface_bytes(ball_sh), (size_t)0);
     IVP_ASSERT_TRUE(ivp_shape_memory_bytes(ball_sh) > 0u);
 
-    /* Event ring auto-growth: >300 events with zero drops */
-    ivp_world_t *w = ivp_world_create(NULL, &res);
+    /* Default event ring: fixed 256 events, the oldest dropped when full */
+    ivp_world_t *w_default = ivp_world_create(NULL, &res);
+    IVP_ASSERT_TRUE(w_default != NULL);
+    for (int i = 0; i < 180; ++i) {
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = ball_sh;
+        bd.client_id = (uint64_t)(i + 1);
+        bd.position = ivp_vec3r((ivp_real_t)(i * 2), 0.0, 0.0);
+        bd.start_in_simulation = true;
+        ivp_body_h_t h = ivp_world_create_body(w_default, &bd, &res);
+        IVP_ASSERT_EQ(res, IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_destroy_body(w_default, h), IVP_OK);
+    }
+    IVP_ASSERT_EQ(ivp_world_pending_event_count(w_default), (size_t)256);
+    IVP_ASSERT_EQ(ivp_world_dropped_event_count(w_default), UINT64_C(104));
+    ivp_world_destroy(w_default);
+
+    /* Opt-in event ring growth: >300 events with zero drops */
+    ivp_world_config_t grow_cfg;
+    ivp_world_config_init(&grow_cfg);
+    grow_cfg.grow_event_ring = true;
+    ivp_world_t *w = ivp_world_create(&grow_cfg, &res);
     IVP_ASSERT_TRUE(w != NULL);
     for (int i = 0; i < 180; ++i) {
         ivp_body_desc_t bd;
@@ -1910,6 +1931,56 @@ IVP_TEST(checkpoint_contract_events_shapes_and_filters)
     ivp_shape_release(sh_qbvh);
 }
 
+/* ── Test 11: A growing event ring that runs out of arena drops events
+ * without counting an allocation failure (create calls read that count to
+ * detect OOM inside engine calls). */
+
+IVP_TEST(event_ring_growth_failure_is_not_an_allocation_failure)
+{
+    ivp_result_t res = IVP_OK;
+    ivp_shape_t *ball_sh = ivp_shape_create_ball(IVP_REAL(0.4), &res);
+    IVP_ASSERT_TRUE(ball_sh && res == IVP_OK);
+
+    ivp_world_config_t cfg;
+    ivp_world_config_init(&cfg);
+    cfg.arena_capacity = (size_t)1u << 20;
+    cfg.grow_event_ring = true;
+    ivp_world_t *w = ivp_world_create(&cfg, &res);
+    IVP_ASSERT_TRUE(w != NULL);
+    const size_t failures_before = ivp_world_allocation_failures(w);
+
+    /* Each create/destroy pair reuses the same freed blocks and adds two
+     * events, so only the doubling ring competes for the 1 MiB arena. */
+    int pairs = 0;
+    for (; pairs < 200000 && ivp_world_dropped_event_count(w) == 0u; ++pairs) {
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = ball_sh;
+        bd.client_id = (uint64_t)(pairs + 1);
+        bd.start_in_simulation = true;
+        ivp_body_h_t h = ivp_world_create_body(w, &bd, &res);
+        IVP_ASSERT_EQ(res, IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_destroy_body(w, h), IVP_OK);
+    }
+    IVP_ASSERT_TRUE(ivp_world_dropped_event_count(w) > 0u);
+    IVP_ASSERT_EQ(ivp_world_allocation_failures(w), failures_before);
+
+    /* With the ring full and the arena unable to grow it, creation still
+     * succeeds and reports no false OOM. */
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.shape = ball_sh;
+    bd.client_id = UINT64_C(0xFFFF);
+    bd.start_in_simulation = true;
+    ivp_body_h_t h = ivp_world_create_body(w, &bd, &res);
+    IVP_ASSERT_EQ(res, IVP_OK);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(h));
+    IVP_ASSERT_EQ(ivp_world_allocation_failures(w), failures_before);
+
+    ivp_world_destroy(w);
+    ivp_shape_release(ball_sh);
+}
+
 int main(void)
 {
     IVP_REGISTER(relocation_window_and_cross_base_guard);
@@ -1922,5 +1993,6 @@ int main(void)
     IVP_REGISTER(physics_ivp_constraints_forces_and_impulses_bit_exact_parity);
     IVP_REGISTER(phantom_buoyancy_parity_deletion_and_rollback);
     IVP_REGISTER(checkpoint_contract_events_shapes_and_filters);
+    IVP_REGISTER(event_ring_growth_failure_is_not_an_allocation_failure);
     IVP_RUN_ALL();
 }

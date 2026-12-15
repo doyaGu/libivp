@@ -46,6 +46,12 @@ typedef struct ivp_world_image {
 /* Process-global stateless allocator bound via TLS active arena. */
 const ivp_allocator_t *ivp_world_global_allocator(void);
 
+/* Allocate from the TLS active arena like ivp_world_global_allocator(), but
+ * leave ivp_world_arena_failures() unchanged when it returns NULL.  For
+ * allocations whose failure the caller handles (free with the global
+ * allocator). */
+void *ivp_world_arena_try_alloc(size_t size);
+
 typedef struct ivp_world_arena_scope {
     ivp_world_arena_t *prev_arena;
     void              *prev_world;

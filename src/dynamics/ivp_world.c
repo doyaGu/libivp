@@ -255,7 +255,7 @@ typedef struct world_state {
     uint64_t                  dropped_events;
     bool                      clear_scratch_arenas;
     bool                      record_events;
-    bool                      event_auto_grow;
+    bool                      grow_event_ring;
 
     world_body_slot_t        *bodies;
     uint64_t                 *body_client_ids;
@@ -442,11 +442,14 @@ static void world_push_event(world_state_t *ws, const ivp_world_event_t *ev_in)
     ev.sequence = ++ws->next_event_seq;
     ev.time = ws->env ? ivp_environment_get_time(ws->env) : 0.0;
     if (ws->event_count == ws->event_cap) {
-        if (ws->event_auto_grow && ws->event_cap <= UINT32_MAX / 2u) {
+        if (ws->grow_event_ring && ws->event_cap <= UINT32_MAX / 2u) {
             uint32_t new_cap = ws->event_cap * 2u;
             const ivp_allocator_t *ra = ivp_world_global_allocator();
-            ivp_world_event_t *grown = (ivp_world_event_t *)ivp_alloc(
-                ra, (size_t)new_cap * sizeof(*grown));
+            /* A failed growth falls back to dropping the oldest event, so it
+             * must not count as an allocation failure: create calls read
+             * that count to detect OOM inside engine calls. */
+            ivp_world_event_t *grown = (ivp_world_event_t *)ivp_world_arena_try_alloc(
+                (size_t)new_cap * sizeof(*grown));
             if (grown) {
                 uint32_t first = ws->event_cap - ws->event_head;
                 memcpy(grown, &ws->events[ws->event_head],
@@ -879,6 +882,7 @@ void ivp_world_config_init(ivp_world_config_t *cfg)
     cfg->event_ring_capacity = 0u;
     cfg->clear_scratch_arenas = true;
     cfg->record_events = true;
+    cfg->grow_event_ring = false;
 }
 
 ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *result)
@@ -921,7 +925,7 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
 
     ws->clear_scratch_arenas = cfg.clear_scratch_arenas;
     ws->record_events = cfg.record_events;
-    ws->event_auto_grow = (cfg.event_ring_capacity == 0u);
+    ws->grow_event_ring = cfg.grow_event_ring;
     ws->body_free_head = UINT32_MAX;
     ws->awake_head = UINT32_MAX;
     ws->awake_tail = UINT32_MAX;

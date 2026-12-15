@@ -174,9 +174,12 @@ typedef struct ivp_world_config {
     size_t                       arena_capacity;         /* 0 => default (16 MiB 64-bit / 4 MiB 32-bit) */
     uint32_t                     initial_body_capacity;  /* default: 64 */
     uint32_t                     initial_joint_capacity; /* default: 32 */
-    uint32_t                     event_ring_capacity;    /* 0 => auto-growing (starts at 256); >0 => fixed ring */
+    uint32_t                     event_ring_capacity;    /* 0 => default (256 events) */
     bool                         clear_scratch_arenas;   /* default: true (clears short_term_mem/sim_unit_mem) */
     bool                         record_events;          /* default: true */
+    bool                         grow_event_ring;        /* default: false (a full ring drops its oldest event);
+                                                          * true: a full ring doubles in the arena instead, and
+                                                          * drops only when the arena has no room left */
 } ivp_world_config_t;
 
 void         ivp_world_config_init(ivp_world_config_t *cfg);
