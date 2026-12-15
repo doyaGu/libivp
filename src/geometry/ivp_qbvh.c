@@ -223,8 +223,13 @@ static void vbounds_merge(qbvh_vbounds_t *dst,
                           const qbvh_vbounds_t *a,
                           const qbvh_vbounds_t *b)
 {
-    dst->exact_2tri = a->exact_2tri && b->exact_2tri;
-    if (!dst->exact_2tri) return;
+    const bool exact = a->exact_2tri && b->exact_2tri;
+    if (!exact) {
+        /* Inexact bounds are never read; keep them defined like leaf_vbounds */
+        memset(dst, 0, sizeof(*dst));
+        return;
+    }
+    dst->exact_2tri = true;
     for (int i = 0; i < 3; ++i) {
         dst->vmin[i] = a->vmin[i] < b->vmin[i] ? a->vmin[i] : b->vmin[i];
         dst->vmax[i] = a->vmax[i] > b->vmax[i] ? a->vmax[i] : b->vmax[i];
@@ -362,13 +367,21 @@ static uint32_t subtree_max_depth(const ivp_compact_ledgetree_node_t *node,
     return 1u + (dl > dr ? dl : dr);
 }
 
+/* Whether count elements of elem_size bytes fit in a size_t.  Takes size_t
+ * so the check, which only bites on 32-bit targets, is not "always false"
+ * for GCC's -Wtype-limits on 64-bit ones. */
+static bool qbvh_array_fits(size_t count, size_t elem_size)
+{
+    return count <= SIZE_MAX / elem_size;
+}
+
 static int32_t builder_alloc_node(qbvh_builder_t *b)
 {
     if (b->failed) return -1;
     if (b->node_count == b->node_cap) {
         uint32_t new_cap = b->node_cap ? b->node_cap * 2u : 16u;
         if (new_cap < b->node_cap ||
-            (size_t)new_cap > SIZE_MAX / sizeof(ivp_qbvh_node_t)) {
+            !qbvh_array_fits(new_cap, sizeof(ivp_qbvh_node_t))) {
             b->failed = true;
             return -1;
         }
@@ -397,7 +410,7 @@ static bool builder_add_subtree(qbvh_builder_t *b, int32_t ledgetree_off,
     if (b->subtree_count == b->subtree_cap) {
         uint32_t new_cap = b->subtree_cap ? b->subtree_cap * 2u : 8u;
         if (new_cap < b->subtree_cap ||
-            (size_t)new_cap > SIZE_MAX / sizeof(ivp_qbvh_subtree_t)) {
+            !qbvh_array_fits(new_cap, sizeof(ivp_qbvh_subtree_t))) {
             b->failed = true;
             return false;
         }
@@ -425,6 +438,9 @@ static int32_t builder_build_children(qbvh_builder_t *b,
                                       bool collapse_two_levels,
                                       qbvh_vbounds_t *out_vb)
 {
+    /* Inexact until the children are built, so a failed build leaves the
+     * caller's bounds defined too. */
+    if (out_vb) memset(out_vb, 0, sizeof(*out_vb));
     if (b->failed) return -1;
     uint32_t stack_needed = depth * 3u + 4u;
     if (stack_needed > b->max_stack) b->max_stack = stack_needed;
