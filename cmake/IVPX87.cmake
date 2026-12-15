@@ -31,6 +31,10 @@ if (IVP_X87_ARITHMETIC_TRANSCENDENTAL_VALUE LESS 0)
     message(FATAL_ERROR
             "IVP_X87_ARITHMETIC_TRANSCENDENTAL=${IVP_X87_ARITHMETIC_TRANSCENDENTAL}: expected OFF, SOFT or HARD")
 endif ()
+# The resolved mode, for tools that read the cache: the verification suites
+# expect test_x87_certified only in a SOFT build.
+set(IVP_X87_ARITHMETIC_MODE "${_ivp_x87_arithmetic}" CACHE INTERNAL
+    "Resolved IVP_X87_ARITHMETIC: OFF, SOFT or HARD")
 if (IVP_X87_ARITHMETIC_VALUE EQUAL 2 OR IVP_X87_ARITHMETIC_TRANSCENDENTAL_VALUE EQUAL 2)
     include(CheckCSourceCompiles)
     check_c_source_compiles("
