@@ -4,7 +4,7 @@
 
 Which public headers the examples use. A header counts as used by an example when the example's own source mentions a function, type, macro or enum constant the header declares. `used/names` is the share of the header's names that appear in any example.
 
-Feature modules: 71 of 90 headers are used by at least one example; the 19 others are internals (see the notes).
+Feature modules: 71 of 92 headers are used by at least one example; the 21 others are internals (see the notes).
 
 ## builder
 
@@ -95,6 +95,7 @@ Feature modules: 71 of 90 headers are used by at least one example; the 19 other
 | `ivp_sim_unit.h` | 0/2 | - (simulation units, merged by the controllers' discovery) |
 | `ivp_time_manager.h` | 0/14 | - (the event queue behind the PSI loop) |
 | `ivp_universe_manager.h` | 3/9 | `universe` |
+| `ivp_world.h` | 0/139 | - |
 | `ivp_world_scheduler.h` | 0/5 | - |
 
 ## events
@@ -118,7 +119,8 @@ Feature modules: 71 of 90 headers are used by at least one example; the 19 other
 | `ivp_compact_surface.h` | 3/9 | `3ds_import`, `concave`, `cut`, `ring`, `shapes`, `terrain`, `workshop` |
 | `ivp_compact_triangle.h` | 0/14 | - (reading triangles: for tools) |
 | `ivp_ledgetree.h` | 0/12 | - (the bounding volume hierarchy: for tools) |
-| `ivp_surman.h` | 1/27 | `3ds_import`, `concave` |
+| `ivp_qbvh.h` | 0/6 | - |
+| `ivp_surman.h` | 1/28 | `3ds_import`, `concave` |
 | `ivp_surman_grid.h` | 2/12 | `airboat`, `hover`, `offroad`, `terrain` |
 
 ## utility
