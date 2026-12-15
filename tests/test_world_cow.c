@@ -349,9 +349,9 @@ static bool build_rich_scene(ivp_world_t *w,
         bd.client_id = (uint64_t)(100 + i);
         bd.mass = IVP_REAL(1.5);
         bd.position = ivp_vec3r(
-            IVP_REAL(-2.5 + 0.9 * (double)i),
-            IVP_REAL(-0.5 - 0.3 * (double)(i % 3)),
-            IVP_REAL((i & 1) ? 0.35 : -0.35));
+            (ivp_real_t)(-2.5 + 0.9 * (double)i),
+            (ivp_real_t)(-0.5 - 0.3 * (double)(i % 3)),
+            (ivp_real_t)((i & 1) ? 0.35 : -0.35));
         out->balls[i] = ivp_world_create_body(w, &bd, &res);
         if (res != IVP_OK) return false;
     }
@@ -432,7 +432,7 @@ IVP_TEST(sibling_restores_and_rejected_snapshots)
         ivp_body_desc_init(&bd);
         bd.shape = (i & 1) ? sh.box : sh.ball;
         bd.client_id = (uint64_t)(1000 + i);
-        bd.position = ivp_vec3r(IVP_REAL(-5.0 + 0.5 * (double)i),
+        bd.position = ivp_vec3r((ivp_real_t)(-5.0 + 0.5 * (double)i),
                                 IVP_REAL(-2.0), IVP_REAL(3.0));
         ivp_body_h_t extra = ivp_world_create_body(w, &bd, &res);
         IVP_ASSERT_EQ(res, IVP_OK);

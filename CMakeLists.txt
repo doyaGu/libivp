@@ -753,6 +753,8 @@ if (IVP_BUILD_TESTS)
     target_include_directories(test_world_cow PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_world_cow PRIVATE Threads::Threads)
+    # Its raw-IVP reference must round like the engine it is compared with.
+    ivp_apply_strict_fp(test_world_cow)
     set_tests_properties(test_world_cow PROPERTIES LABELS "unit;threading")
     if (IVP_STABLE_INTERNAL_STATE)
         ivp_add_test(test_internal_state_stability tests/test_internal_state_stability.c)
