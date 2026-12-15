@@ -31,11 +31,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__aarch64__) && UINTPTR_MAX == UINT64_MAX && !defined(IVP_WORLD_ASAN)
-#include <arm_neon.h>
-#define IVP_WORLD_USE_NEON 1
-#endif
-
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -54,6 +49,15 @@
 #endif
 #ifdef IVP_WORLD_ASAN
 #include <sanitizer/asan_interface.h>
+/* Captures read whole pages, freed and padding bytes included. */
+#define ARENA_RAW_READ __attribute__((no_sanitize("address")))
+#else
+#define ARENA_RAW_READ
+#endif
+
+#if defined(__aarch64__) && UINTPTR_MAX == UINT64_MAX && !defined(IVP_WORLD_ASAN)
+#include <arm_neon.h>
+#define IVP_WORLD_USE_NEON 1
 #endif
 
 #define ARENA_ALIGN             16u
@@ -187,7 +191,7 @@ static inline unsigned arena_ctz64(uint64_t x)
 /* ── ASan-safe raw arena byte copy ──────────────────────────────────────── */
 
 #ifdef IVP_WORLD_ASAN
-__attribute__((no_sanitize("address")))
+ARENA_RAW_READ
 static void arena_copy_out(unsigned char *dst, const unsigned char *src, size_t size)
 {
     const volatile unsigned char *from = src;
@@ -586,6 +590,46 @@ static bool offset_in_no_reloc(size_t byte_off,
     return false;
 }
 
+static bool page_overlaps_no_reloc(size_t page_off, size_t page_end,
+                                   const ivp_no_reloc_span_t *spans,
+                                   size_t count)
+{
+    for (size_t s = 0; s < count; ++s) {
+        if (page_off < spans[s].end && page_end > spans[s].start) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether canonicalizing the full live page at raw would give exactly the
+ * parent page, data and relocation mask, for a page no no-reloc span
+ * overlaps.  One read of each, no copy: most pages of a capture are
+ * unchanged, and this is what they cost. */
+ARENA_RAW_READ
+static bool arena_page_matches(const unsigned char *raw,
+                               const ivp_cow_page_t *parent,
+                               uintptr_t rel_base, uintptr_t rel_span,
+                               uintptr_t base_u)
+{
+    enum { WORDS = IVP_COW_PAGE_SIZE / sizeof(uintptr_t) };
+    for (size_t blk = 0; blk < IVP_COW_MASK_WORDS; ++blk) {
+        uint64_t bits = 0u;
+        uintptr_t diff = 0u;
+        for (size_t i = 0; i < 64u && blk * 64u + i < WORDS; ++i) {
+            const size_t w = blk * 64u + i;
+            uintptr_t val, want;
+            memcpy(&val, raw + w * sizeof(uintptr_t), sizeof(val));
+            memcpy(&want, parent->data + w * sizeof(uintptr_t), sizeof(want));
+            const uintptr_t is_ptr = (uintptr_t)((val - rel_base) <= rel_span);
+            bits |= (uint64_t)is_ptr << i;
+            diff |= (val - (base_u & (0u - is_ptr))) ^ want;
+        }
+        if (diff != 0u || bits != parent->reloc_mask[blk]) return false;
+    }
+    return true;
+}
+
 static void arena_canonicalize_page(const ivp_world_arena_t *arena,
                                     size_t page_idx,
                                     size_t used,
@@ -606,14 +650,8 @@ static void arena_canonicalize_page(const ivp_world_arena_t *arena,
     }
     memset(mask, 0, IVP_COW_MASK_WORDS * sizeof(uint64_t));
 
-    bool page_has_no_reloc = false;
-    const size_t page_end = page_off + chunk;
-    for (size_t s = 0; s < no_reloc_count; ++s) {
-        if (page_off < no_reloc[s].end && page_end > no_reloc[s].start) {
-            page_has_no_reloc = true;
-            break;
-        }
-    }
+    const bool page_has_no_reloc =
+        page_overlaps_no_reloc(page_off, page_off + chunk, no_reloc, no_reloc_count);
 
     const size_t word_count = chunk / sizeof(uintptr_t);
     const uintptr_t rel_span = (uintptr_t)(used - hdr_size);
@@ -707,12 +745,25 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
     _Alignas(64) unsigned char canon[IVP_COW_PAGE_SIZE];
     uint64_t mask[IVP_COW_MASK_WORDS];
 
+    const uintptr_t rel_span = (uintptr_t)(used - hdr_size);
+    const uintptr_t rel_base = base_u + (uintptr_t)hdr_size;
     for (size_t p = 0; p < page_count; ++p) {
+        const size_t page_off = p * IVP_COW_PAGE_SIZE;
+        ivp_cow_page_t *pp = (parent && p < parent->page_count) ? parent->pages[p] : NULL;
+        if (pp && used - page_off >= IVP_COW_PAGE_SIZE &&
+            !page_overlaps_no_reloc(page_off, page_off + IVP_COW_PAGE_SIZE,
+                                    no_reloc, no_reloc_count) &&
+            arena_page_matches(arena->base + page_off, pp, rel_base, rel_span, base_u)) {
+            cow_page_retain(pp);
+            pages[p] = pp;
+            shared++;
+            continue;
+        }
+
         arena_canonicalize_page(arena, p, used, hdr_size,
                                 no_reloc, no_reloc_count, canon, mask);
 
-        if (parent && p < parent->page_count && parent->pages[p] != NULL) {
-            ivp_cow_page_t *pp = parent->pages[p];
+        if (pp) {
             if (memcmp(pp->reloc_mask, mask, sizeof(mask)) == 0 &&
                 memcmp(pp->data, canon, IVP_COW_PAGE_SIZE) == 0) {
                 cow_page_retain(pp);
