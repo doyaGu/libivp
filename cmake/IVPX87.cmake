@@ -1,5 +1,7 @@
+# Off by default: hardware binary64 is several times faster.  SOFT reproduces
+# the original x87 results where they matter, such as replaying recordings.
 option(IVP_ENABLE_X87_EMULATION
-       "Reproduce x87 rounding and write-back rules when IVP_X87_ARITHMETIC is unset" ON)
+       "Reproduce x87 rounding and write-back rules when IVP_X87_ARITHMETIC is unset" OFF)
 set(IVP_X87_ARITHMETIC "${IVP_X87_ARITHMETIC}" CACHE STRING
     "Restored x87 arithmetic: OFF, SOFT or HARD. Empty follows IVP_ENABLE_X87_EMULATION")
 set(IVP_X87_ARITHMETIC_TRANSCENDENTAL "${IVP_X87_ARITHMETIC_TRANSCENDENTAL}" CACHE STRING
@@ -32,7 +34,7 @@ if (IVP_X87_ARITHMETIC_TRANSCENDENTAL_VALUE LESS 0)
             "IVP_X87_ARITHMETIC_TRANSCENDENTAL=${IVP_X87_ARITHMETIC_TRANSCENDENTAL}: expected OFF, SOFT or HARD")
 endif ()
 # The resolved mode, for tools that read the cache: the verification suites
-# expect test_x87_certified only in a SOFT build.
+# pin it, since test_x87_certified exists only in a SOFT build.
 set(IVP_X87_ARITHMETIC_MODE "${_ivp_x87_arithmetic}" CACHE INTERNAL
     "Resolved IVP_X87_ARITHMETIC: OFF, SOFT or HARD")
 if (IVP_X87_ARITHMETIC_VALUE EQUAL 2 OR IVP_X87_ARITHMETIC_TRANSCENDENTAL_VALUE EQUAL 2)

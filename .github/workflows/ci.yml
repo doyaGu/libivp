@@ -127,7 +127,7 @@ jobs:
           if-no-files-found: warn
 
   software-x87-macos:
-    name: Software x87 scenarios (macOS arm64)
+    name: Software x87 (macOS arm64)
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -139,8 +139,12 @@ jobs:
             -DIVP_ENABLE_X87_EMULATION=ON -DIVP_X87_ARITHMETIC=SOFT \
             -DIVP_X87_ARITHMETIC_TRANSCENDENTAL=SOFT \
             -DIVP_STABLE_INTERNAL_STATE=OFF -DIVP_ENABLE_SCENARIO_TESTS=ON
-      - name: Build scenario runner
-        run: cmake --build build --target test_scenarios --parallel 4
+      - name: Build
+        run: cmake --build build --parallel 4
+      # SOFT is not the default, so its unit tests, test_x87_certified among
+      # them, run only here.
+      - name: Run unit tests
+        run: ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error -L unit
       - name: Run all software x87 scenarios
         run: >-
           ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error

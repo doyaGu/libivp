@@ -47,7 +47,7 @@ target_link_libraries(my_app PRIVATE ivp)
 | Option | Default | Description |
 |---|---|---|
 | `IVP_REAL_DOUBLE` | ON | `double` for `ivp_real_t`, like the reference `IVP_DOUBLE` (OFF: `float`) |
-| `IVP_ENABLE_X87_EMULATION` | ON | Use `SOFT` arithmetic when `IVP_X87_ARITHMETIC` is empty |
+| `IVP_ENABLE_X87_EMULATION` | OFF | Use `SOFT` arithmetic when `IVP_X87_ARITHMETIC` is empty; off, IVP runs on hardware binary64, several times faster |
 | `IVP_X87_ARITHMETIC` | Follows `IVP_ENABLE_X87_EMULATION` | `OFF`, `SOFT` or `HARD` for the restored arithmetic sequences |
 | `IVP_X87_ARITHMETIC_TRANSCENDENTAL` | Follows `IVP_X87_ARITHMETIC` | `OFF`, `SOFT` or `HARD` for the original IVP math wrappers |
 | `IVP_REFERENCE_TARGET` | RETAIL | Reference build. RETAIL uses scalar solver rows and the Ballance hull merge order. NATIVE follows the host pointer width for solver rows and the native Qhull merge order. |

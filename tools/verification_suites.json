@@ -58,8 +58,7 @@
       "test_utility",
       "test_utility_ref",
       "test_verification_runner",
-      "test_world_cow",
-      "test_x87_certified"
+      "test_world_cow"
     ],
     "unit-reentrant-qhull": ["test_qhull_overlap"]
   },
@@ -81,7 +80,7 @@
         "IVP_REAL_DOUBLE": "ON",
         "IVP_REENTRANT_QHULL": "OFF",
         "IVP_STABLE_INTERNAL_STATE": "ON",
-        "IVP_X87_ARITHMETIC_MODE": "SOFT"
+        "IVP_X87_ARITHMETIC_MODE": "OFF"
       },
       "selection": {
         "exclude": ["test_benchmark_runner"],
@@ -116,7 +115,7 @@
         "IVP_REAL_DOUBLE": "OFF",
         "IVP_REENTRANT_QHULL": "OFF",
         "IVP_STABLE_INTERNAL_STATE": "ON",
-        "IVP_X87_ARITHMETIC_MODE": "SOFT"
+        "IVP_X87_ARITHMETIC_MODE": "OFF"
       },
       "selection": {
         "exclude": ["test_benchmark_runner"],
@@ -151,7 +150,7 @@
         "IVP_REAL_DOUBLE": "ON",
         "IVP_REENTRANT_QHULL": "OFF",
         "IVP_STABLE_INTERNAL_STATE": "ON",
-        "IVP_X87_ARITHMETIC_MODE": "SOFT"
+        "IVP_X87_ARITHMETIC_MODE": "OFF"
       },
       "selection": {
         "exclude": [],
@@ -235,7 +234,7 @@
         "IVP_REAL_DOUBLE": "ON",
         "IVP_REENTRANT_QHULL": "OFF",
         "IVP_STABLE_INTERNAL_STATE": "OFF",
-        "IVP_X87_ARITHMETIC_MODE": "SOFT"
+        "IVP_X87_ARITHMETIC_MODE": "OFF"
       },
       "selection": {
         "exclude": [],
@@ -270,7 +269,7 @@
         "IVP_REAL_DOUBLE": "ON",
         "IVP_REENTRANT_QHULL": "ON",
         "IVP_STABLE_INTERNAL_STATE": "ON",
-        "IVP_X87_ARITHMETIC_MODE": "SOFT"
+        "IVP_X87_ARITHMETIC_MODE": "OFF"
       },
       "selection": {
         "exclude": [],
@@ -442,7 +441,7 @@
         "IVP_REAL_DOUBLE": "ON",
         "IVP_REENTRANT_QHULL": "OFF",
         "IVP_STABLE_INTERNAL_STATE": "OFF",
-        "IVP_X87_ARITHMETIC_MODE": "SOFT"
+        "IVP_X87_ARITHMETIC_MODE": "OFF"
       },
       "selection": {
         "exclude": ["test_internal_parallel", "test_parallel_worlds", "test_qhull_concurrency"],
