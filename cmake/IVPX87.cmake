@@ -80,8 +80,12 @@ function(ivp_configure_x87 target)
     endif ()
     ivp_apply_project_warnings(ivp_x87_backend)
     target_link_libraries(${target} PRIVATE ivp_x87_backend)
-    # Let the engine inline the backend's small entry points.
-    if (NOT IVP_ENABLE_ASAN AND NOT IVP_ENABLE_UBSAN AND NOT IVP_ENABLE_TSAN)
+    # Let the engine inline the backend's small entry points.  Only where the
+    # linker reads the LTO objects of these archives when it links a program
+    # built without LTO (ld64, MSVC link): elsewhere, such as clang with GNU
+    # ld, the tests and every consumer would need LTO at link time too.
+    if ((APPLE OR MSVC) AND
+        NOT IVP_ENABLE_ASAN AND NOT IVP_ENABLE_UBSAN AND NOT IVP_ENABLE_TSAN)
         include(CheckIPOSupported)
         check_ipo_supported(RESULT ivp_x87_ipo_supported LANGUAGES C)
         if (ivp_x87_ipo_supported)
