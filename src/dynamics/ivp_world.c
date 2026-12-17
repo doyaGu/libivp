@@ -2672,7 +2672,7 @@ ivp_result_t ivp_world_prepare_restore(ivp_world_t *world,
     if (!world || !snap) return IVP_ERR_INVALID_ARG;
     if (world->prepared == snap) return IVP_OK;
     ivp_world_discard_prepared(world);
-    ivp_result_t prep = ivp_world_arena_prepare_restore(world->arena, &snap->image);
+    ivp_result_t prep = ivp_world_arena_prepare_snapshot(world->arena, &snap->image);
     if (prep != IVP_OK) return prep;
     if (!world_reserve_shapes(world, snap->shape_count)) {
         return IVP_ERR_OUT_OF_MEMORY;
@@ -2697,7 +2697,7 @@ ivp_result_t ivp_world_restore(ivp_world_t *world,
     ivp_result_t prep = ivp_world_prepare_restore(world, snap);
     if (prep != IVP_OK) return prep;
 
-    ivp_world_arena_commit_restore(world->arena, &snap->image);
+    ivp_world_arena_commit_snapshot(world->arena, &snap->image);
 
     for (size_t i = 0; i < snap->shape_count; ++i) {
         ivp_shape_retain(snap->shapes[i]);
