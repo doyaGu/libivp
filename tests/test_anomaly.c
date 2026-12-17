@@ -290,6 +290,25 @@ static const ivp_listener_hull_vt_t recording_hull_vt = {
     IVP_HULL_ELEM_POLYGON, recording_hull_limit_exceeded, recording_hull_deleted, NULL
 };
 
+IVP_TEST(hull_swept_distance_rounding) {
+    ivp_hull_mgr_t hm;
+    IVP_ASSERT_EQ(ivp_hull_mgr_init(&hm, NULL), IVP_OK);
+    hm.hull_value_last_vpsi = 0.2f;
+    hm.hull_center_value_last_vpsi = 0.1f;
+    hm.gradient = 0.4f;
+    hm.center_gradient = 0.3f;
+    ivp_hull_mgr_increase_hull_by_x(&hm, 0.3, 0.1f, 0.0f, 0.0f);
+#if IVP_X87_ARITHMETIC
+    IVP_ASSERT_TRUE(hm.hull_value_last_vpsi == 0.32000002265f);
+    IVP_ASSERT_TRUE(hm.hull_center_value_last_vpsi == 0.19000001252f);
+#else
+    IVP_ASSERT_TRUE(hm.hull_value_last_vpsi == 0.32f);
+    IVP_ASSERT_TRUE(hm.hull_center_value_last_vpsi == 0.19f);
+#endif
+    IVP_ASSERT_TRUE(hm.hull_value_next_psi == hm.hull_value_last_vpsi);
+    ivp_hull_mgr_destroy(&hm);
+}
+
 IVP_TEST(anomaly_hull_check_budget) {
     const int expected_first_pass[] = { 102, 7 };
     for (int scenario = 0; scenario < 2; scenario++) {
@@ -334,6 +353,7 @@ int main(void) {
     IVP_REGISTER(anomaly_auto_correct_zeros_nan);
     IVP_REGISTER(anomaly_auto_correct_clamps_speed);
     IVP_REGISTER(anomaly_collision_cap_per_object);
+    IVP_REGISTER(hull_swept_distance_rounding);
     IVP_REGISTER(anomaly_hull_check_budget);
 
     IVP_RUN_ALL();

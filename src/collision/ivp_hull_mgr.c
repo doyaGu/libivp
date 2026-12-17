@@ -91,9 +91,15 @@ void ivp_hull_mgr_update_lazy_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *s
 void ivp_hull_mgr_increase_hull_by_x(ivp_hull_mgr_t *hm, ivp_time_t t_now, float delta_time,
                                      float gradient_, float center_gradient_)
 {
-    float dt = (float)ivp_time_diff(t_now, hm->last_vpsi_time);
-    hm->hull_value_last_vpsi += hm->gradient * dt;
-    hm->hull_center_value_last_vpsi += hm->center_gradient * dt;
+    /* The time step is binary32. In extended mode the swept distances stay
+     * wide until accumulation, preserving the order of simultaneous contacts. */
+#if IVP_X87_ARITHMETIC
+    const double dt = (float)ivp_time_diff(t_now, hm->last_vpsi_time);
+#else
+    const float dt = (float)ivp_time_diff(t_now, hm->last_vpsi_time);
+#endif
+    hm->hull_value_last_vpsi = (float)(hm->hull_value_last_vpsi + hm->gradient * dt);
+    hm->hull_center_value_last_vpsi = (float)(hm->hull_center_value_last_vpsi + hm->center_gradient * dt);
     hm->last_vpsi_time = t_now;
     hm->gradient = gradient_ * IVP_HULL_MANAGER_GRADIENT_FACTOR;
     hm->center_gradient = center_gradient_;
