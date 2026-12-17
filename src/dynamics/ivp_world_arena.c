@@ -981,7 +981,7 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
             /* Keep sparse captures directly readable. When a world
              * crosses the footprint threshold, revisit the dense pages
              * created here once, skipping borrowed parent pages. */
-            if (!dense && unique_bytes + stored > 16u * IVP_COW_PAGE_SIZE) {
+            if (!dense && unique_bytes + stored > 24u * IVP_COW_PAGE_SIZE) {
                 dense = true;
                 unique_bytes -= compact_dense_prefix(arena, used, parent, pages, p, encoded);
             }
