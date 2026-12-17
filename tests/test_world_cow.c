@@ -441,7 +441,7 @@ IVP_TEST(sibling_restores_and_rejected_snapshots)
     for (int i = 0; i < 15; ++i) {
         IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
     }
-    ivp_world_snapshot_t *snap_large = ivp_world_capture(w, &res);
+    ivp_world_snapshot_t *snap_large = ivp_world_capture_with_parent(w, snap_small, &res);
     IVP_ASSERT_EQ(res, IVP_OK);
     uint64_t hash_large = ivp_world_state_hash(w);
     IVP_ASSERT_TRUE(ivp_world_memory_used(w) > 0u);
@@ -452,6 +452,7 @@ IVP_TEST(sibling_restores_and_rejected_snapshots)
 
     IVP_ASSERT_EQ(ivp_world_restore(w, snap_large), IVP_OK);
     IVP_ASSERT_EQ(ivp_world_state_hash(w), hash_large);
+    IVP_ASSERT_EQ(ivp_world_restore_workspace_bytes(w), 0u);
 
     IVP_ASSERT_EQ(ivp_world_restore(w, snap_small), IVP_OK);
     IVP_ASSERT_EQ(ivp_world_state_hash(w), hash_at_30);
@@ -1052,6 +1053,10 @@ IVP_TEST(dense_prefix_keeps_borrowed_pages_and_relocations)
     ivp_world_arena_t *b = ivp_world_arena_create(0u, &res);
     IVP_ASSERT_NOT_NULL(b);
     ivp_world_arena_t *dst = ivp_world_arena_cross_base_safe(a) ? b : a;
+    IVP_ASSERT_EQ(ivp_world_arena_prepare_snapshot(dst, &child), IVP_OK);
+    ivp_world_arena_commit_snapshot(dst, &child);
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(dst, &child, NULL, 0u));
+    /* The checked import must produce identical bytes and relocations. */
     IVP_ASSERT_EQ(ivp_world_arena_restore(dst, &child), IVP_OK);
     unsigned char *out = (unsigned char *)ivp_world_arena_base(dst) + start * p;
     memcpy(&target, out, sizeof(target));
