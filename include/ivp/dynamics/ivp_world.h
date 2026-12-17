@@ -14,7 +14,7 @@
  *      recorded into an owned ring buffer inside the world and polled by the
  *      caller (ivp_world_poll_events).
  *   4. ivp_world_capture() produces an immutable, read-only, atomically
- *      refcounted ivp_world_snapshot_t composed of canonical 4 KiB CoW pages.
+ *      refcounted ivp_world_snapshot_t composed of relocatable 4 KiB CoW pages.
  *      Unchanged pages are shared atomically across snapshots (even across
  *      different worker threads).  Any worker thread may restore a portable
  *      snapshot into its own ivp_world_t via ivp_world_restore() with zero
@@ -528,7 +528,7 @@ typedef struct ivp_world_snapshot_stats {
     size_t     page_size;          /* CoW block size (4096 B) */
     size_t     total_pages;        /* total 4 KiB pages in this snapshot */
     size_t     shared_pages;       /* pages inherited atomically from parent without copy */
-    size_t     unique_bytes;       /* freshly allocated canonical payload bytes */
+    size_t     unique_bytes;       /* freshly allocated page payload bytes */
     size_t     snapshot_own_bytes; /* host bytes owned uniquely by this snapshot */
     size_t     retained_shapes;    /* immutable shapes pinned by this snapshot */
     uint64_t   psi_count;

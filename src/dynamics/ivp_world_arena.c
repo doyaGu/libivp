@@ -1,4 +1,4 @@
-/* ivp_world_arena.c -- Relocatable world arena & canonical 4 KiB atomic CoW
+/* ivp_world_arena.c -- Relocatable world arena & 4 KiB atomic CoW
  * snapshot engine.
  *
  * Portable across macOS, Linux, Windows, and Emscripten/WASM, independent of
@@ -49,10 +49,6 @@
 #endif
 #ifdef IVP_WORLD_ASAN
 #include <sanitizer/asan_interface.h>
-/* Captures read whole pages, freed and padding bytes included. */
-#define ARENA_RAW_READ __attribute__((no_sanitize("address")))
-#else
-#define ARENA_RAW_READ
 #endif
 
 #if defined(__aarch64__) && UINTPTR_MAX == UINT64_MAX && !defined(IVP_WORLD_ASAN)
@@ -73,7 +69,7 @@
 #endif
 
 #define WORLD_IMAGE_MAGIC       UINT64_C(0x495650574F524C44) /* "IVPWORLD" */
-#define WORLD_IMAGE_VERSION     2u
+#define WORLD_IMAGE_VERSION     3u
 
 /* Relocation window (64-bit only, see the file comment). */
 #define RELOC_WINDOW_H_FIRST    0x4000u
@@ -191,7 +187,7 @@ static inline unsigned arena_ctz64(uint64_t x)
 /* ── ASan-safe raw arena byte copy ──────────────────────────────────────── */
 
 #ifdef IVP_WORLD_ASAN
-ARENA_RAW_READ
+__attribute__((no_sanitize("address")))
 static void arena_copy_out(unsigned char *dst, const unsigned char *src, size_t size)
 {
     const volatile unsigned char *from = src;
@@ -575,20 +571,7 @@ size_t ivp_world_arena_header_size(void)
     return arena_header_bytes();
 }
 
-/* ── Canonical 4 KiB block-level atomic CoW capture & restore ───────────── */
-
-static bool offset_in_no_reloc(size_t byte_off,
-                               const ivp_no_reloc_span_t *spans,
-                               size_t count)
-{
-    const size_t word_end = byte_off + sizeof(uintptr_t);
-    for (size_t i = 0; i < count; ++i) {
-        if (byte_off < spans[i].end && word_end > spans[i].start) {
-            return true;
-        }
-    }
-    return false;
-}
+/* ── Relocatable 4 KiB block-level atomic CoW capture & restore ───────────── */
 
 static bool page_overlaps_no_reloc(size_t page_off, size_t page_end,
                                    const ivp_no_reloc_span_t *spans,
@@ -602,117 +585,172 @@ static bool page_overlaps_no_reloc(size_t page_off, size_t page_end,
     return false;
 }
 
-/* Whether canonicalizing the full live page at raw would give exactly the
- * parent page, data and relocation mask, for a page no no-reloc span
- * overlaps.  One read of each, no copy: most pages of a capture are
- * unchanged, and this is what they cost. */
-ARENA_RAW_READ
-static bool arena_page_matches(const unsigned char *raw,
-                               const ivp_cow_page_t *parent,
-                               uintptr_t rel_base, uintptr_t rel_span,
-                               uintptr_t base_u)
+_Static_assert(IVP_COW_WORDS_PER_PAGE % 64u == 0u, "only scan full mask blocks");
+
+/* A page retains the bytes at its own base. A child may share pages from
+ * several worlds, so the image's source_base cannot supply this delta. */
+static void arena_copy_rebased(unsigned char *dst, const ivp_cow_page_t *page,
+                               size_t chunk, uintptr_t base)
 {
-    enum { WORDS = IVP_COW_PAGE_SIZE / sizeof(uintptr_t) };
-    for (size_t blk = 0; blk < IVP_COW_MASK_WORDS; ++blk) {
-        uint64_t bits = 0u;
-        uintptr_t diff = 0u;
-        for (size_t i = 0; i < 64u && blk * 64u + i < WORDS; ++i) {
-            const size_t w = blk * 64u + i;
-            uintptr_t val, want;
-            memcpy(&val, raw + w * sizeof(uintptr_t), sizeof(val));
-            memcpy(&want, parent->data + w * sizeof(uintptr_t), sizeof(want));
-            const uintptr_t is_ptr = (uintptr_t)((val - rel_base) <= rel_span);
-            bits |= (uint64_t)is_ptr << i;
-            diff |= (val - (base_u & (0u - is_ptr))) ^ want;
+    memcpy(dst, page->data, chunk);
+    const uintptr_t delta = base - page->base;
+    if (delta == 0u) return;
+    for (size_t mw = 0; mw < IVP_COW_MASK_WORDS; ++mw) {
+        uint64_t bits = page->reloc_mask[mw];
+        while (bits != 0u) {
+            const unsigned bit = arena_ctz64(bits);
+            bits &= bits - 1u;
+            const size_t off = (mw * 64u + bit) * sizeof(uintptr_t);
+            if (off + sizeof(uintptr_t) > chunk) continue;
+            uintptr_t value;
+            memcpy(&value, dst + off, sizeof(value));
+            value += delta;
+            memcpy(dst + off, &value, sizeof(value));
         }
-        if (diff != 0u || bits != parent->reloc_mask[blk]) return false;
     }
-    return true;
 }
 
-static void arena_canonicalize_page(const ivp_world_arena_t *arena,
-                                    size_t page_idx,
-                                    size_t used,
-                                    size_t hdr_size,
-                                    const ivp_no_reloc_span_t *no_reloc,
-                                    size_t no_reloc_count,
-                                    unsigned char canon[IVP_COW_PAGE_SIZE],
-                                    uint64_t mask[IVP_COW_MASK_WORDS])
+/* Classify a block of 64 words. For an unfiltered cross-world comparison,
+ * also translate live pointers to the parent base in registers. Compare
+ * the mask separately because a translated pointer can look like data. */
+static inline bool arena_scan_block(const unsigned char *src, uintptr_t lo, uintptr_t span,
+                                    const unsigned char *want, uintptr_t delta, uint64_t *mask)
 {
-    const uintptr_t base_u = (uintptr_t)arena->base;
-    const size_t page_off = page_idx * IVP_COW_PAGE_SIZE;
-    const size_t rem = used - page_off;
-    const size_t chunk = rem < IVP_COW_PAGE_SIZE ? rem : IVP_COW_PAGE_SIZE;
-
-    arena_copy_out(canon, arena->base + page_off, chunk);
-    if (chunk < IVP_COW_PAGE_SIZE) {
-        memset(canon + chunk, 0, IVP_COW_PAGE_SIZE - chunk);
-    }
-    memset(mask, 0, IVP_COW_MASK_WORDS * sizeof(uint64_t));
-
-    const bool page_has_no_reloc =
-        page_overlaps_no_reloc(page_off, page_off + chunk, no_reloc, no_reloc_count);
-
-    const size_t word_count = chunk / sizeof(uintptr_t);
-    const uintptr_t rel_span = (uintptr_t)(used - hdr_size);
-    const uintptr_t rel_base = base_u + (uintptr_t)hdr_size;
-    if (!page_has_no_reloc) {
-        size_t w = 0u;
 #ifdef IVP_WORLD_USE_NEON
-        const uint64x2_t v_rbase = vdupq_n_u64((uint64_t)rel_base);
-        const uint64x2_t v_rspan = vdupq_n_u64((uint64_t)rel_span);
-        const uint64x2_t v_base = vdupq_n_u64((uint64_t)base_u);
-        for (; w + 4u <= word_count; w += 4u) {
-            uint64_t *wp = (uint64_t *)(void *)(canon + w * 8u);
-            uint64x2_t v0 = vld1q_u64(wp);
-            uint64x2_t v1 = vld1q_u64(wp + 2u);
-            uint64x2_t m0 = vcleq_u64(vsubq_u64(v0, v_rbase), v_rspan);
-            uint64x2_t m1 = vcleq_u64(vsubq_u64(v1, v_rbase), v_rspan);
-            uint64x2_t any = vorrq_u64(m0, m1);
-            if ((vgetq_lane_u64(any, 0) | vgetq_lane_u64(any, 1)) == 0u) {
-                continue;
-            }
-            uint64_t h0 = vgetq_lane_u64(m0, 0);
-            uint64_t h1 = vgetq_lane_u64(m0, 1);
-            uint64_t h2 = vgetq_lane_u64(m1, 0);
-            uint64_t h3 = vgetq_lane_u64(m1, 1);
-            if (h0 | h1) {
-                vst1q_u64(wp, vbslq_u64(m0, vsubq_u64(v0, v_base), v0));
-                if (h0) mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
-                if (h1) mask[(w + 1u) >> 6u] |= (UINT64_C(1) << ((w + 1u) & 63u));
-            }
-            if (h2 | h3) {
-                vst1q_u64(wp + 2u, vbslq_u64(m1, vsubq_u64(v1, v_base), v1));
-                if (h2) mask[(w + 2u) >> 6u] |= (UINT64_C(1) << ((w + 2u) & 63u));
-                if (h3) mask[(w + 3u) >> 6u] |= (UINT64_C(1) << ((w + 3u) & 63u));
-            }
-        }
-#endif
-        for (; w < word_count; ++w) {
-            const size_t w_off = w * sizeof(uintptr_t);
-            uintptr_t val;
-            memcpy(&val, canon + w_off, sizeof(val));
-            if ((val - rel_base) <= rel_span) {
-                uintptr_t rel = val - base_u;
-                memcpy(canon + w_off, &rel, sizeof(rel));
-                mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
-            }
-        }
-    } else {
-        for (size_t w = 0; w < word_count; ++w) {
-            const size_t w_off = w * sizeof(uintptr_t);
-            if (offset_in_no_reloc(page_off + w_off, no_reloc, no_reloc_count)) {
-                continue;
-            }
-            uintptr_t val;
-            memcpy(&val, canon + w_off, sizeof(val));
-            if ((val - rel_base) <= rel_span) {
-                uintptr_t rel = val - base_u;
-                memcpy(canon + w_off, &rel, sizeof(rel));
-                mask[w >> 6u] |= (UINT64_C(1) << (w & 63u));
-            }
+    uint64x2_t bits = vdupq_n_u64(0u);
+    uint64x2_t diff = vdupq_n_u64(0u);
+    uint64x2_t weight = {1u, 2u};
+    for (size_t i = 0; i < 64u; i += 2u) {
+        uint64x2_t val;
+        memcpy(&val, src + i * sizeof(uintptr_t), sizeof(val));
+        const uint64x2_t hit = vcleq_u64(vsubq_u64(val, vdupq_n_u64(lo)), vdupq_n_u64(span));
+        bits = vorrq_u64(bits, vandq_u64(weight, hit));
+        weight = vshlq_n_u64(weight, 2);
+        if (want) {
+            uint64x2_t expected;
+            memcpy(&expected, want + i * sizeof(uintptr_t), sizeof(expected));
+            val = vaddq_u64(val, vandq_u64(hit, vdupq_n_u64(delta)));
+            diff = vorrq_u64(diff, veorq_u64(val, expected));
         }
     }
+    *mask = vaddvq_u64(bits);
+    return (vgetq_lane_u64(diff, 0) | vgetq_lane_u64(diff, 1)) == 0u;
+#else
+    uint64_t bits = 0u;
+    uintptr_t diff = 0u;
+    for (size_t i = 0; i < 64u; ++i) {
+        uintptr_t val;
+        memcpy(&val, src + i * sizeof(uintptr_t), sizeof(val));
+        const uintptr_t hit = (uintptr_t)((val - lo) <= span);
+        bits |= (uint64_t)hit << i;
+        if (want) {
+            uintptr_t expected;
+            memcpy(&expected, want + i * sizeof(uintptr_t), sizeof(expected));
+            diff |= (val + (delta & (0u - hit))) ^ expected;
+        }
+    }
+    *mask = bits;
+    return diff == 0u;
+#endif
+}
+
+/* The inclusive upper bound includes one-past-the-end pointers. */
+static void arena_page_mask(const unsigned char *data, uintptr_t base, size_t used,
+                            size_t page_off, const ivp_no_reloc_span_t *spans,
+                            size_t count, uint64_t mask[IVP_COW_MASK_WORDS])
+{
+    const uintptr_t lo = base + arena_header_bytes();
+    const uintptr_t span = used - arena_header_bytes();
+    for (size_t blk = 0; blk < IVP_COW_MASK_WORDS; ++blk) {
+        const unsigned char *src = data + blk * 64u * sizeof(uintptr_t);
+        arena_scan_block(src, lo, span, NULL, 0u, &mask[blk]);
+    }
+
+    /* Exclude every word touched by a client id or event, even if the
+     * span crosses a page boundary or covers only part of that word. */
+    const size_t end = page_off + IVP_COW_PAGE_SIZE;
+    for (size_t s = 0; s < count; ++s) {
+        if (spans[s].start >= end || spans[s].end <= page_off) continue;
+        const size_t first = spans[s].start > page_off ? spans[s].start - page_off : 0u;
+        const size_t last = spans[s].end < end ? spans[s].end - page_off : IVP_COW_PAGE_SIZE;
+        const size_t a = first / sizeof(uintptr_t);
+        const size_t b = (last - 1u) / sizeof(uintptr_t);
+        for (size_t k = a / 64u; k <= b / 64u; ++k) {
+            const uint64_t left = k == a / 64u ? UINT64_MAX << (a % 64u) : UINT64_MAX;
+            const uint64_t right = k == b / 64u ? UINT64_MAX >> (63u - b % 64u) : UINT64_MAX;
+            mask[k] &= ~(left & right);
+        }
+    }
+}
+
+/* Never compare beyond top. Under ASan the live page can also contain
+ * poisoned bytes, so do all comparisons on the unpoisoned copy. */
+static const unsigned char *arena_read_page(const ivp_world_arena_t *arena,
+                                             size_t off, size_t used,
+                                             unsigned char scratch[IVP_COW_PAGE_SIZE])
+{
+    const size_t rem = used - off;
+#ifndef IVP_WORLD_ASAN
+    if (rem >= IVP_COW_PAGE_SIZE) return arena->base + off;
+#endif
+    const size_t chunk = rem < IVP_COW_PAGE_SIZE ? rem : IVP_COW_PAGE_SIZE;
+    arena_copy_out(scratch, arena->base + off, chunk);
+    memset(scratch + chunk, 0, IVP_COW_PAGE_SIZE - chunk);
+    return scratch;
+}
+
+/* Reduce differences in 256-byte groups so a changed page can exit early. */
+static bool arena_bytes_equal(const unsigned char *a, const unsigned char *b)
+{
+#ifdef IVP_WORLD_USE_NEON
+    for (size_t off = 0; off < IVP_COW_PAGE_SIZE; off += 256u) {
+        uint8x16_t diff = vdupq_n_u8(0u);
+        for (size_t i = 0; i < 256u; i += 16u) {
+            diff = vorrq_u8(diff, veorq_u8(vld1q_u8(a + off + i), vld1q_u8(b + off + i)));
+        }
+        if (vmaxvq_u8(diff)) return false;
+    }
+    return true;
+#else
+    return memcmp(a, b, IVP_COW_PAGE_SIZE) == 0;
+#endif
+}
+
+static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *page,
+                               uintptr_t base, size_t used, size_t page_off,
+                               const ivp_no_reloc_span_t *spans, size_t count)
+{
+    const bool filtered =
+        page_overlaps_no_reloc(page_off, page_off + IVP_COW_PAGE_SIZE, spans, count);
+    if (page->base != base && !filtered) {
+        const uintptr_t lo = base + arena_header_bytes();
+        const uintptr_t span = used - arena_header_bytes();
+        for (size_t blk = 0; blk < IVP_COW_MASK_WORDS; ++blk) {
+            const size_t off = blk * 64u * sizeof(uintptr_t);
+            uint64_t bits;
+            if (!arena_scan_block(raw + off, lo, span, page->data + off,
+                                  page->base - base, &bits) ||
+                bits != page->reloc_mask[blk]) return false;
+        }
+        return true;
+    }
+
+    const unsigned char *want = page->data;
+    _Alignas(64) unsigned char rebased[IVP_COW_PAGE_SIZE];
+    if (page->base != base) {
+        arena_copy_rebased(rebased, page, IVP_COW_PAGE_SIZE, base);
+        want = rebased;
+    }
+    if (!arena_bytes_equal(raw, want)) return false;
+
+    /* Equal bytes imply equal masks only under the same pointer test.
+     * Growth can turn an ordinary word into a pointer at the same base. */
+    if (page->base == base && page->unfiltered_used == used && !filtered) {
+        return true;
+    }
+    uint64_t mask[IVP_COW_MASK_WORDS];
+    arena_page_mask(raw, base, used, page_off, spans, count, mask);
+    return memcmp(mask, page->reloc_mask, sizeof(mask)) == 0;
 }
 
 ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
@@ -736,41 +774,21 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
     ivp_cow_page_t **pages = (ivp_cow_page_t **)ivp_alloc(
         host, page_count * sizeof(*pages));
     if (!pages) return IVP_ERR_OUT_OF_MEMORY;
-    memset(pages, 0, page_count * sizeof(*pages));
 
     const uintptr_t base_u = (uintptr_t)arena->base;
     size_t shared = 0u;
     size_t unique_bytes = 0u;
 
-    _Alignas(64) unsigned char canon[IVP_COW_PAGE_SIZE];
-    uint64_t mask[IVP_COW_MASK_WORDS];
-
-    const uintptr_t rel_span = (uintptr_t)(used - hdr_size);
-    const uintptr_t rel_base = base_u + (uintptr_t)hdr_size;
+    _Alignas(64) unsigned char scratch[IVP_COW_PAGE_SIZE];
     for (size_t p = 0; p < page_count; ++p) {
-        const size_t page_off = p * IVP_COW_PAGE_SIZE;
+        const size_t off = p * IVP_COW_PAGE_SIZE;
+        const unsigned char *raw = arena_read_page(arena, off, used, scratch);
         ivp_cow_page_t *pp = (parent && p < parent->page_count) ? parent->pages[p] : NULL;
-        if (pp && used - page_off >= IVP_COW_PAGE_SIZE &&
-            !page_overlaps_no_reloc(page_off, page_off + IVP_COW_PAGE_SIZE,
-                                    no_reloc, no_reloc_count) &&
-            arena_page_matches(arena->base + page_off, pp, rel_base, rel_span, base_u)) {
+        if (pp && arena_page_matches(raw, pp, base_u, used, off, no_reloc, no_reloc_count)) {
             cow_page_retain(pp);
             pages[p] = pp;
             shared++;
             continue;
-        }
-
-        arena_canonicalize_page(arena, p, used, hdr_size,
-                                no_reloc, no_reloc_count, canon, mask);
-
-        if (pp) {
-            if (memcmp(pp->reloc_mask, mask, sizeof(mask)) == 0 &&
-                memcmp(pp->data, canon, IVP_COW_PAGE_SIZE) == 0) {
-                cow_page_retain(pp);
-                pages[p] = pp;
-                shared++;
-                continue;
-            }
         }
 
         ivp_cow_page_t *fresh = cow_page_alloc();
@@ -782,8 +800,13 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
             return IVP_ERR_OUT_OF_MEMORY;
         }
         atomic_init(&fresh->refcount, 1u);
-        memcpy(fresh->reloc_mask, mask, sizeof(mask));
-        memcpy(fresh->data, canon, IVP_COW_PAGE_SIZE);
+        fresh->base = base_u;
+        fresh->unfiltered_used =
+            page_overlaps_no_reloc(off, off + IVP_COW_PAGE_SIZE, no_reloc, no_reloc_count)
+            ? 0u : used;
+        memcpy(fresh->data, raw, IVP_COW_PAGE_SIZE);
+        arena_page_mask(fresh->data, base_u, used, off, no_reloc, no_reloc_count,
+                        fresh->reloc_mask);
         pages[p] = fresh;
         unique_bytes += IVP_COW_PAGE_SIZE;
     }
@@ -866,14 +889,12 @@ bool ivp_world_arena_matches(const ivp_world_arena_t *arena,
         return false;
     }
 
-    _Alignas(64) unsigned char canon[IVP_COW_PAGE_SIZE];
-    uint64_t mask[IVP_COW_MASK_WORDS];
+    _Alignas(64) unsigned char scratch[IVP_COW_PAGE_SIZE];
     for (size_t p = 0; p < image->page_count; ++p) {
-        arena_canonicalize_page(arena, p, used, hdr_size,
-                                no_reloc, no_reloc_count, canon, mask);
-        const ivp_cow_page_t *page = image->pages[p];
-        if (memcmp(page->reloc_mask, mask, sizeof(mask)) != 0 ||
-            memcmp(page->data, canon, IVP_COW_PAGE_SIZE) != 0) {
+        const size_t off = p * IVP_COW_PAGE_SIZE;
+        const unsigned char *raw = arena_read_page(arena, off, used, scratch);
+        if (!arena_page_matches(raw, image->pages[p], (uintptr_t)arena->base,
+                                used, off, no_reloc, no_reloc_count)) {
             return false;
         }
     }
@@ -902,21 +923,7 @@ ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
         const size_t chunk = rem < IVP_COW_PAGE_SIZE ? rem : IVP_COW_PAGE_SIZE;
         unsigned char *dst = arena->base + page_off;
 
-        memcpy(dst, page->data, chunk);
-
-        for (size_t mw = 0; mw < IVP_COW_MASK_WORDS; ++mw) {
-            uint64_t bits = page->reloc_mask[mw];
-            while (bits != 0u) {
-                unsigned bit = arena_ctz64(bits);
-                bits &= bits - 1u;
-                size_t w_off = (mw * 64u + bit) * sizeof(uintptr_t);
-                if (w_off + sizeof(uintptr_t) > chunk) continue;
-                uintptr_t off;
-                memcpy(&off, dst + w_off, sizeof(off));
-                uintptr_t ptr = base_dst + off;
-                memcpy(dst + w_off, &ptr, sizeof(ptr));
-            }
-        }
+        arena_copy_rebased(dst, page, chunk, base_dst);
     }
 
     return IVP_OK;

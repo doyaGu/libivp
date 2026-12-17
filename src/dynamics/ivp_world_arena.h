@@ -1,4 +1,4 @@
-/* ivp_world_arena.h -- Relocatable world arena & canonical 4 KiB atomic CoW
+/* ivp_world_arena.h -- Relocatable world arena & 4 KiB atomic CoW
  * snapshot engine.
  */
 #ifndef IVP_WORLD_ARENA_H
@@ -26,6 +26,8 @@ typedef struct ivp_no_reloc_span {
 
 typedef struct ivp_cow_page {
     _Alignas(64) atomic_uint_fast32_t refcount;
+    uintptr_t base;         /* address at which data was copied */
+    size_t unfiltered_used; /* arena size at capture, or 0 for a filtered page */
     _Alignas(64) uint64_t reloc_mask[IVP_COW_MASK_WORDS];
     _Alignas(64) unsigned char data[IVP_COW_PAGE_SIZE];
 } ivp_cow_page_t;
@@ -79,9 +81,9 @@ size_t         ivp_world_arena_used(const ivp_world_arena_t *arena);
 size_t         ivp_world_arena_failures(const ivp_world_arena_t *arena);
 size_t         ivp_world_arena_header_size(void);
 
-/* Capture canonical 4 KiB CoW pages from arena.  If parent != NULL, pages with
- * identical canonical bytes and relocation mask are shared atomically without
- * allocation or copy. */
+/* Capture relocatable 4 KiB CoW pages from arena.  If parent != NULL, pages with
+ * identical bytes after rebasing and identical relocation masks are shared
+ * without allocating new pages. */
 ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
                                      const ivp_world_image_t *parent,
                                      const ivp_no_reloc_span_t *no_reloc,
@@ -107,7 +109,7 @@ bool         ivp_world_arena_matches(const ivp_world_arena_t *arena,
                                      const ivp_no_reloc_span_t *no_reloc,
                                      size_t no_reloc_count);
 
-/* Restore canonical CoW image into arena (any VA / any thread).
+/* Restore relocatable CoW image into arena (any VA / any thread).
  * Validates and commits memory before modifying any live bytes. */
 ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
                                      const ivp_world_image_t *image);

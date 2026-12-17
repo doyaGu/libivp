@@ -922,6 +922,105 @@ IVP_TEST(relocation_window_and_cross_base_guard)
     ivp_world_arena_destroy(a2);
 }
 
+IVP_TEST(unchanged_bytes_can_change_relocation_mask)
+{
+    ivp_result_t res;
+    ivp_world_arena_t *a = ivp_world_arena_create(0u, &res);
+    IVP_ASSERT_NOT_NULL(a);
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(a, NULL);
+    void *mem = ivp_alloc(ivp_world_global_allocator(), 2u * IVP_COW_PAGE_SIZE);
+    ivp_world_arena_tls_leave(scope);
+    IVP_ASSERT_NOT_NULL(mem);
+    unsigned char *base = ivp_world_arena_base(a);
+    uintptr_t *words = (uintptr_t *)(void *)(base + IVP_COW_PAGE_SIZE);
+    const size_t top = ivp_world_arena_used(a);
+    words[0] = (uintptr_t)base + top;
+    words[63] = (uintptr_t)base + top + 16u;
+    words[64] = words[0];
+    words[IVP_COW_WORDS_PER_PAGE - 1u] = words[0];
+
+    ivp_world_image_t small, large, filtered;
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a, NULL, NULL, 0u, &small), IVP_OK);
+    IVP_ASSERT_EQ(small.pages[1]->reloc_mask[0], UINT64_C(1));
+    scope = ivp_world_arena_tls_enter(a, NULL);
+    mem = ivp_alloc(ivp_world_global_allocator(), 16u);
+    ivp_world_arena_tls_leave(scope);
+    IVP_ASSERT_NOT_NULL(mem);
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a, &small, NULL, 0u, &large), IVP_OK);
+    IVP_ASSERT_NE(large.pages[1], small.pages[1]);
+    IVP_ASSERT_EQ(large.pages[1]->reloc_mask[0], UINT64_C(1) | (UINT64_C(1) << 63));
+    IVP_ASSERT_EQ(large.pages[1]->reloc_mask[1], UINT64_C(1));
+
+    /* Partial words at a mask boundary and a span across two pages. */
+    const size_t boundary = IVP_COW_PAGE_SIZE + 64u * sizeof(uintptr_t);
+    const ivp_no_reloc_span_t spans[] = {
+        {boundary - 1u, boundary + 1u},
+        {2u * IVP_COW_PAGE_SIZE - 1u, 2u * IVP_COW_PAGE_SIZE + 1u}
+    };
+    IVP_ASSERT_FALSE(ivp_world_arena_matches(a, &large, spans, 2u));
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a, &large, spans, 2u, &filtered), IVP_OK);
+    IVP_ASSERT_NE(filtered.pages[1], large.pages[1]);
+    IVP_ASSERT_EQ(filtered.pages[1]->reloc_mask[0], UINT64_C(1));
+    for (size_t i = 1; i < IVP_COW_MASK_WORDS; ++i) {
+        IVP_ASSERT_EQ(filtered.pages[1]->reloc_mask[i], UINT64_C(0));
+    }
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &filtered, spans, 2u));
+    IVP_ASSERT_FALSE(ivp_world_arena_matches(a, &filtered, NULL, 0u));
+    ivp_world_image_destroy(&filtered);
+    ivp_world_image_destroy(&large);
+    ivp_world_image_destroy(&small);
+    ivp_world_arena_destroy(a);
+}
+
+IVP_TEST(shared_pages_from_different_worlds)
+{
+    ivp_result_t res;
+    ivp_world_arena_t *a = ivp_world_arena_create(0u, &res);
+    ivp_world_arena_t *b = ivp_world_arena_create(0u, &res);
+    IVP_ASSERT_TRUE(a && b);
+    if (!ivp_world_arena_cross_base_safe(a) || !ivp_world_arena_cross_base_safe(b)) {
+        ivp_world_arena_destroy(b);
+        ivp_world_arena_destroy(a);
+        return;
+    }
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(a, NULL);
+    void *mem = ivp_alloc(ivp_world_global_allocator(), 3u * IVP_COW_PAGE_SIZE);
+    ivp_world_arena_tls_leave(scope);
+    IVP_ASSERT_NOT_NULL(mem);
+    const uintptr_t ba = (uintptr_t)ivp_world_arena_base(a);
+    const uintptr_t bb = (uintptr_t)ivp_world_arena_base(b);
+    const size_t p = IVP_COW_PAGE_SIZE;
+    uintptr_t *first = (uintptr_t *)(ba + p);
+    uintptr_t *second = (uintptr_t *)(ba + 2u * p);
+    first[0] = ba + 2u * p;
+    second[0] = ba + p;
+    second[1] = ba + 2u * p; /* client data that looks exactly like a pointer */
+    const ivp_no_reloc_span_t skip = {2u * p + sizeof(uintptr_t), 2u * p + 2u * sizeof(uintptr_t)};
+    ivp_world_image_t root, child;
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a, NULL, &skip, 1u, &root), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_arena_restore(b, &root), IVP_OK);
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(b, &root, &skip, 1u));
+    uintptr_t *changed = (uintptr_t *)(bb + 2u * p);
+    IVP_ASSERT_EQ(changed[0], bb + p);
+    IVP_ASSERT_EQ(changed[1], second[1]);
+    changed[0] += sizeof(uintptr_t);
+    IVP_ASSERT_FALSE(ivp_world_arena_matches(b, &root, &skip, 1u));
+    IVP_ASSERT_EQ(ivp_world_arena_capture(b, &root, &skip, 1u, &child), IVP_OK);
+    IVP_ASSERT_EQ(child.shared_pages, child.page_count - 1u);
+    IVP_ASSERT_EQ(child.pages[1], root.pages[1]);
+    IVP_ASSERT_NE(child.pages[2], root.pages[2]);
+    ivp_world_image_destroy(&root);
+    ivp_world_arena_destroy(b);
+    first[0] = 0u;
+    IVP_ASSERT_EQ(ivp_world_arena_restore(a, &child), IVP_OK);
+    IVP_ASSERT_EQ(first[0], ba + 2u * p);
+    IVP_ASSERT_EQ(second[0], ba + p + sizeof(uintptr_t));
+    IVP_ASSERT_EQ(second[1], ba + 2u * p);
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &child, &skip, 1u));
+    ivp_world_image_destroy(&child);
+    ivp_world_arena_destroy(a);
+}
+
 /* ── Test 8: Bit-exact parity with raw IVP (physics_ivp.c patterns) ─────── */
 
 typedef struct ref_body_rec {
@@ -2041,6 +2140,8 @@ IVP_TEST(step_reports_a_full_arena)
 int main(void)
 {
     IVP_REGISTER(relocation_window_and_cross_base_guard);
+    IVP_REGISTER(unchanged_bytes_can_change_relocation_mask);
+    IVP_REGISTER(shared_pages_from_different_worlds);
     IVP_REGISTER(shapes_handles_and_adversarial_client_ids);
     IVP_REGISTER(owned_events_and_awake_tracking);
     IVP_REGISTER(sibling_restores_and_rejected_snapshots);
