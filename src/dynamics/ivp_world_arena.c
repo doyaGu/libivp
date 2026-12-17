@@ -607,20 +607,44 @@ enum { PATCH_GROUPS = IVP_COW_PAGE_SIZE / 512u, PATCH_HEADER = PATCH_GROUPS * 8u
 
 #ifdef IVP_COMPACT_WORLD_PAGES
 static size_t pack_words(unsigned char *packed, const unsigned char *raw,
-                         const ivp_cow_page_t *basis)
+                         const ivp_cow_page_t *basis, uintptr_t lo, uintptr_t span,
+                         uint64_t *reloc)
 {
     size_t cursor = PATCH_HEADER;
     for (size_t g = 0; g < PATCH_GROUPS; ++g) {
+        const size_t at = g * 512u;
         uint64_t mask = 0;
-        for (unsigned bit = 0; bit < 64u; ++bit) {
-            const size_t off = g * 512u + bit * 8u;
-            uint64_t word, previous = 0;
-            memcpy(&word, raw + off, 8u);
-            if (basis) memcpy(&previous, basis->data + off, 8u);
-            if (word == previous) continue;
+#ifdef IVP_WORLD_USE_NEON
+        /* Reuse each pair of loads for both the sparse payload and
+         * pointer classification. Never reuse a partial mask on overflow. */
+        uint64x2_t addresses = vdupq_n_u64(0);
+        uint64x2_t bits = vdupq_n_u64(0);
+        uint64x2_t weight = {1, 2};
+        for (unsigned i = 0; i < 64u; i += 2u) {
+            uint64x2_t a, b = vdupq_n_u64(0);
+            memcpy(&a, raw + at + i * 8u, sizeof(a));
+            if (basis) memcpy(&b, basis->data + at + i * 8u, sizeof(b));
+            const uint64x2_t hit = vcleq_u64(vsubq_u64(a, vdupq_n_u64(lo)), vdupq_n_u64(span));
+            addresses = vorrq_u64(addresses, vandq_u64(weight, hit));
+            bits = vorrq_u64(bits, vbicq_u64(weight, vceqq_u64(a, b)));
+            weight = vshlq_n_u64(weight, 2);
+        }
+        mask = vaddvq_u64(bits);
+        reloc[g] = vaddvq_u64(addresses);
+#else
+        (void)lo;
+        (void)span;
+        (void)reloc;
+        for (unsigned i = 0; i < 64u; ++i) {
+            uint64_t a, b = 0;
+            memcpy(&a, raw + at + i * 8u, 8u);
+            if (basis) memcpy(&b, basis->data + at + i * 8u, 8u);
+            if (a != b) mask |= UINT64_C(1) << i;
+        }
+#endif
+        for (uint64_t pending = mask; pending; pending &= pending - 1u) {
             if (cursor >= IVP_COW_PAGE_SIZE - 8u) return IVP_COW_PAGE_SIZE;
-            mask |= UINT64_C(1) << bit;
-            memcpy(packed + cursor, &word, 8u);
+            memcpy(packed + cursor, raw + at + arena_ctz64(pending) * 8u, 8u);
             cursor += 8u;
         }
         memcpy(packed + g * 8u, &mask, 8u);
@@ -936,6 +960,8 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
         const unsigned char *payload = raw;
         size_t stored = IVP_COW_PAGE_SIZE;
         bool compressed = false;
+        uint64_t reloc[IVP_COW_MASK_WORDS];
+        bool classified = false;
 #ifdef IVP_COMPACT_WORLD_PAGES
         /* The first page stays flat for preflight watermark validation. */
         _Alignas(64) unsigned char packed[IVP_COW_PAGE_SIZE];
@@ -945,7 +971,10 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
         if (compact && p && parent) {
             if (pp && pp->base == base_u)
                 basis = pp->stored == IVP_COW_PAGE_SIZE ? pp : pp->basis;
-            stored = pack_words(packed, raw, basis);
+            stored = pack_words(packed, raw, basis, base_u + hdr_size, used - hdr_size, reloc);
+#ifdef IVP_WORLD_USE_NEON
+            classified = stored < IVP_COW_PAGE_SIZE;
+#endif
             if (stored < IVP_COW_PAGE_SIZE) payload = packed;
             else basis = NULL;
 #ifdef IVP_WORLD_LZ4
@@ -987,8 +1016,11 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
             page_overlaps_no_reloc(off, off + IVP_COW_PAGE_SIZE, no_reloc, no_reloc_count)
             ? 0u : used;
         memcpy(fresh->data, payload, stored);
-        arena_page_mask(raw, base_u, used, off, no_reloc, no_reloc_count,
-                        fresh->reloc_mask);
+        if (classified && fresh->unfiltered_used)
+            memcpy(fresh->reloc_mask, reloc, sizeof(reloc));
+        else
+            arena_page_mask(raw, base_u, used, off, no_reloc, no_reloc_count,
+                            fresh->reloc_mask);
         pages[p] = fresh;
         unique_bytes += stored;
     }
