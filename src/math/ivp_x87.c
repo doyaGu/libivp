@@ -3,106 +3,48 @@
  * Each function evaluates its expression the way the reference's x87 code
  * does: 80-bit registers rounded to the control word's precision, and
  * rounding to float or double only where the reference stores to memory.
- * The arithmetic runs on the ivp_ext80 soft-float (ivp_x87_fp.h). With
+ * The arithmetic runs on libx87 (<libx87/x87.h>). With
  * IVP_X87_ARITHMETIC == IVP_X87_SOFT most functions first try a certified
- * hardware double-double path (ivp_x87_cert.h), which returns the soft-float
+ * hardware double-double path (<libx87/cert.h>), which returns the soft-float
  * result bit for bit or declines, and fall back to the soft-float otherwise.
  */
 #include "math/ivp_x87.h"
-#include "math/ivp_x87_fp.h"
+#include <libx87/x87.h>
 
 #include <ivp/base/ivp_assert.h>
 #include <ivp/math/ivp_fast_math.h>
-#include <fenv.h>
 #include <math.h>
 #include <stdbool.h>
 #include <string.h>
 
 #if IVP_X87_ARITHMETIC == IVP_X87_SOFT
-#include "math/ivp_x87_cert.h"
+#include <libx87/cert.h>
 #define IVP_X87_CERT_FAST 1
 #else
 #define IVP_X87_CERT_FAST 0
 #endif
 
+typedef x87_float80_t x87_t;
+typedef x87_ctx_t x87_fp_t;
+
 /* ── Control word ───────────────────────────────────────────────────────── */
-
-/* The control word the soft-float follows: 64-bit precision, exceptions
- * masked, and the rounding mode of the floating-point environment. */
-static uint16_t ivp_x87_soft_control_word(void)
-{
-    unsigned rounding = 0;
-    switch (fegetround())
-    {
-#ifdef FE_DOWNWARD
-        case FE_DOWNWARD: rounding = 1; break;
-#endif
-#ifdef FE_UPWARD
-        case FE_UPWARD: rounding = 2; break;
-#endif
-#ifdef FE_TOWARDZERO
-        case FE_TOWARDZERO: rounding = 3; break;
-#endif
-        default: break;
-    }
-    return (uint16_t)((rounding << 10) | 0x037f);
-}
-
-static uint16_t ivp_x87_native_control_word(void)
-{
-#if defined(_MSC_VER) && defined(_M_IX86)
-    uint16_t control;
-    __asm fnstcw control
-    return control;
-#elif defined(__i386__)
-    uint16_t word;
-    __asm__ __volatile__("fnstcw %0" : "=m"(word));
-    return word;
-#else
-    return ivp_x87_soft_control_word();
-#endif
-}
-
-static void ivp_x87_set_precision(uint16_t word, uint16_t precision)
-{
-    if ((word & 0x0300) == precision)
-        return;
-#if defined(_MSC_VER) && defined(_M_IX86)
-    const uint16_t selected = (uint16_t)((word & 0xfcff) | precision);
-    __asm fldcw selected
-#elif defined(__i386__)
-    const uint16_t selected = (uint16_t)((word & 0xfcff) | precision);
-    __asm__ __volatile__("fldcw %0" : : "m"(selected));
-#endif
-}
 
 uint16_t ivp_x87_enter_step(void)
 {
-    const uint16_t word = ivp_x87_native_control_word();
-    ivp_x87_set_precision(word, 0x0300);
-    return word & 0x0300;
+    return x87_hw_enter_extended();
 }
 
 void ivp_x87_leave_step(uint16_t saved_precision)
 {
-    ivp_x87_set_precision(ivp_x87_native_control_word(), saved_precision);
-}
-
-/* Precision and rounding of an x87 control word. */
-static inline x87_fp_t ivp_x87_fp_from_control(uint16_t control)
-{
-    const unsigned bits = control & 0x0300u;
-    const ivp_ext80_prec_t precision = bits == 0 ? IVP_EXT80_PREC_24
-                                     : bits == 0x0200 ? IVP_EXT80_PREC_53 : IVP_EXT80_PREC_64;
-    return x87_fp_make(precision, (ivp_ext80_round_t)((control >> 10) & 3u));
+    x87_hw_leave_extended(saved_precision);
 }
 
 /* The arithmetic state of mode IVP_X87_SOFT or IVP_X87_HARD: HARD follows the
  * FPU's own control word, SOFT the floating-point environment. */
 static inline x87_fp_t ivp_x87_fp_for_mode(int mode)
 {
-    return ivp_x87_fp_from_control(mode == IVP_X87_HARD ? ivp_x87_native_control_word()
-                                                        : ivp_x87_soft_control_word());
+    return mode == IVP_X87_HARD ? x87_ctx_from_cw(x87_hw_read_cw())
+                                : x87_ctx_from_fenv();
 }
 
 #if IVP_X87_ARITHMETIC_TRANSCENDENTAL
@@ -238,14 +180,14 @@ void ivp_x87_add_gyroscopic_velocity(ivp_vec3f_t *angular_velocity, const double
                                      double step)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(step) &&
-        cert_input_safe_f32(angular_velocity->k[0]) &&
-        cert_input_safe_f32(angular_velocity->k[1]) &&
-        cert_input_safe_f32(angular_velocity->k[2]) &&
-        cert_input_safe(coefficients[0]) &&
-        cert_input_safe(coefficients[1]) &&
-        cert_input_safe(coefficients[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(step) &&
+        x87_cert_input_safe_f32(angular_velocity->k[0]) &&
+        x87_cert_input_safe_f32(angular_velocity->k[1]) &&
+        x87_cert_input_safe_f32(angular_velocity->k[2]) &&
+        x87_cert_input_safe(coefficients[0]) &&
+        x87_cert_input_safe(coefficients[1]) &&
+        x87_cert_input_safe(coefficients[2])) {
         const double v[3] = {
             (double)angular_velocity->k[0],
             (double)angular_velocity->k[1],
@@ -257,17 +199,17 @@ void ivp_x87_add_gyroscopic_velocity(ivp_vec3f_t *angular_velocity, const double
             const int first = (axis + 1) % 3;
             const int second = (axis + 2) % 3;
             const double prod_v = v[first] * v[second]; /* float * float is exact in double */
-            const cert_dd_t accel = cert_dd_mul_f64(prod_v, coefficients[axis]);
+            const x87_cert_dd_t accel = x87_cert_dd_mul_f64(prod_v, coefficients[axis]);
             float stored_accel;
-            if (!cert_dd_to_float(accel, &stored_accel)) { ok = false; break; }
-            const cert_dd_t updated = cert_dd_add_f64(
-                cert_dd_mul_f64((double)stored_accel, step), v[axis]);
+            if (!x87_cert_dd_to_float(accel, &stored_accel)) { ok = false; break; }
+            const x87_cert_dd_t updated = x87_cert_dd_add_f64(
+                x87_cert_dd_mul_f64((double)stored_accel, step), v[axis]);
             if (axis == 2) {
                 double upd_d;
-                if (!cert_dd_to_double(updated, &upd_d)) { ok = false; break; }
+                if (!x87_cert_dd_to_double(updated, &upd_d)) { ok = false; break; }
                 out[2] = (float)upd_d;
             } else {
-                if (!cert_dd_to_float(updated, &out[axis])) { ok = false; break; }
+                if (!x87_cert_dd_to_float(updated, &out[axis])) { ok = false; break; }
             }
         }
         if (ok) {
@@ -303,17 +245,17 @@ void ivp_x87_damp_velocity(ivp_vec3f_t *linear, ivp_vec3f_t *angular,
                            double linear_damping, double step)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(step) && cert_input_safe(linear_damping) &&
-        cert_input_safe_f32(angular_damping->k[0]) &&
-        cert_input_safe_f32(angular_damping->k[1]) &&
-        cert_input_safe_f32(angular_damping->k[2]) &&
-        cert_input_safe_f32(angular->k[0]) &&
-        cert_input_safe_f32(angular->k[1]) &&
-        cert_input_safe_f32(angular->k[2]) &&
-        cert_input_safe_f32(linear->k[0]) &&
-        cert_input_safe_f32(linear->k[1]) &&
-        cert_input_safe_f32(linear->k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(step) && x87_cert_input_safe(linear_damping) &&
+        x87_cert_input_safe_f32(angular_damping->k[0]) &&
+        x87_cert_input_safe_f32(angular_damping->k[1]) &&
+        x87_cert_input_safe_f32(angular_damping->k[2]) &&
+        x87_cert_input_safe_f32(angular->k[0]) &&
+        x87_cert_input_safe_f32(angular->k[1]) &&
+        x87_cert_input_safe_f32(angular->k[2]) &&
+        x87_cert_input_safe_f32(linear->k[0]) &&
+        x87_cert_input_safe_f32(linear->k[1]) &&
+        x87_cert_input_safe_f32(linear->k[2])) {
         /* Certified-f64: outputs are binary32 (29 extra guard bits in double). */
         const double a0 = (double)angular_damping->k[0] * step;
         const double a1 = (double)angular_damping->k[1] * step;
@@ -322,24 +264,24 @@ void ivp_x87_damp_velocity(ivp_vec3f_t *linear, ivp_vec3f_t *angular,
         const double dist = step * linear_damping;
         if (sq < 0.5 - 1.0e-12 && dist < 0.25 - 1.0e-12) {
             float a1_f, a2_f;
-            if (cert_to_float(a1, (2.0 * CERT_U53_GUARD) * fabs(a1), &a1_f) &&
-                cert_to_float(a2, (2.0 * CERT_U53_GUARD) * fabs(a2), &a2_f)) {
+            if (x87_cert_to_float(a1, (2.0 * X87_CERT_U53_GUARD) * fabs(a1), &a1_f) &&
+                x87_cert_to_float(a2, (2.0 * X87_CERT_U53_GUARD) * fabs(a2), &a2_f)) {
                 const double ang_val[3] = {a0, (double)a1_f, (double)a2_f};
                 const double lin_scale = 1.0 - dist;
-                const double lin_scale_err = (3.0 * CERT_U53_GUARD) * (1.0 + fabs(dist));
+                const double lin_scale_err = (3.0 * X87_CERT_U53_GUARD) * (1.0 + fabs(dist));
                 float out_ang[3], out_lin[3];
                 bool ok = true;
                 for (int axis = 0; axis < 3; ++axis) {
                     const double scale = 1.0 - ang_val[axis];
-                    const double s_err = (axis == 0 ? 3.0 : 2.0) * CERT_U53_GUARD * (1.0 + fabs(ang_val[axis]));
+                    const double s_err = (axis == 0 ? 3.0 : 2.0) * X87_CERT_U53_GUARD * (1.0 + fabs(ang_val[axis]));
                     float factor;
-                    if (!cert_to_float(scale, s_err, &factor)) { ok = false; break; }
+                    if (!x87_cert_to_float(scale, s_err, &factor)) { ok = false; break; }
                     out_ang[axis] = (float)((double)angular->k[axis] * (double)factor);
                     const double lv = (double)linear->k[axis];
                     const double lres = lv * lin_scale;
                     const double lerr = (lv == 0.0) ? 0.0
-                        : fabs(lv) * lin_scale_err + (2.0 * CERT_U53_GUARD) * fabs(lres);
-                    if (!cert_to_float(lres, lerr, &out_lin[axis])) { ok = false; break; }
+                        : fabs(lv) * lin_scale_err + (2.0 * X87_CERT_U53_GUARD) * fabs(lres);
+                    if (!x87_cert_to_float(lres, lerr, &out_lin[axis])) { ok = false; break; }
                 }
                 if (ok) {
                     for (int axis = 0; axis < 3; ++axis) {
@@ -364,12 +306,12 @@ void ivp_x87_damp_velocity(ivp_vec3f_t *linear, ivp_vec3f_t *angular,
      * have float write-backs before they are used to damp angular velocity. */
     angle[1] = x87_round_f32(fp, angle[1]);
     angle[2] = x87_round_f32(fp, angle[2]);
-    const ivp_ext80_rel_t angle_relation = x87_compare(square, x87_load(0.5));
-    const bool linear_angle = angle_relation == IVP_EXT80_LESS || angle_relation == IVP_EXT80_UNORDERED;
+    const x87_rel_t angle_relation = x87_compare(square, x87_load(0.5));
+    const bool linear_angle = angle_relation == X87_LESS || angle_relation == X87_UNORDERED;
     const x87_t distance = x87_mul(fp, dt, x87_load(linear_damping));
-    const ivp_ext80_rel_t distance_relation = x87_compare(distance, x87_load(0.25));
-    const bool linear_distance = distance_relation == IVP_EXT80_LESS ||
-                                 distance_relation == IVP_EXT80_UNORDERED;
+    const x87_rel_t distance_relation = x87_compare(distance, x87_load(0.25));
+    const bool linear_distance = distance_relation == X87_LESS ||
+                                 distance_relation == X87_UNORDERED;
     const x87_t linear_scale = linear_distance ? x87_sub(fp, one, distance) :
         ivp_x87_damping_exponential(fp, distance);
     for (int axis = 0; axis < 3; ++axis)
@@ -445,8 +387,8 @@ static bool ivp_x87_normalize_point(x87_fp_t fp, x87_vec3_t point, int steps, do
                                     x87_t normalized[3], x87_t *length)
 {
     const x87_t square = ivp_x87_point_square(fp, point);
-    const ivp_ext80_rel_t relation = x87_compare(square, x87_load(epsilon));
-    if (relation == IVP_EXT80_LESS || relation == IVP_EXT80_UNORDERED)
+    const x87_rel_t relation = x87_compare(square, x87_load(epsilon));
+    if (relation == X87_LESS || relation == X87_UNORDERED)
         return false;
     const x87_t factor = ivp_x87_isqrt(fp, square, steps);
     for (int i = 0; i < 3; ++i)
@@ -459,14 +401,14 @@ double ivp_x87_collision_speed_bound(float first_linear, float second_linear,
                                      float first_surface, float second_surface)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(first_linear) && cert_input_safe_f32(second_linear) &&
-        cert_input_safe_f32(first_surface) && cert_input_safe_f32(second_surface)) {
-        const cert_dd_t s = cert_dd_add(
-            cert_dd_add_f64(cert_dd_exact((double)second_linear), (double)first_linear),
-            cert_dd_add_f64(cert_dd_exact((double)first_surface), (double)second_surface));
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(first_linear) && x87_cert_input_safe_f32(second_linear) &&
+        x87_cert_input_safe_f32(first_surface) && x87_cert_input_safe_f32(second_surface)) {
+        const x87_cert_dd_t s = x87_cert_dd_add(
+            x87_cert_dd_add_f64(x87_cert_dd_exact((double)second_linear), (double)first_linear),
+            x87_cert_dd_add_f64(x87_cert_dd_exact((double)first_surface), (double)second_surface));
         double res;
-        if (cert_dd_to_double(s, &res)) return res;
+        if (x87_cert_dd_to_double(s, &res)) return res;
     }
 #endif
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
@@ -507,7 +449,7 @@ bool ivp_x87_better_edge_face_gradient(const ivp_vec3r_t *edge, const ivp_vec3r_
     const x87_t ny = x87_load(face_normal->k[1]);
     const x87_t nz = x87_load(face_normal->k[2]);
     const x87_t delta = x87_add(fp, x87_add(fp, x87_mul(fp, y, ny), x87_mul(fp, z, nz)), x87_mul(fp, x, nx));
-    if (x87_compare(delta, x87_load(0.0)) != IVP_EXT80_LESS)
+    if (x87_compare(delta, x87_load(0.0)) != X87_LESS)
         return false;
 
     const float normal_square = x87_to_f32(fp, x87_add(fp, x87_add(fp, x87_mul(fp, nx, nx), x87_mul(fp, nz, nz)),
@@ -518,7 +460,7 @@ bool ivp_x87_better_edge_face_gradient(const ivp_vec3r_t *edge, const ivp_vec3r_
     const x87_t inverse_edge = ivp_x87_isqrt(fp, x87_load(edge_square), 2);
     const x87_t value = x87_mul(fp, x87_mul(fp, inverse_edge, x87_round_f64(fp, delta)),
                                 x87_load(inverse_normal));
-    if (x87_compare(value, x87_load(minimum)) != IVP_EXT80_LESS)
+    if (x87_compare(value, x87_load(minimum)) != X87_LESS)
         return false;
     x87_store(fp, gradient, value);
     return true;
@@ -528,15 +470,15 @@ bool ivp_x87_better_edge_face_gradient(const ivp_vec3r_t *edge, const ivp_vec3r_
 double ivp_x87_vertex_walk_projection(const ivp_vec3r_t *offset, const ivp_vec3f_t *vertex)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
-        cert_dd_t sum;
-        if (cert_dd_dot3(
+    if (x87_cert_round_nearest()) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot3(
                 (double)offset->k[0], (double)vertex->k[0],
                 (double)offset->k[1], (double)vertex->k[1],
                 (double)offset->k[2], (double)vertex->k[2],
                 &sum)) {
             double res;
-            if (cert_dd_to_double(sum, &res)) return res;
+            if (x87_cert_dd_to_double(sum, &res)) return res;
         }
     }
 #endif
@@ -556,7 +498,7 @@ bool ivp_x87_better_vertex_walk_gradient(const ivp_vec3r_t *offset, const ivp_ve
     const x87_t y = x87_mul(fp, x87_load(offset->k[1]), x87_load(neighbor->k[1]));
     const x87_t z = x87_mul(fp, x87_load(offset->k[2]), x87_load(neighbor->k[2]));
     const x87_t difference = x87_sub(fp, x87_add(fp, x87_add(fp, x, y), z), x87_load(projection));
-    if (x87_compare(difference, x87_load(0.0)) != IVP_EXT80_GREATER)
+    if (x87_compare(difference, x87_load(0.0)) != X87_GREATER)
         return false;
 
     const x87_t dx = x87_sub(fp, x87_load(neighbor->k[0]), x87_load(vertex->k[0]));
@@ -567,7 +509,7 @@ bool ivp_x87_better_vertex_walk_gradient(const ivp_vec3r_t *offset, const ivp_ve
     const x87_t inverse_length = ivp_x87_isqrt(fp, x87_load(edge_square), 2);
     const x87_t scaled = x87_mul(fp, inverse_length, x87_round_f64(fp, difference));
     /* The selected gradient is stored as a double. The candidate stays extended for the comparison. */
-    if (x87_compare(scaled, x87_load(best_gradient)) != IVP_EXT80_GREATER)
+    if (x87_compare(scaled, x87_load(best_gradient)) != X87_GREATER)
         return false;
     *gradient = x87_to_f64(fp, scaled);
     return true;
@@ -604,7 +546,7 @@ int ivp_x87_hull_determinant_exceeds(double *const rows[], int dimension, double
 {
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
     const x87_t determinant = x87_abs(ivp_x87_hull_determinant_extended(fp, rows, dimension));
-    return x87_compare(determinant, x87_load(maximum)) == IVP_EXT80_GREATER;
+    return x87_compare(determinant, x87_load(maximum)) == X87_GREATER;
 }
 
 static x87_t ivp_x87_hull_plane_dot(x87_fp_t fp, const double point[3], const double normal[3])
@@ -630,7 +572,7 @@ bool ivp_x87_set_hull_plane_offset(double *const vertices[3], const double origi
             continue;
         const x87_t projection = ivp_x87_hull_plane_dot(fp, vertices[vertex], normal);
         const x87_t distance = x87_abs(x87_add(fp, plane_offset, projection));
-        if (x87_compare(distance, maximum) == IVP_EXT80_GREATER)
+        if (x87_compare(distance, maximum) == X87_GREATER)
             return true;
     }
     return false;
@@ -651,11 +593,11 @@ double ivp_x87_hull_plane_gauss_offset(const double *point, const double *normal
 double ivp_x87_hull_plane_distance(const double point[3], const double normal[3], double offset)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && cert_input_safe(offset)) {
-        cert_dd_t sum;
-        if (cert_dd_dot3(point[0], normal[0], point[1], normal[1], point[2], normal[2], &sum)) {
+    if (x87_cert_round_nearest() && x87_cert_input_safe(offset)) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot3(point[0], normal[0], point[1], normal[1], point[2], normal[2], &sum)) {
             double res;
-            if (cert_dd_to_double(cert_dd_add_f64(sum, offset), &res)) return res;
+            if (x87_cert_dd_to_double(x87_cert_dd_add_f64(sum, offset), &res)) return res;
         }
     }
 #endif
@@ -676,13 +618,13 @@ int ivp_x87_normalize_hull_plane(double normal[3], unsigned orientation,
     const x87_t z = x87_load(normal[2]);
     const x87_t magnitude = x87_sqrt(fp,
         x87_add(fp, x87_add(fp, x87_mul(fp, z, z), x87_mul(fp, y, y)), x87_mul(fp, x, x)));
-    if (x87_compare(magnitude, x87_load(min_denominator)) != IVP_EXT80_GREATER)
+    if (x87_compare(magnitude, x87_load(min_denominator)) != X87_GREATER)
         return 0;
 
     if (minimum && below_minimum)
     {
-        const ivp_ext80_rel_t relation = x87_compare(magnitude, x87_load(*minimum));
-        *below_minimum = relation == IVP_EXT80_LESS || relation == IVP_EXT80_UNORDERED;
+        const x87_rel_t relation = x87_compare(magnitude, x87_load(*minimum));
+        *below_minimum = relation == X87_LESS || relation == X87_UNORDERED;
     }
     *length = x87_to_f64(fp, magnitude);
     const x87_t divisor = orientation ? magnitude : x87_neg(magnitude);
@@ -695,11 +637,11 @@ int ivp_x87_normalize_hull_plane(double normal[3], unsigned orientation,
 double ivp_x87_length_squared3f(const float point[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
-        cert_dd_t sq;
-        if (cert_dd_dot3_f32(point[0], point[0], point[1], point[1], point[2], point[2], &sq)) {
+    if (x87_cert_round_nearest()) {
+        x87_cert_dd_t sq;
+        if (x87_cert_dd_dot3_f32(point[0], point[0], point[1], point[1], point[2], point[2], &sq)) {
             double res;
-            if (cert_dd_to_double(sq, &res)) return res;
+            if (x87_cert_dd_to_double(sq, &res)) return res;
         }
     }
 #endif
@@ -717,12 +659,12 @@ float ivp_x87_minimum_rotational_inertia(const ivp_vec3f_t *inertia, float facto
 double ivp_x87_length3f(const float point[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
-        cert_dd_t sq, len;
-        if (cert_dd_dot3_f32(point[0], point[0], point[1], point[1], point[2], point[2], &sq) &&
-            cert_dd_sqrt(sq, &len)) {
+    if (x87_cert_round_nearest()) {
+        x87_cert_dd_t sq, len;
+        if (x87_cert_dd_dot3_f32(point[0], point[0], point[1], point[1], point[2], point[2], &sq) &&
+            x87_cert_dd_sqrt(sq, &len)) {
             double res;
-            if (cert_dd_to_double(len, &res)) return res;
+            if (x87_cert_dd_to_double(len, &res)) return res;
         }
     }
 #endif
@@ -733,12 +675,12 @@ double ivp_x87_length3f(const float point[3])
 double ivp_x87_length3d(const double point[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
-        cert_dd_t sq, len;
-        if (cert_dd_dot3(point[0], point[0], point[1], point[1], point[2], point[2], &sq) &&
-            cert_dd_sqrt(sq, &len)) {
+    if (x87_cert_round_nearest()) {
+        x87_cert_dd_t sq, len;
+        if (x87_cert_dd_dot3(point[0], point[0], point[1], point[1], point[2], point[2], &sq) &&
+            x87_cert_dd_sqrt(sq, &len)) {
             double res;
-            if (cert_dd_to_double(len, &res)) return res;
+            if (x87_cert_dd_to_double(len, &res)) return res;
         }
     }
 #endif
@@ -784,13 +726,13 @@ void ivp_x87_quat_interpolate(ivp_quatr_t *out, const ivp_quatr_t *from,
     const x87_t step = x87_load(time);
     x87_t cosine = x87_add(fp, x87_add(fp, x87_add(fp, x87_mul(fp, a[2], b[2]), x87_mul(fp, a[1], b[1])),
                                        x87_mul(fp, b[3], a[3])), x87_mul(fp, a[0], b[0]));
-    const bool same_hemisphere = x87_compare(cosine, x87_load(0.0)) == IVP_EXT80_GREATER;
+    const bool same_hemisphere = x87_compare(cosine, x87_load(0.0)) == X87_GREATER;
     const x87_t sign = x87_load(same_hemisphere ? 1.0 : -1.0);
     if (!same_hemisphere)
         cosine = x87_neg(cosine);
-    const ivp_ext80_rel_t relation = x87_compare(cosine, x87_load(1.0 - (double)0.001f));
+    const x87_rel_t relation = x87_compare(cosine, x87_load(1.0 - (double)0.001f));
     ivp_real_t result[4];
-    if (relation == IVP_EXT80_LESS || relation == IVP_EXT80_UNORDERED) {
+    if (relation == X87_LESS || relation == X87_UNORDERED) {
         const double stored_cosine = x87_to_f64(fp, cosine);
         const x87_t cos_angle = x87_load(stored_cosine);
         const x87_t angle = x87_load(ivp_acosd(stored_cosine));
@@ -826,20 +768,20 @@ void ivp_x87_quat_interpolate(ivp_quatr_t *out, const ivp_quatr_t *from,
 #if IVP_X87_CERT_FAST
 /* Stores the four certified quaternion components to out if all four
  * certify; out is unchanged otherwise. */
-static inline bool ivp_x87_cert_store_quat(ivp_real_t out[4], cert_dd_t cx, cert_dd_t cy,
-                                           cert_dd_t cz, cert_dd_t cw)
+static inline bool ivp_x87_cert_store_quat(ivp_real_t out[4], x87_cert_dd_t cx, x87_cert_dd_t cy,
+                                           x87_cert_dd_t cz, x87_cert_dd_t cw)
 {
 #ifdef IVP_REAL_DOUBLE
     double r[4];
-    if (cert_dd_to_double(cx, &r[0]) && cert_dd_to_double(cy, &r[1]) &&
-        cert_dd_to_double(cz, &r[2]) && cert_dd_to_double(cw, &r[3])) {
+    if (x87_cert_dd_to_double(cx, &r[0]) && x87_cert_dd_to_double(cy, &r[1]) &&
+        x87_cert_dd_to_double(cz, &r[2]) && x87_cert_dd_to_double(cw, &r[3])) {
         out[0] = r[0]; out[1] = r[1]; out[2] = r[2]; out[3] = r[3];
         return true;
     }
 #else
     float r[4];
-    if (cert_dd_to_float(cx, &r[0]) && cert_dd_to_float(cy, &r[1]) &&
-        cert_dd_to_float(cz, &r[2]) && cert_dd_to_float(cw, &r[3])) {
+    if (x87_cert_dd_to_float(cx, &r[0]) && x87_cert_dd_to_float(cy, &r[1]) &&
+        x87_cert_dd_to_float(cz, &r[2]) && x87_cert_dd_to_float(cw, &r[3])) {
         out[0] = r[0]; out[1] = r[1]; out[2] = r[2]; out[3] = r[3];
         return true;
     }
@@ -852,16 +794,16 @@ void ivp_x87_quat_invert_mult(ivp_real_t out[4], const ivp_real_t left[4],
                               const ivp_real_t right[4])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
+    if (x87_cert_round_nearest()) {
         const double ax = -(double)left[0], ay = -(double)left[1];
         const double az = -(double)left[2], aw = (double)left[3];
         const double bx = (double)right[0], by = (double)right[1];
         const double bz = (double)right[2], bw = (double)right[3];
-        cert_dd_t cx, cy, cz, cw;
-        if (cert_dd_dot4(ay, bz, aw, bx, ax, bw, -az, by, &cx) &&
-            cert_dd_dot4(az, bx, ay, bw, aw, by, -ax, bz, &cy) &&
-            cert_dd_dot4(aw, bz, az, bw, ax, by, -ay, bx, &cz) &&
-            cert_dd_dot4(aw, bw, -ax, bx, -ay, by, -az, bz, &cw) &&
+        x87_cert_dd_t cx, cy, cz, cw;
+        if (x87_cert_dd_dot4(ay, bz, aw, bx, ax, bw, -az, by, &cx) &&
+            x87_cert_dd_dot4(az, bx, ay, bw, aw, by, -ax, bz, &cy) &&
+            x87_cert_dd_dot4(aw, bz, az, bw, ax, by, -ay, bx, &cz) &&
+            x87_cert_dd_dot4(aw, bw, -ax, bx, -ay, by, -az, bz, &cw) &&
             ivp_x87_cert_store_quat(out, cx, cy, cz, cw))
             return;
     }
@@ -889,16 +831,16 @@ void ivp_x87_quat_mult(ivp_real_t out[4], const ivp_real_t left[4],
                        const ivp_real_t right[4])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
+    if (x87_cert_round_nearest()) {
         const double ax = (double)left[0], ay = (double)left[1];
         const double az = (double)left[2], aw = (double)left[3];
         const double bx = (double)right[0], by = (double)right[1];
         const double bz = (double)right[2], bw = (double)right[3];
-        cert_dd_t cx, cy, cz, cw;
-        if (cert_dd_dot4(ax, bw, bz, ay, aw, bx, -az, by, &cx) &&
-            cert_dd_dot4(aw, by, bw, ay, az, bx, -bz, ax, &cy) &&
-            cert_dd_dot4(aw, bz, ax, by, az, bw, -bx, ay, &cz) &&
-            cert_dd_dot4(aw, bw, -ax, bx, -ay, by, -az, bz, &cw) &&
+        x87_cert_dd_t cx, cy, cz, cw;
+        if (x87_cert_dd_dot4(ax, bw, bz, ay, aw, bx, -az, by, &cx) &&
+            x87_cert_dd_dot4(aw, by, bw, ay, az, bx, -bz, ax, &cy) &&
+            x87_cert_dd_dot4(aw, bz, ax, by, az, bw, -bx, ay, &cz) &&
+            x87_cert_dd_dot4(aw, bw, -ax, bx, -ay, by, -az, bz, &cw) &&
             ivp_x87_cert_store_quat(out, cx, cy, cz, cw))
             return;
     }
@@ -928,9 +870,9 @@ void ivp_x87_quat_mult(ivp_real_t out[4], const ivp_real_t left[4],
 void ivp_x87_cross3f(const ivp_vec3f_t *left, const ivp_vec3f_t *right, ivp_vec3f_t *cross)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(left->k[0]) && cert_input_safe_f32(left->k[1]) && cert_input_safe_f32(left->k[2]) &&
-        cert_input_safe_f32(right->k[0]) && cert_input_safe_f32(right->k[1]) && cert_input_safe_f32(right->k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(left->k[0]) && x87_cert_input_safe_f32(left->k[1]) && x87_cert_input_safe_f32(left->k[2]) &&
+        x87_cert_input_safe_f32(right->k[0]) && x87_cert_input_safe_f32(right->k[1]) && x87_cert_input_safe_f32(right->k[2])) {
         /* float * float is exact in double (48 <= 53 bits) and exact in x87. */
         float res[3];
         bool ok = true;
@@ -941,7 +883,7 @@ void ivp_x87_cross3f(const ivp_vec3f_t *left, const ivp_vec3f_t *right, ivp_vec3
             const double d = p0 - p1;
             if (d == 0.0) {
                 res[axis] = (float)d;
-            } else if (!cert_to_float(d, (CERT_U53_GUARD + CERT_U64_GUARD) * fabs(d), &res[axis])) {
+            } else if (!x87_cert_to_float(d, (X87_CERT_U53_GUARD + X87_CERT_U64_GUARD) * fabs(d), &res[axis])) {
                 ok = false;
                 break;
             }
@@ -1013,9 +955,9 @@ double ivp_x87_spring_impulse(const ivp_vec3f_t *direction, const ivp_vec3f_t *r
     {
         const x87_t limit = x87_load(maximum_force);
         const x87_t lower_limit = x87_neg(limit);
-        if (x87_compare(force, limit) == IVP_EXT80_GREATER)
+        if (x87_compare(force, limit) == X87_GREATER)
             force = limit;
-        else if (x87_compare(force, lower_limit) == IVP_EXT80_LESS)
+        else if (x87_compare(force, lower_limit) == X87_LESS)
             force = lower_limit;
     }
     const x87_t axial = x87_mul(fp, force, x87_load(step));
@@ -1064,11 +1006,11 @@ float ivp_x87_reduced_inverse_mass(double first, double second, double epsilon)
     const x87_t a = x87_load(first);
     const x87_t b = x87_load(second);
     const x87_t sum = x87_add(fp, a, b);
-    if (x87_compare(sum, x87_load(epsilon)) != IVP_EXT80_GREATER)
+    if (x87_compare(sum, x87_load(epsilon)) != X87_GREATER)
         return 0.0f;
     const x87_t mass = x87_div(fp, x87_mul(fp, a, b), sum);
-    IVP_ASSERT(x87_compare(mass, x87_load((double)1e30f)) == IVP_EXT80_LESS);
-    if (x87_compare(mass, x87_load(epsilon)) != IVP_EXT80_GREATER)
+    IVP_ASSERT(x87_compare(mass, x87_load((double)1e30f)) == X87_LESS);
+    if (x87_compare(mass, x87_load(epsilon)) != X87_GREATER)
         return 0.0f;
 
     /* The cached inverse mass is written directly to binary32. */
@@ -1079,15 +1021,15 @@ double ivp_x87_contact_gap_velocity(float friction_distance, float gap, double c
                                     double descending_speedup)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(friction_distance) && cert_input_safe_f32(gap) &&
-        cert_input_safe(closing_speed) && cert_input_safe(descending_speedup)) {
-        const cert_dd_t offset = cert_dd_sub_f64(cert_dd_exact((double)friction_distance), (double)gap);
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(friction_distance) && x87_cert_input_safe_f32(gap) &&
+        x87_cert_input_safe(closing_speed) && x87_cert_input_safe(descending_speedup)) {
+        const x87_cert_dd_t offset = x87_cert_dd_sub_f64(x87_cert_dd_exact((double)friction_distance), (double)gap);
         const double speedup = friction_distance < gap ? descending_speedup : 1.0;
-        const cert_dd_t correction = cert_dd_mul_by_f64(offset, speedup);
-        const cert_dd_t total = cert_dd_add_f64(correction, closing_speed);
+        const x87_cert_dd_t correction = x87_cert_dd_mul_by_f64(offset, speedup);
+        const x87_cert_dd_t total = x87_cert_dd_add_f64(correction, closing_speed);
         double res;
-        if (cert_dd_to_double(total, &res)) return res;
+        if (x87_cert_dd_to_double(total, &res)) return res;
     }
 #endif
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
@@ -1101,14 +1043,14 @@ float ivp_x87_accumulate_contact_gap_energy(float energy, float pressure, float 
                                             float current_gap)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(energy) && cert_input_safe_f32(pressure) &&
-        cert_input_safe_f32(previous_gap) && cert_input_safe_f32(current_gap)) {
-        const cert_dd_t diff = cert_dd_sub_f64(cert_dd_exact((double)previous_gap), (double)current_gap);
-        const cert_dd_t work = cert_dd_mul_by_f64(diff, (double)pressure);
-        const cert_dd_t total = cert_dd_add_f64(work, (double)energy);
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(energy) && x87_cert_input_safe_f32(pressure) &&
+        x87_cert_input_safe_f32(previous_gap) && x87_cert_input_safe_f32(current_gap)) {
+        const x87_cert_dd_t diff = x87_cert_dd_sub_f64(x87_cert_dd_exact((double)previous_gap), (double)current_gap);
+        const x87_cert_dd_t work = x87_cert_dd_mul_by_f64(diff, (double)pressure);
+        const x87_cert_dd_t total = x87_cert_dd_add_f64(work, (double)energy);
         float res;
-        if (cert_dd_to_float(total, &res)) return res;
+        if (x87_cert_dd_to_float(total, &res)) return res;
     }
 #endif
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
@@ -1165,51 +1107,51 @@ void ivp_x87_apply_single_contact_impulse(const ivp_vec3f_t *normal, const ivp_v
     ivp_vec3r_t *linear_speed, ivp_vec3f_t *angular_speed)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(inverse_mass) && cert_input_safe(impulse) &&
-        cert_input_safe_f32(normal->k[0]) && cert_input_safe_f32(normal->k[1]) && cert_input_safe_f32(normal->k[2]) &&
-        cert_input_safe_f32(jacobian->k[0]) && cert_input_safe_f32(jacobian->k[1]) && cert_input_safe_f32(jacobian->k[2]) &&
-        cert_input_safe_f32(inverse_inertia->k[0]) && cert_input_safe_f32(inverse_inertia->k[1]) &&
-        cert_input_safe_f32(inverse_inertia->k[2]) &&
-        cert_input_safe_f32(angular_speed->k[0]) && cert_input_safe_f32(angular_speed->k[1]) &&
-        cert_input_safe_f32(angular_speed->k[2]) &&
-        cert_input_safe((double)linear_speed->k[0]) &&
-        cert_input_safe((double)linear_speed->k[1]) &&
-        cert_input_safe((double)linear_speed->k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(inverse_mass) && x87_cert_input_safe(impulse) &&
+        x87_cert_input_safe_f32(normal->k[0]) && x87_cert_input_safe_f32(normal->k[1]) && x87_cert_input_safe_f32(normal->k[2]) &&
+        x87_cert_input_safe_f32(jacobian->k[0]) && x87_cert_input_safe_f32(jacobian->k[1]) && x87_cert_input_safe_f32(jacobian->k[2]) &&
+        x87_cert_input_safe_f32(inverse_inertia->k[0]) && x87_cert_input_safe_f32(inverse_inertia->k[1]) &&
+        x87_cert_input_safe_f32(inverse_inertia->k[2]) &&
+        x87_cert_input_safe_f32(angular_speed->k[0]) && x87_cert_input_safe_f32(angular_speed->k[1]) &&
+        x87_cert_input_safe_f32(angular_speed->k[2]) &&
+        x87_cert_input_safe((double)linear_speed->k[0]) &&
+        x87_cert_input_safe((double)linear_speed->k[1]) &&
+        x87_cert_input_safe((double)linear_speed->k[2])) {
         const double ang_imp = first_body ? -impulse : impulse;
-        cert_dd_t lin_imp = cert_dd_mul_f64(ang_imp, (double)inverse_mass);
+        x87_cert_dd_t lin_imp = x87_cert_dd_mul_f64(ang_imp, (double)inverse_mass);
         bool ok = true;
         if (first_body) {
             double lin_d;
-            if (cert_dd_to_double(lin_imp, &lin_d)) {
-                lin_imp = cert_dd_exact(lin_d);
+            if (x87_cert_dd_to_double(lin_imp, &lin_d)) {
+                lin_imp = x87_cert_dd_exact(lin_d);
             } else {
                 ok = false;
             }
         }
-        if (ok && cert_input_safe(lin_imp.hi)) {
+        if (ok && x87_cert_input_safe(lin_imp.hi)) {
             float out_ang[3], out_lin[3];
             for (int axis = 0; axis < 3; ++axis) {
                 const float lever = (float)((double)jacobian->k[axis] * (double)inverse_inertia->k[axis]);
-                const cert_dd_t rot = cert_dd_add_f64(
-                    cert_dd_mul_f64((double)lever, ang_imp),
+                const x87_cert_dd_t rot = x87_cert_dd_add_f64(
+                    x87_cert_dd_mul_f64((double)lever, ang_imp),
                     (double)angular_speed->k[axis]);
-                const cert_dd_t trans = cert_dd_add_f64(
-                    cert_dd_mul_by_f64(lin_imp, (double)normal->k[axis]),
+                const x87_cert_dd_t trans = x87_cert_dd_add_f64(
+                    x87_cert_dd_mul_by_f64(lin_imp, (double)normal->k[axis]),
                     (double)linear_speed->k[axis]);
                 if (axis == 2) {
                     double rot_d;
-                    if (!cert_dd_to_double(rot, &rot_d)) { ok = false; break; }
+                    if (!x87_cert_dd_to_double(rot, &rot_d)) { ok = false; break; }
                     out_ang[2] = (float)rot_d;
                 } else {
-                    if (!cert_dd_to_float(rot, &out_ang[axis])) { ok = false; break; }
+                    if (!x87_cert_dd_to_float(rot, &out_ang[axis])) { ok = false; break; }
                 }
                 if (axis == 2 || (!first_body && axis == 1)) {
                     double trans_d;
-                    if (!cert_dd_to_double(trans, &trans_d)) { ok = false; break; }
+                    if (!x87_cert_dd_to_double(trans, &trans_d)) { ok = false; break; }
                     out_lin[axis] = (float)trans_d;
                 } else {
-                    if (!cert_dd_to_float(trans, &out_lin[axis])) { ok = false; break; }
+                    if (!x87_cert_dd_to_float(trans, &out_lin[axis])) { ok = false; break; }
                 }
             }
             if (ok) {
@@ -1253,21 +1195,21 @@ void ivp_x87_accumulate_friction_normal_impulse(const ivp_vec3f_t *normal,
     double impulse, bool keep_first_inertia_extended, ivp_vec3r_t *linear, ivp_vec3r_t *angular)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(inverse_mass) && cert_input_safe(impulse) &&
-        cert_input_safe_f32(normal->k[0]) && cert_input_safe_f32(normal->k[1]) && cert_input_safe_f32(normal->k[2]) &&
-        cert_input_safe_f32(angular_jacobian->k[0]) && cert_input_safe_f32(angular_jacobian->k[1]) &&
-        cert_input_safe_f32(angular_jacobian->k[2]) &&
-        cert_input_safe_f32(inverse_inertia->k[0]) && cert_input_safe_f32(inverse_inertia->k[1]) &&
-        cert_input_safe_f32(inverse_inertia->k[2]) &&
-        cert_input_safe((double)linear->k[0]) &&
-        cert_input_safe((double)linear->k[1]) &&
-        cert_input_safe((double)linear->k[2]) &&
-        cert_input_safe((double)angular->k[0]) &&
-        cert_input_safe((double)angular->k[1]) &&
-        cert_input_safe((double)angular->k[2])) {
-        const cert_dd_t lin_imp = cert_dd_mul_f64(impulse, (double)inverse_mass);
-        if (cert_input_safe(lin_imp.hi)) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(inverse_mass) && x87_cert_input_safe(impulse) &&
+        x87_cert_input_safe_f32(normal->k[0]) && x87_cert_input_safe_f32(normal->k[1]) && x87_cert_input_safe_f32(normal->k[2]) &&
+        x87_cert_input_safe_f32(angular_jacobian->k[0]) && x87_cert_input_safe_f32(angular_jacobian->k[1]) &&
+        x87_cert_input_safe_f32(angular_jacobian->k[2]) &&
+        x87_cert_input_safe_f32(inverse_inertia->k[0]) && x87_cert_input_safe_f32(inverse_inertia->k[1]) &&
+        x87_cert_input_safe_f32(inverse_inertia->k[2]) &&
+        x87_cert_input_safe((double)linear->k[0]) &&
+        x87_cert_input_safe((double)linear->k[1]) &&
+        x87_cert_input_safe((double)linear->k[2]) &&
+        x87_cert_input_safe((double)angular->k[0]) &&
+        x87_cert_input_safe((double)angular->k[1]) &&
+        x87_cert_input_safe((double)angular->k[2])) {
+        const x87_cert_dd_t lin_imp = x87_cert_dd_mul_f64(impulse, (double)inverse_mass);
+        if (x87_cert_input_safe(lin_imp.hi)) {
             float out_ang[3], out_lin[3];
             bool ok = true;
             for (int axis = 0; axis < 3; ++axis) {
@@ -1276,14 +1218,14 @@ void ivp_x87_accumulate_friction_normal_impulse(const ivp_vec3f_t *normal,
                 if (axis != 0 || !keep_first_inertia_extended) {
                     lever = (double)(float)lever;
                 }
-                const cert_dd_t rot = cert_dd_add_f64(
-                    cert_dd_mul_f64(lever, impulse),
+                const x87_cert_dd_t rot = x87_cert_dd_add_f64(
+                    x87_cert_dd_mul_f64(lever, impulse),
                     (double)angular->k[axis]);
-                const cert_dd_t trans = cert_dd_add_f64(
-                    cert_dd_mul_by_f64(lin_imp, (double)normal->k[axis]),
+                const x87_cert_dd_t trans = x87_cert_dd_add_f64(
+                    x87_cert_dd_mul_by_f64(lin_imp, (double)normal->k[axis]),
                     (double)linear->k[axis]);
-                if (!cert_dd_to_float(rot, &out_ang[axis]) ||
-                    !cert_dd_to_float(trans, &out_lin[axis])) {
+                if (!x87_cert_dd_to_float(rot, &out_ang[axis]) ||
+                    !x87_cert_dd_to_float(trans, &out_lin[axis])) {
                     ok = false;
                     break;
                 }
@@ -1323,8 +1265,8 @@ void ivp_x87_directional_inertia(const float weighted_axis[3], double epsilon,
 {
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
     const x87_t length = x87_sqrt(fp, ivp_x87_point_square(fp, x87_load3(weighted_axis)));
-    const ivp_ext80_rel_t relation = x87_compare(length, x87_load(epsilon));
-    if (relation == IVP_EXT80_LESS || relation == IVP_EXT80_UNORDERED)
+    const x87_rel_t relation = x87_compare(length, x87_load(epsilon));
+    if (relation == X87_LESS || relation == X87_UNORDERED)
     {
         *inertia = *inverse_inertia = 1.0;
         return;
@@ -1370,8 +1312,8 @@ float ivp_x87_worst_case_inverse_mass(const ivp_vec3f_t *point, const ivp_vec3f_
 {
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
     const x87_t mass = ivp_x87_worst_case_effective_mass_extended(fp, point, inverse_inertia, inverse_mass);
-    IVP_ASSERT(x87_compare(mass, x87_load((double)1e30f)) == IVP_EXT80_LESS);
-    if (x87_compare(mass, x87_load(epsilon)) != IVP_EXT80_GREATER)
+    IVP_ASSERT(x87_compare(mass, x87_load((double)1e30f)) == X87_LESS);
+    if (x87_compare(mass, x87_load(epsilon)) != X87_GREATER)
         return 0.0f;
 
     /* Keep the effective mass in extended precision until the inverse is stored. */
@@ -1383,61 +1325,61 @@ double ivp_x87_single_contact_impulse(const ivp_vec3f_t *normal, const ivp_vec3f
     double inverse_step, float *pressure)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(desired_gap) && cert_input_safe_f32(gap) &&
-        cert_input_safe_f32(speedup) && cert_input_safe_f32(descending_speedup) &&
-        cert_input_safe_f32(effective_mass) && cert_input_safe(inverse_step)) {
-        cert_dd_t closing = cert_dd_exact(0.0);
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(desired_gap) && x87_cert_input_safe_f32(gap) &&
+        x87_cert_input_safe_f32(speedup) && x87_cert_input_safe_f32(descending_speedup) &&
+        x87_cert_input_safe_f32(effective_mass) && x87_cert_input_safe(inverse_step)) {
+        x87_cert_dd_t closing = x87_cert_dd_exact(0.0);
         bool ok = true;
         if (angular_speed[0]) {
-            cert_dd_t d_lin, d_ang;
-            if (cert_dd_dot3(
+            x87_cert_dd_t d_lin, d_ang;
+            if (x87_cert_dd_dot3(
                     (double)linear_speed[0].k[0], (double)normal->k[0],
                     (double)linear_speed[0].k[1], (double)normal->k[1],
                     (double)linear_speed[0].k[2], (double)normal->k[2], &d_lin) &&
-                cert_dd_dot3(
+                x87_cert_dd_dot3(
                     (double)angular_speed[0]->k[0], (double)jacobian[0].k[0],
                     (double)angular_speed[0]->k[1], (double)jacobian[0].k[1],
                     (double)angular_speed[0]->k[2], (double)jacobian[0].k[2], &d_ang)) {
-                closing = cert_dd_add(d_lin, d_ang);
+                closing = x87_cert_dd_add(d_lin, d_ang);
             } else {
                 ok = false;
             }
         }
         if (ok && angular_speed[1]) {
             double c0_d;
-            cert_dd_t d_lin, d_ang;
-            if (cert_dd_to_double(closing, &c0_d) &&
-                cert_dd_dot3(
+            x87_cert_dd_t d_lin, d_ang;
+            if (x87_cert_dd_to_double(closing, &c0_d) &&
+                x87_cert_dd_dot3(
                     (double)linear_speed[1].k[0], (double)normal->k[0],
                     (double)linear_speed[1].k[1], (double)normal->k[1],
                     (double)linear_speed[1].k[2], (double)normal->k[2], &d_lin) &&
-                cert_dd_dot3(
+                x87_cert_dd_dot3(
                     (double)angular_speed[1]->k[0], (double)jacobian[1].k[0],
                     (double)angular_speed[1]->k[1], (double)jacobian[1].k[1],
                     (double)angular_speed[1]->k[2], (double)jacobian[1].k[2], &d_ang)) {
-                closing = cert_dd_sub(cert_dd_exact(c0_d), cert_dd_add(d_lin, d_ang));
+                closing = x87_cert_dd_sub(x87_cert_dd_exact(c0_d), x87_cert_dd_add(d_lin, d_ang));
             } else {
                 ok = false;
             }
         }
         if (ok) {
-            const cert_dd_t offset = cert_dd_sub_f64(cert_dd_exact((double)desired_gap), (double)gap);
-            const cert_dd_t gain = (desired_gap < gap)
-                ? cert_dd_mul_f64((double)speedup, (double)descending_speedup)
-                : cert_dd_exact((double)speedup);
-            if (cert_input_safe(offset.hi) && cert_input_safe(gain.hi)) {
-                const cert_dd_t target = cert_dd_add(cert_dd_mul(offset, gain), closing);
-                if (cert_input_safe(target.hi)) {
+            const x87_cert_dd_t offset = x87_cert_dd_sub_f64(x87_cert_dd_exact((double)desired_gap), (double)gap);
+            const x87_cert_dd_t gain = (desired_gap < gap)
+                ? x87_cert_dd_mul_f64((double)speedup, (double)descending_speedup)
+                : x87_cert_dd_exact((double)speedup);
+            if (x87_cert_input_safe(offset.hi) && x87_cert_input_safe(gain.hi)) {
+                const x87_cert_dd_t target = x87_cert_dd_add(x87_cert_dd_mul(offset, gain), closing);
+                if (x87_cert_input_safe(target.hi)) {
                     double impulse;
-                    if (cert_dd_to_double(cert_dd_mul_by_f64(target, (double)effective_mass), &impulse)) {
+                    if (x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(target, (double)effective_mass), &impulse)) {
                         if (impulse <= 0.0) {
                             *pressure = 0.0f;
                             return impulse;
                         }
                         float p_out;
-                        if (cert_input_safe(impulse) &&
-                            cert_dd_to_float(cert_dd_mul_f64(impulse, inverse_step), &p_out)) {
+                        if (x87_cert_input_safe(impulse) &&
+                            x87_cert_dd_to_float(x87_cert_dd_mul_f64(impulse, inverse_step), &p_out)) {
                             *pressure = p_out;
                             return impulse;
                         }
@@ -1475,23 +1417,23 @@ double ivp_x87_contact_normal_velocity(double previous, bool first_body,
                                        const ivp_vec3f_t *normal, const ivp_vec3f_t *angular_jacobian)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && (first_body || cert_input_safe(previous))) {
-        cert_dd_t rot_dd, lin_dd;
+    if (x87_cert_round_nearest() && (first_body || x87_cert_input_safe(previous))) {
+        x87_cert_dd_t rot_dd, lin_dd;
         double rot_d;
-        if (cert_dd_dot3_f32(
+        if (x87_cert_dd_dot3_f32(
                 angular_speed->k[0], angular_jacobian->k[0],
                 angular_speed->k[1], angular_jacobian->k[1],
                 angular_speed->k[2], angular_jacobian->k[2], &rot_dd) &&
-            cert_dd_to_double(rot_dd, &rot_d) &&
-            cert_dd_dot3_f32(
+            x87_cert_dd_to_double(rot_dd, &rot_d) &&
+            x87_cert_dd_dot3_f32(
                 linear_speed->k[0], normal->k[0],
                 linear_speed->k[1], normal->k[1],
                 linear_speed->k[2], normal->k[2], &lin_dd)) {
-            const cert_dd_t closing = cert_dd_add_f64(lin_dd, rot_d);
-            const cert_dd_t out = first_body ? closing
-                : cert_dd_sub(cert_dd_exact(previous), closing);
+            const x87_cert_dd_t closing = x87_cert_dd_add_f64(lin_dd, rot_d);
+            const x87_cert_dd_t out = first_body ? closing
+                : x87_cert_dd_sub(x87_cert_dd_exact(previous), closing);
             double res;
-            if (cert_dd_to_double(out, &res)) return res;
+            if (x87_cert_dd_to_double(out, &res)) return res;
         }
     }
 #endif
@@ -1508,31 +1450,31 @@ double ivp_x87_accumulate_contact_response(double previous, bool store_angular_r
                                            const ivp_vec3f_t *normal, const ivp_vec3f_t *angular_jacobian)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(previous) && cert_input_safe(sign)) {
-        cert_dd_t ang_dd, lin_dd;
-        if (cert_dd_dot3_f32(
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(previous) && x87_cert_input_safe(sign)) {
+        x87_cert_dd_t ang_dd, lin_dd;
+        if (x87_cert_dd_dot3_f32(
                 angular_delta->k[0], angular_jacobian->k[0],
                 angular_delta->k[1], angular_jacobian->k[1],
                 angular_delta->k[2], angular_jacobian->k[2], &ang_dd)) {
             bool ang_ok = true;
             if (store_angular_response) {
                 double ang_d;
-                if (cert_dd_to_double(ang_dd, &ang_d)) {
-                    ang_dd = cert_dd_exact(ang_d);
+                if (x87_cert_dd_to_double(ang_dd, &ang_d)) {
+                    ang_dd = x87_cert_dd_exact(ang_d);
                 } else {
                     ang_ok = false;
                 }
             }
-            if (ang_ok && cert_dd_dot3_f32(
+            if (ang_ok && x87_cert_dd_dot3_f32(
                     linear_delta->k[0], normal->k[0],
                     linear_delta->k[1], normal->k[1],
                     linear_delta->k[2], normal->k[2], &lin_dd)) {
-                const cert_dd_t projected = cert_dd_add(lin_dd, ang_dd);
-                const cert_dd_t scaled = cert_dd_mul_by_f64(projected, sign);
-                const cert_dd_t total = cert_dd_add_f64(scaled, previous);
+                const x87_cert_dd_t projected = x87_cert_dd_add(lin_dd, ang_dd);
+                const x87_cert_dd_t scaled = x87_cert_dd_mul_by_f64(projected, sign);
+                const x87_cert_dd_t total = x87_cert_dd_add_f64(scaled, previous);
                 double res;
-                if (cert_dd_to_double(total, &res)) return res;
+                if (x87_cert_dd_to_double(total, &res)) return res;
             }
         }
     }
@@ -1547,7 +1489,7 @@ double ivp_x87_accumulate_contact_response(double previous, bool store_angular_r
 }
 
 #if IVP_X87_CERT_FAST
-static CERT_COLD_NOINLINE void ivp_x87_add_scaled_row_x87(
+static X87_CERT_COLD_NOINLINE void ivp_x87_add_scaled_row_x87(
     double *target, const double *source, double factor, int count)
 {
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
@@ -1567,15 +1509,15 @@ static void ivp_x87_add_scaled_scalar_range(
             target[i] = s * factor + t;
             continue;
         }
-        if (cert_input_safe(s) && cert_input_safe(t)) {
-            const cert_pair_t p = cert_two_prod(s, factor);
-            const cert_pair_t sum = cert_two_sum(p.hi, t);
+        if (x87_cert_input_safe(s) && x87_cert_input_safe(t)) {
+            const x87_cert_pair_t p = x87_cert_two_prod(s, factor);
+            const x87_cert_pair_t sum = x87_cert_two_sum(p.hi, t);
             const double lo = sum.lo + p.lo;
-            const double err = ((2.0 * CERT_U64_GUARD) * (fabs(p.hi) + fabs(sum.hi))
-                              + CERT_U53_GUARD * (fabs(sum.lo) + fabs(p.lo)))
+            const double err = ((2.0 * X87_CERT_U64_GUARD) * (fabs(p.hi) + fabs(sum.hi))
+                              + X87_CERT_U53_GUARD * (fabs(sum.lo) + fabs(p.lo)))
                               * (1.0 + 1.0e-12);
             double res;
-            if (cert_to_double(sum.hi, lo, err, &res)) {
+            if (x87_cert_to_double(sum.hi, lo, err, &res)) {
                 target[i] = res;
                 continue;
             }
@@ -1588,7 +1530,7 @@ static void ivp_x87_add_scaled_scalar_range(
 void ivp_x87_add_scaled_row(double *target, const double *source, double factor, int count)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && cert_input_safe(factor)) {
+    if (x87_cert_round_nearest() && x87_cert_input_safe(factor)) {
         if (factor == 0.0) {
             bool all_finite = true;
             for (int i = 0; i < count; ++i) {
@@ -1605,15 +1547,22 @@ void ivp_x87_add_scaled_row(double *target, const double *source, double factor,
             }
         } else {
             int i = 0;
-#if IVP_X87_CERT_NEON
+#if X87_CERT_NEON
             const float64x2_t fv = vdupq_n_f64(factor);
             for (; i + 1 < count; i += 2) {
-                if (!cert_neon_add_scaled_pair(target + i, source + i, fv)) {
+                if (!x87_cert_neon_add_scaled_pair(target + i, source + i, fv)) {
+                    ivp_x87_add_scaled_scalar_range(target + i, source + i, factor, 2);
+                }
+            }
+#elif X87_CERT_SSE2
+            const __m128d fv = _mm_set1_pd(factor);
+            for (; i + 1 < count; i += 2) {
+                if (!x87_cert_sse2_add_scaled_pair(target + i, source + i, fv)) {
                     ivp_x87_add_scaled_scalar_range(target + i, source + i, factor, 2);
                 }
             }
 #endif
-            /* Everything the pair loop left: the odd last element with NEON,
+            /* Everything the pair loop left: the odd last element with SIMD,
              * the whole row without it. */
             if (i < count) {
                 ivp_x87_add_scaled_scalar_range(target + i, source + i, factor, count - i);
@@ -1634,12 +1583,12 @@ void ivp_x87_add_scaled_row(double *target, const double *source, double factor,
 double ivp_x87_dot_product_forward(const double *left, const double *right, int count)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
-        cert_dd_t sum;
-        if (cert_dd_dot_forward(left, right, count, &sum)) {
+    if (x87_cert_round_nearest()) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot_forward(left, right, count, &sum)) {
             if (sum.hi == 0.0 && sum.lo == 0.0 && sum.err == 0.0) return 0.0;
             double res;
-            if (cert_dd_to_double(sum, &res)) return res;
+            if (x87_cert_dd_to_double(sum, &res)) return res;
         }
     }
 #endif
@@ -1662,12 +1611,12 @@ static x87_t ivp_x87_accumulate_dot_product_backward(x87_fp_t fp,
 double ivp_x87_dot_product_backward(const double *left, const double *right, int count)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
-        cert_dd_t sum;
-        if (cert_dd_dot_backward(left, right, count, &sum)) {
+    if (x87_cert_round_nearest()) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot_backward(left, right, count, &sum)) {
             if (sum.hi == 0.0 && sum.lo == 0.0 && sum.err == 0.0) return 0.0;
             double res;
-            if (cert_dd_to_double(sum, &res)) return res;
+            if (x87_cert_dd_to_double(sum, &res)) return res;
         }
     }
 #endif
@@ -1678,12 +1627,12 @@ double ivp_x87_dot_product_backward(const double *left, const double *right, int
 double ivp_x87_back_substitute_lu_row(double value, const double *upper, const double *solution, int count)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && cert_input_safe(value)) {
-        cert_dd_t sum;
-        if (cert_dd_dot_backward(upper, solution, count, &sum)) {
+    if (x87_cert_round_nearest() && x87_cert_input_safe(value)) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot_backward(upper, solution, count, &sum)) {
             if (sum.hi == 0.0 && sum.lo == 0.0 && sum.err == 0.0) return value - 0.0;
             double res;
-            if (cert_dd_to_double(cert_dd_sub(cert_dd_exact(value), sum), &res)) {
+            if (x87_cert_dd_to_double(x87_cert_dd_sub(x87_cert_dd_exact(value), sum), &res)) {
                 return res;
             }
         }
@@ -1704,12 +1653,12 @@ double ivp_x87_indexed_dot_product_with_bias(const double *left, const double *r
                                              const int *indices, int count, double bias)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && cert_input_safe(bias)) {
-        cert_dd_t sum;
-        if (cert_dd_dot_indexed(left, right, indices, count, &sum)) {
+    if (x87_cert_round_nearest() && x87_cert_input_safe(bias)) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot_indexed(left, right, indices, count, &sum)) {
             if (sum.hi == 0.0 && sum.lo == 0.0 && sum.err == 0.0) return 0.0 + bias;
             double res;
-            if (cert_dd_to_double(cert_dd_add_f64(sum, bias), &res)) return res;
+            if (x87_cert_dd_to_double(x87_cert_dd_add_f64(sum, bias), &res)) return res;
         }
     }
 #endif
@@ -1726,12 +1675,12 @@ double ivp_x87_indexed_dot_product_with_bias(const double *left, const double *r
 double ivp_x87_dot_product_residual(const double *left, const double *right, int count, double desired)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && cert_input_safe(desired)) {
-        cert_dd_t sum;
-        if (cert_dd_dot_backward(left, right, count, &sum)) {
+    if (x87_cert_round_nearest() && x87_cert_input_safe(desired)) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot_backward(left, right, count, &sum)) {
             if (sum.hi == 0.0 && sum.lo == 0.0 && sum.err == 0.0) return 0.0 - desired;
             double res;
-            if (cert_dd_to_double(cert_dd_sub_f64(sum, desired), &res)) return res;
+            if (x87_cert_dd_to_double(x87_cert_dd_sub_f64(sum, desired), &res)) return res;
         }
     }
 #endif
@@ -1743,12 +1692,12 @@ double ivp_x87_dot_product_residual(const double *left, const double *right, int
 double ivp_x87_divide_double(double numerator, double denominator)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(numerator) && cert_input_safe(denominator) &&
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(numerator) && x87_cert_input_safe(denominator) &&
         denominator != 0.0) {
         if (numerator == 0.0) return numerator / denominator;
         double res;
-        if (cert_dd_to_double(cert_dd_div_f64(cert_dd_exact(numerator), denominator), &res)) {
+        if (x87_cert_dd_to_double(x87_cert_dd_div_f64(x87_cert_dd_exact(numerator), denominator), &res)) {
             return res;
         }
     }
@@ -1760,11 +1709,11 @@ double ivp_x87_divide_double(double numerator, double denominator)
 double ivp_x87_multiply_double(double left, double right)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(left) && cert_input_safe(right)) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(left) && x87_cert_input_safe(right)) {
         if (left == 0.0 || right == 0.0) return left * right;
         double res;
-        if (cert_dd_to_double(cert_dd_mul_f64(left, right), &res)) return res;
+        if (x87_cert_dd_to_double(x87_cert_dd_mul_f64(left, right), &res)) return res;
     }
 #endif
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
@@ -1775,14 +1724,14 @@ bool ivp_x87_back_substitute_gauss_row(const double *upper, double *solution,
                                        int pivot, int count, double epsilon)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
+    if (x87_cert_round_nearest() &&
         pivot >= 0 && pivot < count &&
-        cert_input_safe(solution[pivot]) &&
-        cert_input_safe(upper[pivot]) &&
-        cert_input_safe(epsilon) && epsilon >= 0.0) {
+        x87_cert_input_safe(solution[pivot]) &&
+        x87_cert_input_safe(upper[pivot]) &&
+        x87_cert_input_safe(epsilon) && epsilon >= 0.0) {
         const int tail = count - pivot - 1;
-        cert_dd_t sum;
-        if (cert_dd_dot_backward(upper + pivot + 1, solution + pivot + 1, tail, &sum)) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot_backward(upper + pivot + 1, solution + pivot + 1, tail, &sum)) {
             const double diag = upper[pivot];
             const double abs_diag = fabs(diag);
             if (sum.hi == 0.0 && sum.lo == 0.0 && sum.err == 0.0) {
@@ -1794,7 +1743,7 @@ bool ivp_x87_back_substitute_gauss_row(const double *upper, double *solution,
                 if (abs_diag < epsilon) {
                     const double thresh = epsilon * 1000.0;
                     const double abs_res = fabs(res_d);
-                    const double margin = CERT_U53_GUARD * (abs_res + thresh) * 4.0;
+                    const double margin = X87_CERT_U53_GUARD * (abs_res + thresh) * 4.0;
                     if (abs_res + margin < thresh) {
                         solution[pivot] = 0.0;
                         return true;
@@ -1808,19 +1757,19 @@ bool ivp_x87_back_substitute_gauss_row(const double *upper, double *solution,
                         return true;
                     }
                     double q;
-                    if (cert_dd_to_double(cert_dd_div_f64(cert_dd_exact(res_d), diag), &q)) {
+                    if (x87_cert_dd_to_double(x87_cert_dd_div_f64(x87_cert_dd_exact(res_d), diag), &q)) {
                         solution[pivot] = q;
                         return true;
                     }
                 }
             } else {
-                cert_dd_t residual = cert_dd_sub(cert_dd_exact(solution[pivot]), sum);
+                x87_cert_dd_t residual = x87_cert_dd_sub(x87_cert_dd_exact(solution[pivot]), sum);
                 /* Sequential x87 subtraction accumulates up to tail * u64 * |solution[pivot]|. */
-                residual.err += (double)(tail + 1) * CERT_U64_GUARD * fabs(solution[pivot]);
+                residual.err += (double)(tail + 1) * X87_CERT_U64_GUARD * fabs(solution[pivot]);
                 if (abs_diag < epsilon) {
                     const double thresh = epsilon * 1000.0;
                     const double abs_res = fabs(residual.hi + residual.lo);
-                    const double margin = residual.err + CERT_U53_GUARD * (abs_res + thresh) * 4.0;
+                    const double margin = residual.err + X87_CERT_U53_GUARD * (abs_res + thresh) * 4.0;
                     if (abs_res + margin < thresh) {
                         solution[pivot] = 0.0;
                         return true;
@@ -1828,9 +1777,9 @@ bool ivp_x87_back_substitute_gauss_row(const double *upper, double *solution,
                     if (abs_res - margin > thresh) {
                         return false;
                     }
-                } else if (diag != 0.0 && cert_input_safe(residual.hi)) {
+                } else if (diag != 0.0 && x87_cert_input_safe(residual.hi)) {
                     double res;
-                    if (cert_dd_to_double(cert_dd_div_f64(residual, diag), &res)) {
+                    if (x87_cert_dd_to_double(x87_cert_dd_div_f64(residual, diag), &res)) {
                         solution[pivot] = res;
                         return true;
                     }
@@ -1845,9 +1794,9 @@ bool ivp_x87_back_substitute_gauss_row(const double *upper, double *solution,
         residual = x87_sub(fp, residual, x87_mul(fp, x87_load(upper[i]), x87_load(solution[i])));
     const x87_t diagonal = x87_load(upper[pivot]);
     const x87_t eps = x87_load(epsilon);
-    if (x87_compare(x87_abs(diagonal), eps) == IVP_EXT80_LESS)
+    if (x87_compare(x87_abs(diagonal), eps) == X87_LESS)
     {
-        if (x87_compare(x87_abs(residual), x87_mul(fp, eps, x87_load(1000.0))) != IVP_EXT80_LESS)
+        if (x87_compare(x87_abs(residual), x87_mul(fp, eps, x87_load(1000.0))) != X87_LESS)
             return false;
         solution[pivot] = 0.0;
         return true;
@@ -1875,7 +1824,7 @@ static inline void ivp_x87_lazy_reciprocal_prepare(ivp_x87_lazy_reciprocal_t *la
 }
 
 /* *element *= 1 / divisor: certified with recip, else on the x87 path. */
-static inline void ivp_x87_cert_scale_element_by_dd(double *element, cert_dd_t recip, double divisor,
+static inline void ivp_x87_cert_scale_element_by_dd(double *element, x87_cert_dd_t recip, double divisor,
                                                     ivp_x87_lazy_reciprocal_t *lazy)
 {
     const double v = *element;
@@ -1883,9 +1832,9 @@ static inline void ivp_x87_cert_scale_element_by_dd(double *element, cert_dd_t r
         *element = v * recip.hi;
         return;
     }
-    if (cert_input_safe(v)) {
+    if (x87_cert_input_safe(v)) {
         double res;
-        if (cert_dd_to_double(cert_dd_mul_by_f64(recip, v), &res)) {
+        if (x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(recip, v), &res)) {
             *element = res;
             return;
         }
@@ -1894,13 +1843,22 @@ static inline void ivp_x87_cert_scale_element_by_dd(double *element, cert_dd_t r
     *element = x87_to_f64(lazy->fp, x87_mul(lazy->fp, lazy->reciprocal, x87_load(v)));
 }
 
-static void ivp_x87_cert_scale_row_by_dd(double *row, int count, cert_dd_t recip, double divisor,
+static void ivp_x87_cert_scale_row_by_dd(double *row, int count, x87_cert_dd_t recip, double divisor,
                                          ivp_x87_lazy_reciprocal_t *lazy)
 {
     int i = 0;
-#if IVP_X87_CERT_NEON
+#if X87_CERT_NEON
     for (; i + 1 < count; i += 2) {
-        if (cert_neon_scale_pair_by_dd(row + i, recip)) {
+        if (x87_cert_neon_scale_pair_by_dd(row + i, recip)) {
+            continue;
+        }
+        for (int k = 0; k < 2; ++k) {
+            ivp_x87_cert_scale_element_by_dd(row + i + k, recip, divisor, lazy);
+        }
+    }
+#elif X87_CERT_SSE2
+    for (; i + 1 < count; i += 2) {
+        if (x87_cert_sse2_scale_pair_by_dd(row + i, recip)) {
             continue;
         }
         for (int k = 0; k < 2; ++k) {
@@ -1919,9 +1877,9 @@ void ivp_x87_scale_rows_by_reciprocal(double divisor,
                                        double *upper, int upper_count)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && divisor != 0.0 && cert_input_safe(divisor)) {
-        const cert_dd_t recip = cert_dd_recip_f64(divisor);
-        if (cert_input_safe(recip.hi)) {
+    if (x87_cert_round_nearest() && divisor != 0.0 && x87_cert_input_safe(divisor)) {
+        const x87_cert_dd_t recip = x87_cert_dd_recip_f64(divisor);
+        if (x87_cert_input_safe(recip.hi)) {
             ivp_x87_lazy_reciprocal_t lazy = {.ready = false};
             ivp_x87_cert_scale_row_by_dd(lower, lower_count, recip, divisor, &lazy);
             ivp_x87_cert_scale_row_by_dd(upper, upper_count, recip, divisor, &lazy);
@@ -1939,13 +1897,13 @@ double ivp_x87_normalize_contact_equations(double *matrix, double *desired, int 
                                            double max_diagonal, double max_desired)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
+    if (x87_cert_round_nearest() &&
         max_diagonal != 0.0 && max_desired != 0.0 &&
-        cert_input_safe(max_diagonal) && cert_input_safe(max_desired)) {
-        const cert_dd_t mat_scale = cert_dd_recip_f64(max_diagonal);
+        x87_cert_input_safe(max_diagonal) && x87_cert_input_safe(max_desired)) {
+        const x87_cert_dd_t mat_scale = x87_cert_dd_recip_f64(max_diagonal);
         double des_scale;
-        if (cert_dd_to_double(cert_dd_recip_f64(max_desired), &des_scale) &&
-            cert_input_safe(mat_scale.hi) && cert_input_safe(des_scale)) {
+        if (x87_cert_dd_to_double(x87_cert_dd_recip_f64(max_desired), &des_scale) &&
+            x87_cert_input_safe(mat_scale.hi) && x87_cert_input_safe(des_scale)) {
             /* The x87 path's reciprocal is the matrix scale 1 / max_diagonal. */
             ivp_x87_lazy_reciprocal_t lazy = {.ready = false};
             for (int i = 0; i < count; ++i) {
@@ -1958,9 +1916,9 @@ double ivp_x87_normalize_contact_equations(double *matrix, double *desired, int 
                     desired[i] = v * des_scale;
                     continue;
                 }
-                if (cert_input_safe(v)) {
+                if (x87_cert_input_safe(v)) {
                     double res;
-                    if (cert_dd_to_double(cert_dd_mul_f64(v, des_scale), &res)) {
+                    if (x87_cert_dd_to_double(x87_cert_dd_mul_f64(v, des_scale), &res)) {
                         desired[i] = res;
                         continue;
                     }
@@ -1969,7 +1927,7 @@ double ivp_x87_normalize_contact_equations(double *matrix, double *desired, int 
                 desired[i] = x87_to_f64(lazy.fp, x87_mul(lazy.fp, x87_load(v), x87_load(des_scale)));
             }
             double ret_val;
-            if (!cert_dd_to_double(cert_dd_mul_by_f64(mat_scale, max_desired), &ret_val)) {
+            if (!x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(mat_scale, max_desired), &ret_val)) {
                 ivp_x87_lazy_reciprocal_prepare(&lazy, max_diagonal);
                 ret_val = x87_to_f64(lazy.fp, x87_mul(lazy.fp, lazy.reciprocal, x87_load(max_desired)));
             }
@@ -1997,42 +1955,42 @@ bool ivp_x87_solve_tangent_impulses(double m00_value, double m01_value, double m
                                     const ivp_vec3f_t *velocity, double inv_step, ivp_vec3f_t *impulses)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(m00_value) && cert_input_safe(m01_value) &&
-        cert_input_safe(m11_value) && cert_input_safe(inv_step) &&
-        cert_input_safe_f32(span[0]) && cert_input_safe_f32(span[1]) &&
-        cert_input_safe_f32(velocity->k[0]) && cert_input_safe_f32(velocity->k[1])) {
-        const cert_dd_t det = cert_dd_sub(
-            cert_dd_mul_f64(m00_value, m11_value),
-            cert_dd_mul_f64(m01_value, m01_value));
-        if (cert_input_safe(det.hi)) {
-            const cert_dd_t det2 = cert_dd_mul(det, det);
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(m00_value) && x87_cert_input_safe(m01_value) &&
+        x87_cert_input_safe(m11_value) && x87_cert_input_safe(inv_step) &&
+        x87_cert_input_safe_f32(span[0]) && x87_cert_input_safe_f32(span[1]) &&
+        x87_cert_input_safe_f32(velocity->k[0]) && x87_cert_input_safe_f32(velocity->k[1])) {
+        const x87_cert_dd_t det = x87_cert_dd_sub(
+            x87_cert_dd_mul_f64(m00_value, m11_value),
+            x87_cert_dd_mul_f64(m01_value, m01_value));
+        if (x87_cert_input_safe(det.hi)) {
+            const x87_cert_dd_t det2 = x87_cert_dd_mul(det, det);
             if (det2.hi + fabs(det2.lo) + det2.err < 1.0e-38 * (1.0 - 1.0e-6)) {
                 return false;
             }
             if (det2.hi - fabs(det2.lo) - det2.err > 1.0e-38 * (1.0 + 1.0e-6)) {
-                cert_dd_t recip;
-                if (cert_dd_div_scalar_by_dd(1.0, det, &recip)) {
+                x87_cert_dd_t recip;
+                if (x87_cert_dd_div_scalar_by_dd(1.0, det, &recip)) {
                     double inv00, inv01;
-                    const cert_dd_t inv11 = cert_dd_mul_by_f64(recip, m00_value);
-                    const cert_dd_t a = cert_dd_sub_f64(
-                        cert_dd_mul_f64((double)span[0], inv_step),
+                    const x87_cert_dd_t inv11 = x87_cert_dd_mul_by_f64(recip, m00_value);
+                    const x87_cert_dd_t a = x87_cert_dd_sub_f64(
+                        x87_cert_dd_mul_f64((double)span[0], inv_step),
                         (double)velocity->k[0]);
-                    const cert_dd_t b = cert_dd_sub_f64(
-                        cert_dd_mul_f64((double)span[1], inv_step),
+                    const x87_cert_dd_t b = x87_cert_dd_sub_f64(
+                        x87_cert_dd_mul_f64((double)span[1], inv_step),
                         (double)velocity->k[1]);
-                    if (cert_dd_to_double(cert_dd_mul_by_f64(recip, m11_value), &inv00) &&
-                        cert_dd_to_double(cert_dd_neg(cert_dd_mul_by_f64(recip, m01_value)), &inv01) &&
-                        cert_input_safe(inv00) && cert_input_safe(inv01) &&
-                        cert_input_safe(inv11.hi) &&
-                        cert_input_safe(a.hi) && cert_input_safe(b.hi)) {
+                    if (x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(recip, m11_value), &inv00) &&
+                        x87_cert_dd_to_double(x87_cert_dd_neg(x87_cert_dd_mul_by_f64(recip, m01_value)), &inv01) &&
+                        x87_cert_input_safe(inv00) && x87_cert_input_safe(inv01) &&
+                        x87_cert_input_safe(inv11.hi) &&
+                        x87_cert_input_safe(a.hi) && x87_cert_input_safe(b.hi)) {
                         float imp0, imp1;
-                        if (cert_dd_to_float(
-                                cert_dd_add(cert_dd_mul_by_f64(b, inv01),
-                                            cert_dd_mul_by_f64(a, inv00)), &imp0) &&
-                            cert_dd_to_float(
-                                cert_dd_add(cert_dd_mul(inv11, b),
-                                            cert_dd_mul_by_f64(a, inv01)), &imp1)) {
+                        if (x87_cert_dd_to_float(
+                                x87_cert_dd_add(x87_cert_dd_mul_by_f64(b, inv01),
+                                            x87_cert_dd_mul_by_f64(a, inv00)), &imp0) &&
+                            x87_cert_dd_to_float(
+                                x87_cert_dd_add(x87_cert_dd_mul(inv11, b),
+                                            x87_cert_dd_mul_by_f64(a, inv01)), &imp1)) {
                             impulses->k[0] = imp0;
                             impulses->k[1] = imp1;
                             return true;
@@ -2051,8 +2009,8 @@ bool ivp_x87_solve_tangent_impulses(double m00_value, double m01_value, double m
     const x87_t m01 = x87_load(m01_value);
     const x87_t m11 = x87_load(m11_value);
     const x87_t det = x87_sub(fp, x87_mul(fp, m00, m11), x87_mul(fp, m01, m01));
-    const ivp_ext80_rel_t relation = x87_compare(x87_mul(fp, det, det), x87_load(1e-38));
-    if (relation == IVP_EXT80_LESS || relation == IVP_EXT80_UNORDERED)
+    const x87_rel_t relation = x87_compare(x87_mul(fp, det, det), x87_load(1e-38));
+    if (relation == X87_LESS || relation == X87_UNORDERED)
         return false;
 
     const x87_t reciprocal = x87_div(fp, x87_load(1.0), det);
@@ -2087,45 +2045,45 @@ void ivp_x87_contact_normal_jacobian(const ivp_mat3r_t *rotation, const ivp_vec3
     const ivp_vec3f_t *point, bool second_body, ivp_vec3f_t *jacobian)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(point->k[0]) && cert_input_safe_f32(point->k[1]) && cert_input_safe_f32(point->k[2])) {
-        cert_dd_t ln0, ln1_dd, ln2_dd;
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(point->k[0]) && x87_cert_input_safe_f32(point->k[1]) && x87_cert_input_safe_f32(point->k[2])) {
+        x87_cert_dd_t ln0, ln1_dd, ln2_dd;
         float ln1_f, ln2_f;
-        if (cert_dd_dot3(
+        if (x87_cert_dd_dot3(
                 (double)rotation->rows[0].k[0], (double)normal->k[0],
                 (double)rotation->rows[1].k[0], (double)normal->k[1],
                 (double)rotation->rows[2].k[0], (double)normal->k[2], &ln0) &&
-            cert_dd_dot3(
+            x87_cert_dd_dot3(
                 (double)rotation->rows[0].k[1], (double)normal->k[0],
                 (double)rotation->rows[1].k[1], (double)normal->k[1],
                 (double)rotation->rows[2].k[1], (double)normal->k[2], &ln1_dd) &&
-            cert_dd_dot3(
+            x87_cert_dd_dot3(
                 (double)rotation->rows[0].k[2], (double)normal->k[0],
                 (double)rotation->rows[1].k[2], (double)normal->k[1],
                 (double)rotation->rows[2].k[2], (double)normal->k[2], &ln2_dd) &&
-            cert_dd_to_float(ln1_dd, &ln1_f) &&
-            cert_dd_to_float(ln2_dd, &ln2_f) &&
-            cert_input_safe(ln0.hi)) {
+            x87_cert_dd_to_float(ln1_dd, &ln1_f) &&
+            x87_cert_dd_to_float(ln2_dd, &ln2_f) &&
+            x87_cert_input_safe(ln0.hi)) {
             const double px = (double)point->k[0];
             const double py = (double)point->k[1];
             const double pz = (double)point->k[2];
             const double ln1 = (double)ln1_f;
             const double ln2 = (double)ln2_f;
-            const cert_dd_t j0 = cert_dd_sub(cert_dd_mul_f64(ln2, py),
-                                             cert_dd_mul_f64(ln1, pz));
-            const cert_dd_t j1 = cert_dd_sub(cert_dd_mul_by_f64(ln0, pz),
-                                             cert_dd_mul_f64(ln2, px));
-            const cert_dd_t p2b_dd = cert_dd_mul_by_f64(ln0, py);
+            const x87_cert_dd_t j0 = x87_cert_dd_sub(x87_cert_dd_mul_f64(ln2, py),
+                                             x87_cert_dd_mul_f64(ln1, pz));
+            const x87_cert_dd_t j1 = x87_cert_dd_sub(x87_cert_dd_mul_by_f64(ln0, pz),
+                                             x87_cert_dd_mul_f64(ln2, px));
+            const x87_cert_dd_t p2b_dd = x87_cert_dd_mul_by_f64(ln0, py);
             double p2b;
             const double p2a = ln1 * px; /* float * float is exact in double */
             float out[3];
-            /* cert_dd_to_double keeps the sign of an exact zero: x87 rounds
+            /* x87_cert_dd_to_double keeps the sign of an exact zero: x87 rounds
              * ln0 * (-0) to -0.0, and -0 - (-0) must give +0. */
-            if (cert_dd_to_double(p2b_dd, &p2b)) {
-                const cert_dd_t j2 = cert_dd_sub_f64(cert_dd_exact(p2a), p2b);
-                if (cert_dd_to_float(j0, &out[0]) &&
-                    cert_dd_to_float(j1, &out[1]) &&
-                    cert_dd_to_float(j2, &out[2])) {
+            if (x87_cert_dd_to_double(p2b_dd, &p2b)) {
+                const x87_cert_dd_t j2 = x87_cert_dd_sub_f64(x87_cert_dd_exact(p2a), p2b);
+                if (x87_cert_dd_to_float(j0, &out[0]) &&
+                    x87_cert_dd_to_float(j1, &out[1]) &&
+                    x87_cert_dd_to_float(j2, &out[2])) {
                     jacobian->k[0] = out[0];
                     jacobian->k[1] = out[1];
                     jacobian->k[2] = out[2];
@@ -2163,22 +2121,22 @@ void ivp_x87_inverse_transform_contact_point(const ivp_transform_r_t *transform,
                                              const ivp_vec3r_t *world, ivp_vec3f_t *local)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe((double)world->k[0]) &&
-        cert_input_safe((double)world->k[1]) &&
-        cert_input_safe((double)world->k[2]) &&
-        cert_input_safe((double)transform->pos.k[0]) &&
-        cert_input_safe((double)transform->pos.k[1]) &&
-        cert_input_safe((double)transform->pos.k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe((double)world->k[0]) &&
+        x87_cert_input_safe((double)world->k[1]) &&
+        x87_cert_input_safe((double)world->k[2]) &&
+        x87_cert_input_safe((double)transform->pos.k[0]) &&
+        x87_cert_input_safe((double)transform->pos.k[1]) &&
+        x87_cert_input_safe((double)transform->pos.k[2])) {
         double off[3];
         bool ok = true;
         for (int axis = 0; axis < 3; ++axis) {
             const double w = (double)world->k[axis];
             const double p = (double)transform->pos.k[axis];
-            const cert_dd_t d = cert_dd_sub_f64(cert_dd_exact(w), p);
+            const x87_cert_dd_t d = x87_cert_dd_sub_f64(x87_cert_dd_exact(w), p);
             if (w == p) {
                 off[axis] = w - p;
-            } else if (!cert_dd_to_double(d, &off[axis])) {
+            } else if (!x87_cert_dd_to_double(d, &off[axis])) {
                 ok = false;
                 break;
             }
@@ -2186,12 +2144,12 @@ void ivp_x87_inverse_transform_contact_point(const ivp_transform_r_t *transform,
         if (ok) {
             float res[3];
             for (int axis = 0; axis < 3; ++axis) {
-                cert_dd_t sum;
-                if (!cert_dd_dot3(
+                x87_cert_dd_t sum;
+                if (!x87_cert_dd_dot3(
                         off[0], (double)transform->rot.rows[0].k[axis],
                         off[1], (double)transform->rot.rows[1].k[axis],
                         off[2], (double)transform->rot.rows[2].k[axis], &sum) ||
-                    !cert_dd_to_float(sum, &res[axis])) {
+                    !x87_cert_dd_to_float(sum, &res[axis])) {
                     ok = false;
                     break;
                 }
@@ -2226,39 +2184,39 @@ static inline bool ivp_x87_cert_project_reaction_lever_arm(const ivp_mat3r_t *ro
                                                            const ivp_vec3f_t *point,
                                                            const ivp_vec3f_t *direction,
                                                            float lever_arm[3],
-                                                           cert_dd_t *projected_z)
+                                                           x87_cert_dd_t *projected_z)
 {
-    if (!cert_input_safe_f32(point->k[0]) || !cert_input_safe_f32(point->k[1]) || !cert_input_safe_f32(point->k[2]) ||
-        !cert_input_safe_f32(direction->k[0]) || !cert_input_safe_f32(direction->k[1]) || !cert_input_safe_f32(direction->k[2])) {
+    if (!x87_cert_input_safe_f32(point->k[0]) || !x87_cert_input_safe_f32(point->k[1]) || !x87_cert_input_safe_f32(point->k[2]) ||
+        !x87_cert_input_safe_f32(direction->k[0]) || !x87_cert_input_safe_f32(direction->k[1]) || !x87_cert_input_safe_f32(direction->k[2])) {
         return false;
     }
-    cert_dd_t cross[3];
+    x87_cert_dd_t cross[3];
     for (int axis = 0; axis < 3; ++axis) {
         const int y = (axis + 1) % 3, z = (axis + 2) % 3;
         const double p0 = (double)point->k[y] * (double)direction->k[z];
         const double p1 = (double)direction->k[y] * (double)point->k[z];
-        cross[axis] = cert_dd_sub_f64(cert_dd_exact(p0), p1);
+        cross[axis] = x87_cert_dd_sub_f64(x87_cert_dd_exact(p0), p1);
     }
     float c2_f;
-    if (!cert_dd_to_float(cross[2], &c2_f)) return false;
-    cross[2] = cert_dd_exact((double)c2_f);
-    if (!cert_input_safe(cross[0].hi) || !cert_input_safe(cross[1].hi) || !cert_input_safe(cross[2].hi)) {
+    if (!x87_cert_dd_to_float(cross[2], &c2_f)) return false;
+    cross[2] = x87_cert_dd_exact((double)c2_f);
+    if (!x87_cert_input_safe(cross[0].hi) || !x87_cert_input_safe(cross[1].hi) || !x87_cert_input_safe(cross[2].hi)) {
         return false;
     }
     float out[3];
-    cert_dd_t proj = cert_dd_exact(0.0);
+    x87_cert_dd_t proj = x87_cert_dd_exact(0.0);
     for (int axis = 0; axis < 3; ++axis) {
         const double r0 = (double)rotation->rows[0].k[axis];
         const double r1 = (double)rotation->rows[1].k[axis];
         const double r2 = (double)rotation->rows[2].k[axis];
-        if (!cert_input_safe(r0) || !cert_input_safe(r1) || !cert_input_safe(r2)) {
+        if (!x87_cert_input_safe(r0) || !x87_cert_input_safe(r1) || !x87_cert_input_safe(r2)) {
             return false;
         }
-        proj = cert_dd_add(
-            cert_dd_add(cert_dd_mul_by_f64(cross[2], r2),
-                        cert_dd_mul_by_f64(cross[1], r1)),
-            cert_dd_mul_by_f64(cross[0], r0));
-        if (!cert_dd_to_float(proj, &out[axis])) return false;
+        proj = x87_cert_dd_add(
+            x87_cert_dd_add(x87_cert_dd_mul_by_f64(cross[2], r2),
+                        x87_cert_dd_mul_by_f64(cross[1], r1)),
+            x87_cert_dd_mul_by_f64(cross[0], r0));
+        if (!x87_cert_dd_to_float(proj, &out[axis])) return false;
     }
     lever_arm[0] = out[0];
     lever_arm[1] = out[1];
@@ -2272,7 +2230,7 @@ void ivp_x87_reaction_lever_arm(const ivp_mat3r_t *rotation, const ivp_vec3f_t *
                                 const ivp_vec3f_t *direction, float lever_arm[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
+    if (x87_cert_round_nearest() &&
         ivp_x87_cert_project_reaction_lever_arm(rotation, point, direction, lever_arm, NULL)) {
         return;
     }
@@ -2287,16 +2245,16 @@ double ivp_x87_reaction_normal_diagonal(const ivp_mat3r_t *rotation, const ivp_v
                                         float weighted_lever_arm[3], double previous)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(inverse_inertia[0]) &&
-        cert_input_safe_f32(inverse_inertia[1]) &&
-        cert_input_safe_f32(inverse_inertia[2]) &&
-        cert_input_safe_f32(inverse_mass) &&
-        cert_input_safe(previous)) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(inverse_inertia[0]) &&
+        x87_cert_input_safe_f32(inverse_inertia[1]) &&
+        x87_cert_input_safe_f32(inverse_inertia[2]) &&
+        x87_cert_input_safe_f32(inverse_mass) &&
+        x87_cert_input_safe(previous)) {
         float tmp_lever[3];
-        cert_dd_t proj_z;
+        x87_cert_dd_t proj_z;
         if (ivp_x87_cert_project_reaction_lever_arm(rotation, point, direction, tmp_lever, &proj_z) &&
-            cert_input_safe(proj_z.hi)) {
+            x87_cert_input_safe(proj_z.hi)) {
             const double x = (double)tmp_lever[0];
             const double y = (double)tmp_lever[1];
             const double z = (double)tmp_lever[2];
@@ -2304,15 +2262,15 @@ double ivp_x87_reaction_normal_diagonal(const ivp_mat3r_t *rotation, const ivp_v
             const double wy_exact = y * (double)inverse_inertia[1];
             const float wx_f = (float)wx_exact;
             const float wy_f = (float)wy_exact;
-            const cert_dd_t wz_dd = cert_dd_mul_by_f64(proj_z, (double)inverse_inertia[2]);
+            const x87_cert_dd_t wz_dd = x87_cert_dd_mul_by_f64(proj_z, (double)inverse_inertia[2]);
             float wz_f;
-            if (cert_dd_to_float(wz_dd, &wz_f) && cert_input_safe(wz_dd.hi)) {
-                cert_dd_t diag = cert_dd_add_f64(cert_dd_mul_f64(wy_exact, y), (double)inverse_mass);
-                diag = cert_dd_add(diag, cert_dd_mul_by_f64(wz_dd, z));
-                diag = cert_dd_add(diag, cert_dd_mul_f64((double)wx_f, x));
-                diag = cert_dd_add_f64(diag, previous);
+            if (x87_cert_dd_to_float(wz_dd, &wz_f) && x87_cert_input_safe(wz_dd.hi)) {
+                x87_cert_dd_t diag = x87_cert_dd_add_f64(x87_cert_dd_mul_f64(wy_exact, y), (double)inverse_mass);
+                diag = x87_cert_dd_add(diag, x87_cert_dd_mul_by_f64(wz_dd, z));
+                diag = x87_cert_dd_add(diag, x87_cert_dd_mul_f64((double)wx_f, x));
+                diag = x87_cert_dd_add_f64(diag, previous);
                 double res;
-                if (cert_dd_to_double(diag, &res)) {
+                if (x87_cert_dd_to_double(diag, &res)) {
                     lever_arm[0] = tmp_lever[0];
                     lever_arm[1] = tmp_lever[1];
                     lever_arm[2] = tmp_lever[2];
@@ -2348,16 +2306,16 @@ double ivp_x87_reaction_tangent_diagonal(const float lever_arm[3], const float w
                                          float inverse_mass, double previous)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(inverse_mass) && cert_input_safe(previous)) {
-        cert_dd_t sum;
-        if (cert_dd_dot3_f32(
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(inverse_mass) && x87_cert_input_safe(previous)) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot3_f32(
                 lever_arm[0], weighted_lever_arm[0],
                 lever_arm[1], weighted_lever_arm[1],
                 lever_arm[2], weighted_lever_arm[2], &sum)) {
-            const cert_dd_t d = cert_dd_add_f64(cert_dd_add_f64(sum, (double)inverse_mass), previous);
+            const x87_cert_dd_t d = x87_cert_dd_add_f64(x87_cert_dd_add_f64(sum, (double)inverse_mass), previous);
             double res;
-            if (cert_dd_to_double(d, &res)) return res;
+            if (x87_cert_dd_to_double(d, &res)) return res;
         }
     }
 #endif
@@ -2373,14 +2331,14 @@ double ivp_x87_reaction_tangent_coupling(const float lever_arm[3], const float w
                                          double previous)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && cert_input_safe(previous)) {
-        cert_dd_t sum;
-        if (cert_dd_dot3_f32(
+    if (x87_cert_round_nearest() && x87_cert_input_safe(previous)) {
+        x87_cert_dd_t sum;
+        if (x87_cert_dd_dot3_f32(
                 lever_arm[0], weighted_lever_arm[0],
                 lever_arm[1], weighted_lever_arm[1],
                 lever_arm[2], weighted_lever_arm[2], &sum)) {
             double res;
-            if (cert_dd_to_double(cert_dd_add_f64(sum, previous), &res)) return res;
+            if (x87_cert_dd_to_double(x87_cert_dd_add_f64(sum, previous), &res)) return res;
         }
     }
 #endif
@@ -2396,10 +2354,10 @@ void ivp_x87_surface_speed(const ivp_mat3r_t *rotation, const ivp_vec3f_t *point
                            ivp_vec3f_t *velocity)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(point->k[0]) && cert_input_safe_f32(point->k[1]) && cert_input_safe_f32(point->k[2]) &&
-        cert_input_safe_f32(angular_speed->k[0]) && cert_input_safe_f32(angular_speed->k[1]) && cert_input_safe_f32(angular_speed->k[2]) &&
-        cert_input_safe_f32(linear_speed->k[0]) && cert_input_safe_f32(linear_speed->k[1]) && cert_input_safe_f32(linear_speed->k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(point->k[0]) && x87_cert_input_safe_f32(point->k[1]) && x87_cert_input_safe_f32(point->k[2]) &&
+        x87_cert_input_safe_f32(angular_speed->k[0]) && x87_cert_input_safe_f32(angular_speed->k[1]) && x87_cert_input_safe_f32(angular_speed->k[2]) &&
+        x87_cert_input_safe_f32(linear_speed->k[0]) && x87_cert_input_safe_f32(linear_speed->k[1]) && x87_cert_input_safe_f32(linear_speed->k[2])) {
         /* Certified-f64: outputs are binary32 (29 guard bits in hardware double). */
         const double ax = (double)angular_speed->k[0];
         const double ay = (double)angular_speed->k[1];
@@ -2413,11 +2371,11 @@ void ivp_x87_surface_speed(const ivp_mat3r_t *rotation, const ivp_vec3f_t *point
         const double c0 = c0_p0 - c0_p1;
         const double c1 = c1_p0 - c1_p1;
         const double c2_raw = c2_p0 - c2_p1;
-        const double c0_err = (c0_p0 == c0_p1) ? 0.0 : (2.0 * CERT_U53_GUARD) * (fabs(c0_p0) + fabs(c0_p1));
-        const double c1_err = (c1_p0 == c1_p1) ? 0.0 : (2.0 * CERT_U53_GUARD) * (fabs(c1_p0) + fabs(c1_p1));
-        const double c2_err = (c2_p0 == c2_p1) ? 0.0 : (2.0 * CERT_U53_GUARD) * (fabs(c2_p0) + fabs(c2_p1));
+        const double c0_err = (c0_p0 == c0_p1) ? 0.0 : (2.0 * X87_CERT_U53_GUARD) * (fabs(c0_p0) + fabs(c0_p1));
+        const double c1_err = (c1_p0 == c1_p1) ? 0.0 : (2.0 * X87_CERT_U53_GUARD) * (fabs(c1_p0) + fabs(c1_p1));
+        const double c2_err = (c2_p0 == c2_p1) ? 0.0 : (2.0 * X87_CERT_U53_GUARD) * (fabs(c2_p0) + fabs(c2_p1));
         float c2_f;
-        if (cert_to_float(c2_raw, c2_err, &c2_f)) {
+        if (x87_cert_to_float(c2_raw, c2_err, &c2_f)) {
             const double c2 = (double)c2_f;
             float res[3];
             bool ok = true;
@@ -2426,7 +2384,7 @@ void ivp_x87_surface_speed(const ivp_mat3r_t *rotation, const ivp_vec3f_t *point
                 const double r0 = (double)row[0];
                 const double r1 = (double)row[1];
                 const double r2 = (double)row[2];
-                if (!cert_input_safe(r0) || !cert_input_safe(r1) || !cert_input_safe(r2)) {
+                if (!x87_cert_input_safe(r0) || !x87_cert_input_safe(r1) || !x87_cert_input_safe(r2)) {
                     ok = false;
                     break;
                 }
@@ -2436,20 +2394,20 @@ void ivp_x87_surface_speed(const ivp_mat3r_t *rotation, const ivp_vec3f_t *point
                 const double w = (t2 + t1) + t0;
                 const double w_mag = fabs(t0) + fabs(t1) + fabs(t2);
                 const double w_err = c0_err * fabs(r0) + c1_err * fabs(r1)
-                                   + (6.0 * CERT_U53_GUARD) * w_mag;
+                                   + (6.0 * X87_CERT_U53_GUARD) * w_mag;
                 const double lv = (double)linear_speed->k[axis];
                 if (axis != 2) {
                     float wf;
-                    if (!cert_to_float(w, w_err, &wf)) { ok = false; break; }
+                    if (!x87_cert_to_float(w, w_err, &wf)) { ok = false; break; }
                     const double s = (double)wf + lv;
                     const double s_err = (s == 0.0 && (wf == 0.0f || (double)wf == -lv))
-                        ? 0.0 : (2.0 * CERT_U53_GUARD) * fabs(s);
-                    if (!cert_to_float(s, s_err, &res[axis])) { ok = false; break; }
+                        ? 0.0 : (2.0 * X87_CERT_U53_GUARD) * fabs(s);
+                    if (!x87_cert_to_float(s, s_err, &res[axis])) { ok = false; break; }
                 } else {
                     const double s = w + lv;
                     const double s_err = (w_err == 0.0 && s == 0.0)
-                        ? 0.0 : w_err + (4.0 * CERT_U53_GUARD) * (fabs(w) + fabs(lv) + fabs(s));
-                    if (!cert_to_float(s, s_err, &res[2])) { ok = false; break; }
+                        ? 0.0 : w_err + (4.0 * X87_CERT_U53_GUARD) * (fabs(w) + fabs(lv) + fabs(s));
+                    if (!x87_cert_to_float(s, s_err, &res[2])) { ok = false; break; }
                 }
             }
             if (ok) {
@@ -2488,12 +2446,12 @@ void ivp_x87_test_push(const ivp_vec3f_t *point, const ivp_vec3f_t *local_impuls
                        ivp_vec3f_t *angular_speed)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(point->k[0]) && cert_input_safe_f32(point->k[1]) && cert_input_safe_f32(point->k[2]) &&
-        cert_input_safe_f32(local_impulse->k[0]) && cert_input_safe_f32(local_impulse->k[1]) && cert_input_safe_f32(local_impulse->k[2]) &&
-        cert_input_safe_f32(world_impulse->k[0]) && cert_input_safe_f32(world_impulse->k[1]) && cert_input_safe_f32(world_impulse->k[2]) &&
-        cert_input_safe_f32(inverse_mass) &&
-        cert_input_safe_f32(inverse_inertia->k[0]) && cert_input_safe_f32(inverse_inertia->k[1]) && cert_input_safe_f32(inverse_inertia->k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(point->k[0]) && x87_cert_input_safe_f32(point->k[1]) && x87_cert_input_safe_f32(point->k[2]) &&
+        x87_cert_input_safe_f32(local_impulse->k[0]) && x87_cert_input_safe_f32(local_impulse->k[1]) && x87_cert_input_safe_f32(local_impulse->k[2]) &&
+        x87_cert_input_safe_f32(world_impulse->k[0]) && x87_cert_input_safe_f32(world_impulse->k[1]) && x87_cert_input_safe_f32(world_impulse->k[2]) &&
+        x87_cert_input_safe_f32(inverse_mass) &&
+        x87_cert_input_safe_f32(inverse_inertia->k[0]) && x87_cert_input_safe_f32(inverse_inertia->k[1]) && x87_cert_input_safe_f32(inverse_inertia->k[2])) {
         /* Certified-f64: outputs are binary32 and float*float products are exact in double. */
         float ang[3];
         bool ok = true;
@@ -2502,17 +2460,17 @@ void ivp_x87_test_push(const ivp_vec3f_t *point, const ivp_vec3f_t *local_impuls
             const double p0 = (double)point->k[y] * (double)local_impulse->k[z];
             const double p1 = (double)local_impulse->k[y] * (double)point->k[z];
             const double c = p0 - p1;
-            const double c_err = (p0 == p1) ? 0.0 : (2.0 * CERT_U53_GUARD) * (fabs(p0) + fabs(p1));
+            const double c_err = (p0 == p1) ? 0.0 : (2.0 * X87_CERT_U53_GUARD) * (fabs(p0) + fabs(p1));
             const double inv_i = (double)inverse_inertia->k[axis];
             if (axis == 2) {
                 float c2_f;
-                if (!cert_to_float(c, c_err, &c2_f)) { ok = false; break; }
+                if (!x87_cert_to_float(c, c_err, &c2_f)) { ok = false; break; }
                 ang[2] = (float)((double)c2_f * inv_i);
             } else {
                 const double a = c * inv_i;
                 const double a_err = (p0 == p1 || inv_i == 0.0) ? 0.0
-                    : c_err * fabs(inv_i) + (2.0 * CERT_U53_GUARD) * fabs(a);
-                if (!cert_to_float(a, a_err, &ang[axis])) { ok = false; break; }
+                    : c_err * fabs(inv_i) + (2.0 * X87_CERT_U53_GUARD) * fabs(a);
+                if (!x87_cert_to_float(a, a_err, &ang[axis])) { ok = false; break; }
             }
         }
         if (ok) {
@@ -2551,18 +2509,18 @@ void ivp_x87_accumulate_friction_easing(float span[2], const ivp_vec3f_t tangent
                                         const ivp_vec3f_t *delta)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(span[0]) && cert_input_safe_f32(span[1])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(span[0]) && x87_cert_input_safe_f32(span[1])) {
         float res[2];
         bool ok = true;
         for (int i = 0; i < 2; ++i) {
-            cert_dd_t proj;
-            if (!cert_dd_dot3(
+            x87_cert_dd_t proj;
+            if (!x87_cert_dd_dot3(
                     (double)tangent[i].k[0], (double)delta->k[0],
                     (double)tangent[i].k[1], (double)delta->k[1],
                     (double)tangent[i].k[2], (double)delta->k[2],
                     &proj) ||
-                !cert_dd_to_float(cert_dd_add_f64(proj, (double)span[i]), &res[i])) {
+                !x87_cert_dd_to_float(x87_cert_dd_add_f64(proj, (double)span[i]), &res[i])) {
                 ok = false;
                 break;
             }
@@ -2618,18 +2576,18 @@ float ivp_x87_point_face_distance(const ivp_vec3r_t *normal, const ivp_vec3r_t *
                                   const ivp_vec3f_t *face_point)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
-        cert_dd_t pp, fp_dd;
-        if (cert_dd_dot3(
+    if (x87_cert_round_nearest()) {
+        x87_cert_dd_t pp, fp_dd;
+        if (x87_cert_dd_dot3(
                 (double)normal->k[0], (double)point->k[0],
                 (double)normal->k[1], (double)point->k[1],
                 (double)normal->k[2], (double)point->k[2], &pp) &&
-            cert_dd_dot3(
+            x87_cert_dd_dot3(
                 (double)normal->k[0], (double)face_point->k[0],
                 (double)normal->k[1], (double)face_point->k[1],
                 (double)normal->k[2], (double)face_point->k[2], &fp_dd)) {
             float res;
-            if (cert_dd_to_float(cert_dd_sub(pp, fp_dd), &res)) return res;
+            if (x87_cert_dd_to_float(x87_cert_dd_sub(pp, fp_dd), &res)) return res;
         }
     }
 #endif
@@ -2651,7 +2609,7 @@ double ivp_x87_rotational_separation_speed(const ivp_vec3f_t *angular_speed,
 {
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
     x87_t square = x87_mul(fp, ivp_x87_point_square(fp, x87_load3(angular_speed->k)), x87_load(0.000025));
-    if (x87_compare(square, x87_load(0.25)) == IVP_EXT80_GREATER)
+    if (x87_compare(square, x87_load(0.25)) == X87_GREATER)
         square = x87_load(0.25);
 
     const x87_t angle = x87_sqrt(fp, square);
@@ -2711,12 +2669,12 @@ static void ivp_x87_rotate3d_impl(x87_fp_t fp, const double rotation[3][3], bool
 void ivp_x87_rotate3d(const double rotation[3][3], const double local[3], double world[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
+    if (x87_cert_round_nearest()) {
         double res[3];
         bool ok = true;
         for (int axis = 0; axis < 3; ++axis) {
-            cert_dd_t sum;
-            if (!cert_dd_dot3(rotation[axis][0], local[0],
+            x87_cert_dd_t sum;
+            if (!x87_cert_dd_dot3(rotation[axis][0], local[0],
                               rotation[axis][1], local[1],
                               rotation[axis][2], local[2], &sum)) {
                 ok = false;
@@ -2728,7 +2686,7 @@ void ivp_x87_rotate3d(const double rotation[3][3], const double local[3], double
                 const double p1 = rotation[axis][1] * local[1];
                 const double p2 = rotation[axis][2] * local[2];
                 res[axis] = (axis == 0) ? ((p2 + p1) + p0) : ((p0 + p2) + p1);
-            } else if (!cert_dd_to_double(sum, &res[axis])) {
+            } else if (!x87_cert_dd_to_double(sum, &res[axis])) {
                 ok = false;
                 break;
             }
@@ -2748,12 +2706,12 @@ void ivp_x87_rotate3d(const double rotation[3][3], const double local[3], double
 void ivp_x87_inverse_rotate3d(const double rotation[3][3], const double world[3], double local[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
+    if (x87_cert_round_nearest()) {
         double res[3];
         bool ok = true;
         for (int axis = 0; axis < 3; ++axis) {
-            cert_dd_t sum;
-            if (!cert_dd_dot3(rotation[0][axis], world[0],
+            x87_cert_dd_t sum;
+            if (!x87_cert_dd_dot3(rotation[0][axis], world[0],
                               rotation[1][axis], world[1],
                               rotation[2][axis], world[2], &sum)) {
                 ok = false;
@@ -2764,7 +2722,7 @@ void ivp_x87_inverse_rotate3d(const double rotation[3][3], const double world[3]
                 const double p1 = rotation[1][axis] * world[1];
                 const double p2 = rotation[2][axis] * world[2];
                 res[axis] = (axis == 0) ? ((p2 + p1) + p0) : ((p0 + p2) + p1);
-            } else if (!cert_dd_to_double(sum, &res[axis])) {
+            } else if (!x87_cert_dd_to_double(sum, &res[axis])) {
                 ok = false;
                 break;
             }
@@ -2785,28 +2743,28 @@ void ivp_x87_inverse_transform_point3d(const double rotation[3][3], const double
                                        const double world[3], double local[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(world[0]) && cert_input_safe(world[1]) && cert_input_safe(world[2]) &&
-        cert_input_safe(origin[0]) && cert_input_safe(origin[1]) && cert_input_safe(origin[2])) {
-        const cert_dd_t off[3] = {
-            cert_dd_sub_f64(cert_dd_exact(world[0]), origin[0]),
-            cert_dd_sub_f64(cert_dd_exact(world[1]), origin[1]),
-            cert_dd_sub_f64(cert_dd_exact(world[2]), origin[2])
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(world[0]) && x87_cert_input_safe(world[1]) && x87_cert_input_safe(world[2]) &&
+        x87_cert_input_safe(origin[0]) && x87_cert_input_safe(origin[1]) && x87_cert_input_safe(origin[2])) {
+        const x87_cert_dd_t off[3] = {
+            x87_cert_dd_sub_f64(x87_cert_dd_exact(world[0]), origin[0]),
+            x87_cert_dd_sub_f64(x87_cert_dd_exact(world[1]), origin[1]),
+            x87_cert_dd_sub_f64(x87_cert_dd_exact(world[2]), origin[2])
         };
-        if (cert_input_safe(off[0].hi) && cert_input_safe(off[1].hi) && cert_input_safe(off[2].hi)) {
+        if (x87_cert_input_safe(off[0].hi) && x87_cert_input_safe(off[1].hi) && x87_cert_input_safe(off[2].hi)) {
             double res[3];
             bool ok = true;
             for (int axis = 0; axis < 3; ++axis) {
                 const double r0 = rotation[0][axis], r1 = rotation[1][axis], r2 = rotation[2][axis];
-                if (!cert_input_safe(r0) || !cert_input_safe(r1) || !cert_input_safe(r2)) {
+                if (!x87_cert_input_safe(r0) || !x87_cert_input_safe(r1) || !x87_cert_input_safe(r2)) {
                     ok = false;
                     break;
                 }
-                const cert_dd_t sum = cert_dd_add(
-                    cert_dd_add(cert_dd_mul_by_f64(off[2], r2),
-                                cert_dd_mul_by_f64(off[1], r1)),
-                    cert_dd_mul_by_f64(off[0], r0));
-                if (!cert_dd_to_double(sum, &res[axis])) {
+                const x87_cert_dd_t sum = x87_cert_dd_add(
+                    x87_cert_dd_add(x87_cert_dd_mul_by_f64(off[2], r2),
+                                x87_cert_dd_mul_by_f64(off[1], r1)),
+                    x87_cert_dd_mul_by_f64(off[0], r0));
+                if (!x87_cert_dd_to_double(sum, &res[axis])) {
                     ok = false;
                     break;
                 }
@@ -2833,7 +2791,7 @@ static void ivp_x87_rotation_product(const double left[3][3], const double right
                                      double output[3][3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
+    if (x87_cert_round_nearest()) {
         double result[3][3];
         bool ok = true;
         for (int row = 0; row < 3 && ok; ++row) {
@@ -2842,15 +2800,15 @@ static void ivp_x87_rotation_product(const double left[3][3], const double right
                 const double rx = transpose ? right[col][0] : right[0][col];
                 const double ry = transpose ? right[col][1] : right[1][col];
                 const double rz = transpose ? right[col][2] : right[2][col];
-                cert_dd_t sum;
-                if (!cert_dd_dot3(lx, rx, ly, ry, lz, rz, &sum)) {
+                x87_cert_dd_t sum;
+                if (!x87_cert_dd_dot3(lx, rx, ly, ry, lz, rz, &sum)) {
                     ok = false;
                     break;
                 }
                 if (sum.hi == 0.0 && sum.lo == 0.0 && sum.err == 0.0) {
                     const double px = lx * rx, py = ly * ry, pz = lz * rz;
                     result[row][col] = (col == 0) ? ((py + px) + pz) : ((pz + py) + px);
-                } else if (!cert_dd_to_double(sum, &result[row][col])) {
+                } else if (!x87_cert_dd_to_double(sum, &result[row][col])) {
                     ok = false;
                     break;
                 }
@@ -2899,50 +2857,50 @@ void ivp_x87_multiply_transposed_rotation3d(const double left[3][3], const doubl
 bool ivp_x87_invert_transform3d(double matrix[3][3], double origin[3], double epsilon)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && cert_input_safe(epsilon) && epsilon >= 0.0) {
+    if (x87_cert_round_nearest() && x87_cert_input_safe(epsilon) && epsilon >= 0.0) {
         bool safe = true;
         for (int r = 0; r < 3 && safe; ++r)
             for (int c = 0; c < 3; ++c)
-                if (!cert_input_safe(matrix[r][c])) { safe = false; break; }
+                if (!x87_cert_input_safe(matrix[r][c])) { safe = false; break; }
         if (safe) {
-            cert_dd_t cof[3][3];
+            x87_cert_dd_t cof[3][3];
             bool ok = true;
             for (int row = 0; row < 3 && ok; ++row) {
                 const int next = (row + 1) % 3, last = (row + 2) % 3;
                 for (int col = 0; col < 3; ++col) {
                     const int y = (col + 1) % 3, z = (col + 2) % 3;
-                    cert_dd_t c = cert_dd_sub(
-                        cert_dd_mul_f64(matrix[next][y], matrix[last][z]),
-                        cert_dd_mul_f64(matrix[last][y], matrix[next][z]));
+                    x87_cert_dd_t c = x87_cert_dd_sub(
+                        x87_cert_dd_mul_f64(matrix[next][y], matrix[last][z]),
+                        x87_cert_dd_mul_f64(matrix[last][y], matrix[next][z]));
                     if (row != 2 || col != 0) {
                         double cd;
-                        if (!cert_dd_to_double(c, &cd)) { ok = false; break; }
-                        c = cert_dd_exact(cd);
+                        if (!x87_cert_dd_to_double(c, &cd)) { ok = false; break; }
+                        c = x87_cert_dd_exact(cd);
                     }
-                    if (!cert_input_safe(c.hi)) { ok = false; break; }
+                    if (!x87_cert_input_safe(c.hi)) { ok = false; break; }
                     cof[row][col] = c;
                 }
             }
             if (ok) {
-                cert_dd_t det;
-                if (cert_dd_dot3(cof[0][2].hi, matrix[0][2],
+                x87_cert_dd_t det;
+                if (x87_cert_dd_dot3(cof[0][2].hi, matrix[0][2],
                                  cof[0][1].hi, matrix[0][1],
                                  cof[0][0].hi, matrix[0][0], &det)) {
                     const double abs_det = fabs(det.hi + det.lo);
-                    const double margin = det.err + CERT_U53_GUARD * (abs_det + epsilon) * 4.0;
+                    const double margin = det.err + X87_CERT_U53_GUARD * (abs_det + epsilon) * 4.0;
                     if (abs_det + margin < epsilon) {
                         return false;
                     }
                     if (abs_det - margin > epsilon) {
-                        cert_dd_t inv;
-                        if (cert_dd_div_scalar_by_dd(1.0, det, &inv)) {
+                        x87_cert_dd_t inv;
+                        if (x87_cert_dd_div_scalar_by_dd(1.0, det, &inv)) {
                             double out_m[3][3];
                             for (int row = 0; row < 3 && ok; ++row) {
                                 for (int col = 0; col < 3; ++col) {
-                                    const cert_dd_t prod = (row == 2 && col == 0)
-                                        ? cert_dd_mul(cof[row][col], inv)
-                                        : cert_dd_mul_by_f64(inv, cof[row][col].hi);
-                                    if (!cert_dd_to_double(prod, &out_m[col][row])) {
+                                    const x87_cert_dd_t prod = (row == 2 && col == 0)
+                                        ? x87_cert_dd_mul(cof[row][col], inv)
+                                        : x87_cert_dd_mul_by_f64(inv, cof[row][col].hi);
+                                    if (!x87_cert_dd_to_double(prod, &out_m[col][row])) {
                                         ok = false;
                                         break;
                                     }
@@ -2986,8 +2944,8 @@ bool ivp_x87_invert_transform3d(double matrix[3][3], double origin[3], double ep
         x87_mul(fp, cofactors[0][2], x87_load(matrix[0][2])),
         x87_mul(fp, cofactors[0][1], x87_load(matrix[0][1]))),
         x87_mul(fp, cofactors[0][0], x87_load(matrix[0][0])));
-    const ivp_ext80_rel_t relation = x87_compare(x87_abs(determinant), x87_load(epsilon));
-    if (relation == IVP_EXT80_LESS || relation == IVP_EXT80_UNORDERED)
+    const x87_rel_t relation = x87_compare(x87_abs(determinant), x87_load(epsilon));
+    if (relation == X87_LESS || relation == X87_UNORDERED)
         return false;
 
     const x87_t inverse = x87_div(fp, x87_load(1.0), determinant);
@@ -3022,24 +2980,24 @@ static x87_t ivp_x87_position_component(x87_fp_t fp, x87_vec3_t row, x87_t origi
 void ivp_x87_cross3r(const ivp_vec3r_t *left, const ivp_vec3r_t *right, ivp_vec3r_t *cross)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe((double)left->k[0]) &&
-        cert_input_safe((double)left->k[1]) &&
-        cert_input_safe((double)left->k[2]) &&
-        cert_input_safe((double)right->k[0]) &&
-        cert_input_safe((double)right->k[1]) &&
-        cert_input_safe((double)right->k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe((double)left->k[0]) &&
+        x87_cert_input_safe((double)left->k[1]) &&
+        x87_cert_input_safe((double)left->k[2]) &&
+        x87_cert_input_safe((double)right->k[0]) &&
+        x87_cert_input_safe((double)right->k[1]) &&
+        x87_cert_input_safe((double)right->k[2])) {
         ivp_real_t res[3];
         bool ok = true;
         for (int axis = 0; axis < 3; ++axis) {
             const int y = (axis + 1) % 3, z = (axis + 2) % 3;
-            const cert_dd_t d = cert_dd_sub(
-                cert_dd_mul_f64((double)left->k[y], (double)right->k[z]),
-                cert_dd_mul_f64((double)right->k[y], (double)left->k[z]));
+            const x87_cert_dd_t d = x87_cert_dd_sub(
+                x87_cert_dd_mul_f64((double)left->k[y], (double)right->k[z]),
+                x87_cert_dd_mul_f64((double)right->k[y], (double)left->k[z]));
 #ifdef IVP_REAL_DOUBLE
-            if (!cert_dd_to_double(d, &res[axis])) { ok = false; break; }
+            if (!x87_cert_dd_to_double(d, &res[axis])) { ok = false; break; }
 #else
-            if (!cert_dd_to_float(d, &res[axis])) { ok = false; break; }
+            if (!x87_cert_dd_to_float(d, &res[axis])) { ok = false; break; }
 #endif
         }
         if (ok) {
@@ -3075,22 +3033,22 @@ void ivp_x87_advance_position(const ivp_vec3r_t *position, const ivp_vec3r_t *ve
                               double elapsed, ivp_vec3r_t *out)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && cert_input_safe(elapsed)) {
+    if (x87_cert_round_nearest() && x87_cert_input_safe(elapsed)) {
         ivp_real_t res[3];
         bool ok = true;
         for (int axis = 0; axis < 3; ++axis) {
             const double p = (double)position->k[axis];
             const double v = (double)velocity->k[axis];
-            if (!cert_input_safe(p) || !cert_input_safe(v)) { ok = false; break; }
+            if (!x87_cert_input_safe(p) || !x87_cert_input_safe(v)) { ok = false; break; }
             if (v == 0.0 || elapsed == 0.0) {
                 res[axis] = (ivp_real_t)(p + v * elapsed);
                 continue;
             }
-            const cert_dd_t sum = cert_dd_add_f64(cert_dd_mul_f64(v, elapsed), p);
+            const x87_cert_dd_t sum = x87_cert_dd_add_f64(x87_cert_dd_mul_f64(v, elapsed), p);
 #ifdef IVP_REAL_DOUBLE
-            if (!cert_dd_to_double(sum, &res[axis])) { ok = false; break; }
+            if (!x87_cert_dd_to_double(sum, &res[axis])) { ok = false; break; }
 #else
-            if (!cert_dd_to_float(sum, &res[axis])) { ok = false; break; }
+            if (!x87_cert_dd_to_float(sum, &res[axis])) { ok = false; break; }
 #endif
         }
         if (ok) {
@@ -3133,42 +3091,42 @@ void ivp_x87_interpolate_point(const ivp_vec3r_t *first, const ivp_vec3r_t *last
 static inline bool ivp_x87_cert_pos_component(const double row[3], double origin,
                                               const double p[3], int axis, bool store_x, double *out)
 {
-    if (!cert_input_safe(row[0]) || !cert_input_safe(row[1]) ||
-        !cert_input_safe(row[2]) || !cert_input_safe(origin)) {
+    if (!x87_cert_input_safe(row[0]) || !x87_cert_input_safe(row[1]) ||
+        !x87_cert_input_safe(row[2]) || !x87_cert_input_safe(origin)) {
         return false;
     }
     if (axis == 2) {
-        cert_dd_t sum;
-        if (!cert_dd_dot3(row[0], p[0], row[1], p[1], row[2], p[2], &sum)) return false;
-        return cert_dd_to_double(cert_dd_add_f64(sum, origin), out);
+        x87_cert_dd_t sum;
+        if (!x87_cert_dd_dot3(row[0], p[0], row[1], p[1], row[2], p[2], &sum)) return false;
+        return x87_cert_dd_to_double(x87_cert_dd_add_f64(sum, origin), out);
     }
-    const cert_dd_t m0 = cert_dd_mul_f64(row[0], p[0]);
+    const x87_cert_dd_t m0 = x87_cert_dd_mul_f64(row[0], p[0]);
     double s0;
     if (row[0] == 0.0 || p[0] == 0.0) {
         s0 = row[0] * p[0];
-    } else if (!cert_dd_to_double(m0, &s0)) {
+    } else if (!x87_cert_dd_to_double(m0, &s0)) {
         return false;
     }
-    const cert_dd_t m1 = cert_dd_mul_f64(row[1], p[1]);
-    const cert_dd_t a1 = cert_dd_add_f64(m1, s0);
+    const x87_cert_dd_t m1 = x87_cert_dd_mul_f64(row[1], p[1]);
+    const x87_cert_dd_t a1 = x87_cert_dd_add_f64(m1, s0);
     double s1;
     if (row[1] == 0.0 || p[1] == 0.0) {
         s1 = (row[1] * p[1]) + s0;
-    } else if (!cert_dd_to_double(a1, &s1)) {
+    } else if (!x87_cert_dd_to_double(a1, &s1)) {
         return false;
     }
-    const cert_dd_t m2 = cert_dd_mul_f64(row[2], p[2]);
-    cert_dd_t a2 = cert_dd_add_f64(m2, s1);
+    const x87_cert_dd_t m2 = x87_cert_dd_mul_f64(row[2], p[2]);
+    x87_cert_dd_t a2 = x87_cert_dd_add_f64(m2, s1);
     if (store_x && axis == 0) {
         double s2;
         if (row[2] == 0.0 || p[2] == 0.0) {
             s2 = (row[2] * p[2]) + s1;
-        } else if (!cert_dd_to_double(a2, &s2)) {
+        } else if (!x87_cert_dd_to_double(a2, &s2)) {
             return false;
         }
-        a2 = cert_dd_exact(s2);
+        a2 = x87_cert_dd_exact(s2);
     }
-    return cert_dd_to_double(cert_dd_add_f64(a2, origin), out);
+    return x87_cert_dd_to_double(x87_cert_dd_add_f64(a2, origin), out);
 }
 #endif
 
@@ -3176,8 +3134,8 @@ void ivp_x87_transform_point3d(const double rotation[3][3], const double origin[
                                const double point[3], double out[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(point[0]) && cert_input_safe(point[1]) && cert_input_safe(point[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(point[0]) && x87_cert_input_safe(point[1]) && x87_cert_input_safe(point[2])) {
         double res[3];
         if (ivp_x87_cert_pos_component(rotation[0], origin[0], point, 0, true, &res[0]) &&
             ivp_x87_cert_pos_component(rotation[1], origin[1], point, 1, true, &res[1]) &&
@@ -3292,8 +3250,8 @@ void ivp_x87_transform_mesh_vertex(const ivp_transform_r_t *transform, const ivp
                                    ivp_vec3r_t *out)
 {
 #if IVP_X87_CERT_FAST && defined(IVP_REAL_DOUBLE)
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(vertex->k[0]) && cert_input_safe_f32(vertex->k[1]) && cert_input_safe_f32(vertex->k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(vertex->k[0]) && x87_cert_input_safe_f32(vertex->k[1]) && x87_cert_input_safe_f32(vertex->k[2])) {
         const double p[3] = {
             (double)vertex->k[0],
             (double)vertex->k[1],
@@ -3348,17 +3306,17 @@ float ivp_x87_quat_rotation_axis(const ivp_vec3r_t *rotation, const ivp_mat3r_t 
                                  float inverse_step, ivp_vec3f_t *world_axis)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe_f32(inverse_step) &&
-        cert_input_safe((double)rotation->k[0]) &&
-        cert_input_safe((double)rotation->k[1]) &&
-        cert_input_safe((double)rotation->k[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe_f32(inverse_step) &&
+        x87_cert_input_safe((double)rotation->k[0]) &&
+        x87_cert_input_safe((double)rotation->k[1]) &&
+        x87_cert_input_safe((double)rotation->k[2])) {
         /* Certified-f64: outputs are binary32 and isqrt(steps=3) has full 64-bit accuracy. */
         const double x = (double)rotation->k[0];
         const double y = (double)rotation->k[1];
         const double z = (double)rotation->k[2];
         const double sq = (x * x + y * y) + z * z;
-        const double sq_err = (6.0 * CERT_U53_GUARD) * sq;
+        const double sq_err = (6.0 * X87_CERT_U53_GUARD) * sq;
         if (sq + sq_err < IVP_REF_DOUBLE_EPS * (1.0 - 1.0e-6)) {
             world_axis->k[0] = 1.0f;
             world_axis->k[1] = 0.0f;
@@ -3366,9 +3324,9 @@ float ivp_x87_quat_rotation_axis(const ivp_vec3r_t *rotation, const ivp_mat3r_t 
             return 0.0f;
         }
         if (sq - sq_err > IVP_REF_DOUBLE_EPS * (1.0 + 1.0e-6) &&
-            sq >= CERT_F64_IN_MIN && sq <= CERT_F64_IN_MAX) {
+            sq >= X87_CERT_F64_IN_MIN && sq <= X87_CERT_F64_IN_MAX) {
             const double inv = 1.0 / sqrt(sq);
-            const double inv_rel = 12.0 * CERT_U53_GUARD;
+            const double inv_rel = 12.0 * X87_CERT_U53_GUARD;
             const double angle = inv * sq; /* >= 0 */
             const double a2 = angle * angle;
             const double a3 = a2 * angle;
@@ -3376,15 +3334,15 @@ float ivp_x87_quat_rotation_axis(const ivp_vec3r_t *rotation, const ivp_mat3r_t 
                               + a3 * (double)(1.0f / 6.0f)) + angle;
             const double omega2 = (poly * (double)inverse_step) * 2.0;
             /* Conservative bound on polynomial + inv_step error (< 1e-13 * |omega2| << ulp32). */
-            const double omega_err = (fabs(omega2) + 1.0e-30) * (128.0 * CERT_U53_GUARD * (1.0 + a2 * a2));
+            const double omega_err = (fabs(omega2) + 1.0e-30) * (128.0 * X87_CERT_U53_GUARD * (1.0 + a2 * a2));
             float out_omega, out_axis[3];
-            bool ok = cert_to_float(omega2, omega_err, &out_omega);
+            bool ok = x87_cert_to_float(omega2, omega_err, &out_omega);
             for (int axis = 0; axis < 3 && ok; ++axis) {
                 const ivp_vec3r_t *row = &to_world->rows[axis];
                 const double r0 = (double)row->k[0];
                 const double r1 = (double)row->k[1];
                 const double r2 = (double)row->k[2];
-                if (!cert_input_safe(r0) || !cert_input_safe(r1) || !cert_input_safe(r2)) {
+                if (!x87_cert_input_safe(r0) || !x87_cert_input_safe(r1) || !x87_cert_input_safe(r2)) {
                     ok = false;
                     break;
                 }
@@ -3393,9 +3351,9 @@ float ivp_x87_quat_rotation_axis(const ivp_vec3r_t *rotation, const ivp_mat3r_t 
                 const double cmag = fabs(px) + fabs(py) + fabs(pz);
                 const double val = comp * inv;
                 const double val_err = (cmag == 0.0) ? 0.0
-                    : (16.0 * CERT_U53_GUARD * cmag + inv_rel * fabs(comp)) * inv
-                      + (2.0 * CERT_U53_GUARD) * fabs(val);
-                if (!cert_to_float(val, val_err, &out_axis[axis])) {
+                    : (16.0 * X87_CERT_U53_GUARD * cmag + inv_rel * fabs(comp)) * inv
+                      + (2.0 * X87_CERT_U53_GUARD) * fabs(val);
+                if (!x87_cert_to_float(val, val_err, &out_axis[axis])) {
                     ok = false;
                     break;
                 }
@@ -3413,7 +3371,7 @@ float ivp_x87_quat_rotation_axis(const ivp_vec3r_t *rotation, const ivp_mat3r_t 
     const x87_t x = x87_load(rotation->k[0]), y = x87_load(rotation->k[1]), z = x87_load(rotation->k[2]);
     const x87_t square = x87_add(fp, x87_add(fp, ivp_x87_square(fp, x), ivp_x87_square(fp, y)),
                                  ivp_x87_square(fp, z));
-    if (x87_compare(square, x87_load(IVP_REF_DOUBLE_EPS)) != IVP_EXT80_GREATER)
+    if (x87_compare(square, x87_load(IVP_REF_DOUBLE_EPS)) != X87_GREATER)
     {
         world_axis->k[0] = 1.0f;
         world_axis->k[1] = 0.0f;
@@ -3452,7 +3410,7 @@ static bool ivp_x87_quat_normalize_fp(x87_fp_t fp, double rotation[4])
     const x87_t z = ivp_x87_square(fp, x87_load(rotation[2]));
     const x87_t w = ivp_x87_square(fp, x87_load(rotation[3]));
     const x87_t square = x87_add(fp, x87_add(fp, x87_add(fp, x, y), z), w);
-    if (x87_compare(square, x87_load(IVP_REF_DOUBLE_EPS)) != IVP_EXT80_GREATER)
+    if (x87_compare(square, x87_load(IVP_REF_DOUBLE_EPS)) != X87_GREATER)
         return false;
 
     const x87_t inverse = x87_div(fp, x87_load(1.0), x87_sqrt(fp, square));
@@ -3464,20 +3422,20 @@ static bool ivp_x87_quat_normalize_fp(x87_fp_t fp, double rotation[4])
 bool ivp_x87_quat_normalize(double rotation[4])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
-        cert_dd_t sq, root;
-        if (cert_dd_dot4(rotation[0], rotation[0], rotation[1], rotation[1],
+    if (x87_cert_round_nearest()) {
+        x87_cert_dd_t sq, root;
+        if (x87_cert_dd_dot4(rotation[0], rotation[0], rotation[1], rotation[1],
                          rotation[2], rotation[2], rotation[3], rotation[3], &sq)) {
-            if (sq.hi - sq.err > IVP_REF_DOUBLE_EPS && cert_dd_sqrt(sq, &root)) {
-                cert_dd_t inv_dd;
-                if (cert_dd_div_scalar_by_dd(1.0, root, &inv_dd) &&
-                    cert_input_safe(inv_dd.hi)) {
+            if (sq.hi - sq.err > IVP_REF_DOUBLE_EPS && x87_cert_dd_sqrt(sq, &root)) {
+                x87_cert_dd_t inv_dd;
+                if (x87_cert_dd_div_scalar_by_dd(1.0, root, &inv_dd) &&
+                    x87_cert_input_safe(inv_dd.hi)) {
                     double out[4];
                     bool ok = true;
                     for (int i = 0; i < 4; ++i) {
                         if (rotation[i] == 0.0) {
                             out[i] = rotation[i] * inv_dd.hi;
-                        } else if (!cert_dd_to_double(cert_dd_mul_by_f64(inv_dd, rotation[i]), &out[i])) {
+                        } else if (!x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(inv_dd, rotation[i]), &out[i])) {
                             ok = false;
                             break;
                         }
@@ -3503,37 +3461,37 @@ bool ivp_x87_quat_normalize(double rotation[4])
 static inline bool ivp_x87_cert_prod_d(double a, double b, double *out)
 {
     if (a == 0.0 || b == 0.0) { *out = a * b; return true; }
-    return cert_dd_to_double(cert_dd_mul_f64(a, b), out);
+    return x87_cert_dd_to_double(x87_cert_dd_mul_f64(a, b), out);
 }
 
 /* 1 - (a + b). */
 static inline bool ivp_x87_cert_1_sub_sum(double a, double b, double *out)
 {
-    const cert_dd_t s = cert_dd_add_f64(cert_dd_exact(a), b);
-    return cert_dd_to_double(cert_dd_sub(cert_dd_exact(1.0), s), out);
+    const x87_cert_dd_t s = x87_cert_dd_add_f64(x87_cert_dd_exact(a), b);
+    return x87_cert_dd_to_double(x87_cert_dd_sub(x87_cert_dd_exact(1.0), s), out);
 }
 
 /* a - b; equal operands give the hardware difference (and its sign). */
 static inline bool ivp_x87_cert_sub(double a, double b, double *out)
 {
     if (a == b) { *out = a - b; return true; }
-    return cert_dd_to_double(cert_dd_sub_f64(cert_dd_exact(a), b), out);
+    return x87_cert_dd_to_double(x87_cert_dd_sub_f64(x87_cert_dd_exact(a), b), out);
 }
 
 /* a + b; two zeros give the hardware sum (and its sign). */
 static inline bool ivp_x87_cert_add(double a, double b, double *out)
 {
     if (a == 0.0 && b == 0.0) { *out = a + b; return true; }
-    return cert_dd_to_double(cert_dd_add_f64(cert_dd_exact(a), b), out);
+    return x87_cert_dd_to_double(x87_cert_dd_add_f64(x87_cert_dd_exact(a), b), out);
 }
 #endif
 
 void ivp_x87_quat_to_mat3(const double rotation[4], ivp_mat3r_t *matrix)
 {
 #if IVP_X87_CERT_FAST && defined(IVP_REAL_DOUBLE)
-    if (cert_round_nearest() &&
-        cert_input_safe(rotation[0]) && cert_input_safe(rotation[1]) &&
-        cert_input_safe(rotation[2]) && cert_input_safe(rotation[3])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(rotation[0]) && x87_cert_input_safe(rotation[1]) &&
+        x87_cert_input_safe(rotation[2]) && x87_cert_input_safe(rotation[3])) {
         const double x = rotation[0], y = rotation[1], z = rotation[2], w = rotation[3];
         const double x2 = x + x, y2 = y + y, z2 = z + z; /* exact exponent +1 */
         double xx, xy, xz, yy, yz, zz, wx, wy;
@@ -3541,12 +3499,12 @@ void ivp_x87_quat_to_mat3(const double rotation[4], ivp_mat3r_t *matrix)
             ivp_x87_cert_prod_d(z2, x, &xz) && ivp_x87_cert_prod_d(y2, y, &yy) &&
             ivp_x87_cert_prod_d(z2, y, &yz) && ivp_x87_cert_prod_d(z2, z, &zz) &&
             ivp_x87_cert_prod_d(x2, w, &wx) && ivp_x87_cert_prod_d(y2, w, &wy)) {
-            const cert_dd_t wz = cert_dd_mul_f64(z2, w);
+            const x87_cert_dd_t wz = x87_cert_dd_mul_f64(z2, w);
             double m[9];
             if (ivp_x87_cert_1_sub_sum(zz, yy, &m[0]) &&
-                cert_dd_to_double(cert_dd_sub(cert_dd_exact(xy), wz), &m[1]) &&
+                x87_cert_dd_to_double(x87_cert_dd_sub(x87_cert_dd_exact(xy), wz), &m[1]) &&
                 ivp_x87_cert_add(wy, xz, &m[2]) &&
-                cert_dd_to_double(cert_dd_add_f64(wz, xy), &m[3]) &&
+                x87_cert_dd_to_double(x87_cert_dd_add_f64(wz, xy), &m[3]) &&
                 ivp_x87_cert_1_sub_sum(zz, xx, &m[4]) &&
                 ivp_x87_cert_sub(yz, wx, &m[5]) &&
                 ivp_x87_cert_sub(xz, wy, &m[6]) &&
@@ -3598,7 +3556,7 @@ static void ivp_x87_quat_from_rotation(x87_fp_t fp, const double m[3][3], double
         for (int column = 0; column < 3; ++column)
             element[row][column] = x87_load(m[row][column]);
     const x87_t trace = x87_add(fp, x87_add(fp, element[2][2], element[0][0]), element[1][1]);
-    if (x87_compare(trace, zero) == IVP_EXT80_GREATER)
+    if (x87_compare(trace, zero) == X87_GREATER)
     {
         const x87_t root = x87_sqrt(fp, x87_add(fp, trace, one));
         const x87_t scale = x87_div(fp, half, root);
@@ -3616,9 +3574,9 @@ static void ivp_x87_quat_from_rotation(x87_fp_t fp, const double m[3][3], double
         const int j = next[i], k = next[j];
         const x87_t root = x87_sqrt(fp, x87_add(fp,
             x87_sub(fp, element[i][i], x87_add(fp, element[k][k], element[j][j])), one));
-        const ivp_ext80_rel_t relation = x87_compare(root, zero);
-        const x87_t scale = relation == IVP_EXT80_EQUAL ||
-            relation == IVP_EXT80_UNORDERED ? root : x87_div(fp, half, root);
+        const x87_rel_t relation = x87_compare(root, zero);
+        const x87_t scale = relation == X87_EQUAL ||
+            relation == X87_UNORDERED ? root : x87_div(fp, half, root);
         rotation[i] = x87_to_f64(fp, x87_mul(fp, root, half));
         rotation[3] = x87_to_f64(fp, x87_mul(fp, x87_sub(fp, element[k][j], element[j][k]), scale));
         rotation[j] = x87_to_f64(fp, x87_mul(fp, x87_add(fp, element[j][i], element[i][j]), scale));
@@ -3632,28 +3590,28 @@ static bool ivp_x87_cert_quat_from_rotation(const double m[3][3], double rotatio
 {
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-            if (!cert_input_safe(m[r][c])) return false;
+            if (!x87_cert_input_safe(m[r][c])) return false;
         }
     }
-    const cert_dd_t trace = cert_dd_add_f64(
-        cert_dd_add_f64(cert_dd_exact(m[2][2]), m[0][0]), m[1][1]);
+    const x87_cert_dd_t trace = x87_cert_dd_add_f64(
+        x87_cert_dd_add_f64(x87_cert_dd_exact(m[2][2]), m[0][0]), m[1][1]);
     double raw[4];
     if (trace.hi - fabs(trace.lo) - trace.err > 0.0) {
-        cert_dd_t root, scale;
-        if (!cert_dd_sqrt(cert_dd_add_f64(trace, 1.0), &root) ||
-            !cert_dd_div_scalar_by_dd(0.5, root, &scale)) {
+        x87_cert_dd_t root, scale;
+        if (!x87_cert_dd_sqrt(x87_cert_dd_add_f64(trace, 1.0), &root) ||
+            !x87_cert_dd_div_scalar_by_dd(0.5, root, &scale)) {
             return false;
         }
-        const cert_dd_t d0 = cert_dd_sub_f64(cert_dd_exact(m[2][1]), m[1][2]);
-        const cert_dd_t d1 = cert_dd_sub_f64(cert_dd_exact(m[0][2]), m[2][0]);
-        const cert_dd_t d2 = cert_dd_sub_f64(cert_dd_exact(m[1][0]), m[0][1]);
-        if (!cert_input_safe(d0.hi) || !cert_input_safe(d1.hi) || !cert_input_safe(d2.hi)) {
+        const x87_cert_dd_t d0 = x87_cert_dd_sub_f64(x87_cert_dd_exact(m[2][1]), m[1][2]);
+        const x87_cert_dd_t d1 = x87_cert_dd_sub_f64(x87_cert_dd_exact(m[0][2]), m[2][0]);
+        const x87_cert_dd_t d2 = x87_cert_dd_sub_f64(x87_cert_dd_exact(m[1][0]), m[0][1]);
+        if (!x87_cert_input_safe(d0.hi) || !x87_cert_input_safe(d1.hi) || !x87_cert_input_safe(d2.hi)) {
             return false;
         }
-        if (!cert_dd_to_double(cert_dd_mul_by_f64(root, 0.5), &raw[3]) ||
-            !cert_dd_to_double(cert_dd_mul(d0, scale), &raw[0]) ||
-            !cert_dd_to_double(cert_dd_mul(d1, scale), &raw[1]) ||
-            !cert_dd_to_double(cert_dd_mul(d2, scale), &raw[2])) {
+        if (!x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(root, 0.5), &raw[3]) ||
+            !x87_cert_dd_to_double(x87_cert_dd_mul(d0, scale), &raw[0]) ||
+            !x87_cert_dd_to_double(x87_cert_dd_mul(d1, scale), &raw[1]) ||
+            !x87_cert_dd_to_double(x87_cert_dd_mul(d2, scale), &raw[2])) {
             return false;
         }
     } else if (trace.hi + fabs(trace.lo) + trace.err < 0.0) {
@@ -3661,26 +3619,26 @@ static bool ivp_x87_cert_quat_from_rotation(const double m[3][3], double rotatio
         int i = m[1][1] > m[0][0] ? 1 : 0;
         if (m[2][2] > m[i][i]) i = 2;
         const int j = next[i], k = next[j];
-        const cert_dd_t rad = cert_dd_add_f64(
-            cert_dd_sub(cert_dd_exact(m[i][i]),
-                        cert_dd_add_f64(cert_dd_exact(m[k][k]), m[j][j])),
+        const x87_cert_dd_t rad = x87_cert_dd_add_f64(
+            x87_cert_dd_sub(x87_cert_dd_exact(m[i][i]),
+                        x87_cert_dd_add_f64(x87_cert_dd_exact(m[k][k]), m[j][j])),
             1.0);
-        cert_dd_t root, scale;
-        if (!cert_dd_sqrt(rad, &root) ||
+        x87_cert_dd_t root, scale;
+        if (!x87_cert_dd_sqrt(rad, &root) ||
             !(root.hi - fabs(root.lo) - root.err > 0.0) ||
-            !cert_dd_div_scalar_by_dd(0.5, root, &scale)) {
+            !x87_cert_dd_div_scalar_by_dd(0.5, root, &scale)) {
             return false;
         }
-        const cert_dd_t d3 = cert_dd_sub_f64(cert_dd_exact(m[k][j]), m[j][k]);
-        const cert_dd_t dj = cert_dd_add_f64(cert_dd_exact(m[j][i]), m[i][j]);
-        const cert_dd_t dk = cert_dd_add_f64(cert_dd_exact(m[k][i]), m[i][k]);
-        if (!cert_input_safe(d3.hi) || !cert_input_safe(dj.hi) || !cert_input_safe(dk.hi)) {
+        const x87_cert_dd_t d3 = x87_cert_dd_sub_f64(x87_cert_dd_exact(m[k][j]), m[j][k]);
+        const x87_cert_dd_t dj = x87_cert_dd_add_f64(x87_cert_dd_exact(m[j][i]), m[i][j]);
+        const x87_cert_dd_t dk = x87_cert_dd_add_f64(x87_cert_dd_exact(m[k][i]), m[i][k]);
+        if (!x87_cert_input_safe(d3.hi) || !x87_cert_input_safe(dj.hi) || !x87_cert_input_safe(dk.hi)) {
             return false;
         }
-        if (!cert_dd_to_double(cert_dd_mul_by_f64(root, 0.5), &raw[i]) ||
-            !cert_dd_to_double(cert_dd_mul(d3, scale), &raw[3]) ||
-            !cert_dd_to_double(cert_dd_mul(dj, scale), &raw[j]) ||
-            !cert_dd_to_double(cert_dd_mul(dk, scale), &raw[k])) {
+        if (!x87_cert_dd_to_double(x87_cert_dd_mul_by_f64(root, 0.5), &raw[i]) ||
+            !x87_cert_dd_to_double(x87_cert_dd_mul(d3, scale), &raw[3]) ||
+            !x87_cert_dd_to_double(x87_cert_dd_mul(dj, scale), &raw[j]) ||
+            !x87_cert_dd_to_double(x87_cert_dd_mul(dk, scale), &raw[k])) {
             return false;
         }
     } else {
@@ -3702,7 +3660,7 @@ void ivp_x87_quat_from_mat3(double rotation[4], const ivp_mat3r_t *matrix)
         for (int col = 0; col < 3; ++col)
             m[row][col] = (double)matrix->rows[row].k[col];
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() && ivp_x87_cert_quat_from_rotation((const double (*)[3])m, rotation)) {
+    if (x87_cert_round_nearest() && ivp_x87_cert_quat_from_rotation((const double (*)[3])m, rotation)) {
         return;
     }
 #endif
@@ -3713,32 +3671,32 @@ void ivp_x87_quat_from_mat3(double rotation[4], const ivp_mat3r_t *matrix)
 void ivp_x87_constraint_rotation_error(const double relative_rotation[3][3], double error[3])
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest()) {
+    if (x87_cert_round_nearest()) {
         double rotation[4];
         if (ivp_x87_cert_quat_from_rotation(relative_rotation, rotation) &&
-            cert_input_safe(rotation[0]) &&
-            cert_input_safe(rotation[1]) &&
-            cert_input_safe(rotation[2])) {
+            x87_cert_input_safe(rotation[0]) &&
+            x87_cert_input_safe(rotation[1]) &&
+            x87_cert_input_safe(rotation[2])) {
             const double cubic = (double)0.24f;
             const double quintic = (double)0.58f;
             double res[3];
             bool ok = true;
             float xf;
-            if (cert_to_float(rotation[0], 0.0, &xf)) {
+            if (x87_cert_to_float(rotation[0], 0.0, &xf)) {
                 const double x = (double)xf;
-                const cert_dd_t sq_x = cert_dd_mul_f64(rotation[0], x);
+                const x87_cert_dd_t sq_x = x87_cert_dd_mul_f64(rotation[0], x);
                 float sq_xf, cube_xf;
-                if (cert_input_safe(sq_x.hi) &&
-                    cert_dd_to_float(sq_x, &sq_xf)) {
-                    const cert_dd_t cube_x = cert_dd_mul_by_f64(sq_x, x);
-                    if (cert_input_safe(cube_x.hi) &&
-                        cert_dd_to_float(cube_x, &cube_xf)) {
-                        const cert_dd_t fifth_x = cert_dd_mul_by_f64(
-                            cert_dd_mul_by_f64(cube_x, (double)sq_xf), quintic);
-                        const cert_dd_t term3 = cert_dd_mul_f64((double)cube_xf, cubic);
-                        const cert_dd_t e0 = cert_dd_add_f64(
-                            cert_dd_add(fifth_x, term3), x + x);
-                        if (!cert_dd_to_double(e0, &res[0])) ok = false;
+                if (x87_cert_input_safe(sq_x.hi) &&
+                    x87_cert_dd_to_float(sq_x, &sq_xf)) {
+                    const x87_cert_dd_t cube_x = x87_cert_dd_mul_by_f64(sq_x, x);
+                    if (x87_cert_input_safe(cube_x.hi) &&
+                        x87_cert_dd_to_float(cube_x, &cube_xf)) {
+                        const x87_cert_dd_t fifth_x = x87_cert_dd_mul_by_f64(
+                            x87_cert_dd_mul_by_f64(cube_x, (double)sq_xf), quintic);
+                        const x87_cert_dd_t term3 = x87_cert_dd_mul_f64((double)cube_xf, cubic);
+                        const x87_cert_dd_t e0 = x87_cert_dd_add_f64(
+                            x87_cert_dd_add(fifth_x, term3), x + x);
+                        if (!x87_cert_dd_to_double(e0, &res[0])) ok = false;
                     } else {
                         ok = false;
                     }
@@ -3750,14 +3708,14 @@ void ivp_x87_constraint_rotation_error(const double relative_rotation[3][3], dou
             }
             for (int axis = 1; axis < 3 && ok; ++axis) {
                 const double v = rotation[axis];
-                const cert_dd_t sq = cert_dd_mul_f64(v, v);
-                if (!cert_input_safe(sq.hi)) { ok = false; break; }
-                const cert_dd_t cube = cert_dd_mul_by_f64(sq, v);
-                if (!cert_input_safe(cube.hi)) { ok = false; break; }
-                const cert_dd_t fifth = cert_dd_mul_by_f64(cert_dd_mul(cube, sq), quintic);
-                const cert_dd_t corr = cert_dd_add(fifth, cert_dd_mul_by_f64(cube, cubic));
-                const cert_dd_t e = cert_dd_add_f64(corr, v + v);
-                if (!cert_dd_to_double(e, &res[axis])) ok = false;
+                const x87_cert_dd_t sq = x87_cert_dd_mul_f64(v, v);
+                if (!x87_cert_input_safe(sq.hi)) { ok = false; break; }
+                const x87_cert_dd_t cube = x87_cert_dd_mul_by_f64(sq, v);
+                if (!x87_cert_input_safe(cube.hi)) { ok = false; break; }
+                const x87_cert_dd_t fifth = x87_cert_dd_mul_by_f64(x87_cert_dd_mul(cube, sq), quintic);
+                const x87_cert_dd_t corr = x87_cert_dd_add(fifth, x87_cert_dd_mul_by_f64(cube, cubic));
+                const x87_cert_dd_t e = x87_cert_dd_add_f64(corr, v + v);
+                if (!x87_cert_dd_to_double(e, &res[axis])) ok = false;
             }
             if (ok) {
                 if (rotation[3] < 0.0) {
@@ -3811,7 +3769,7 @@ void ivp_x87_quat_set_fast_multiple_with_clip(ivp_real_t out[4], const float ang
     x87_t y = x87_round_f64(fp, ivp_x87_sine(fp, x87_mul(fp, x87_load(angles[1]), half_factor)));
     x87_t z = ivp_x87_sine(fp, x87_mul(fp, half_factor, x87_load(angles[2])));
     x87_t square = x87_add(fp, x87_add(fp, ivp_x87_square(fp, x), ivp_x87_square(fp, y)), ivp_x87_square(fp, z));
-    if (x87_compare(square, one) == IVP_EXT80_GREATER)
+    if (x87_compare(square, one) == X87_GREATER)
     {
         const x87_t scale = x87_div(fp, x87_load(1.0 - IVP_REF_RES_EPS), x87_sqrt(fp, square));
         x = x87_round_f64(fp, x87_mul(fp, scale, x));
@@ -3942,15 +3900,15 @@ static x87_t ivp_x87_quat_sine(x87_fp_t fp, x87_t angle)
 
 #if IVP_X87_CERT_FAST
 /* a - a^3 * inv6 (ivp_x87_quat_sine), certified; false if a term leaves the safe range. */
-static inline bool ivp_x87_cert_qsin(cert_dd_t a, double inv6, cert_dd_t *qout)
+static inline bool ivp_x87_cert_qsin(x87_cert_dd_t a, double inv6, x87_cert_dd_t *qout)
 {
-    if (!cert_input_safe(a.hi)) return false;
-    const cert_dd_t a2 = cert_dd_mul(a, a);
-    if (!cert_input_safe(a2.hi)) return false;
-    const cert_dd_t a3 = cert_dd_mul(a2, a);
-    if (!cert_input_safe(a3.hi)) return false;
-    *qout = cert_dd_sub(a, cert_dd_mul_by_f64(a3, inv6));
-    return cert_input_safe(qout->hi);
+    if (!x87_cert_input_safe(a.hi)) return false;
+    const x87_cert_dd_t a2 = x87_cert_dd_mul(a, a);
+    if (!x87_cert_input_safe(a2.hi)) return false;
+    const x87_cert_dd_t a3 = x87_cert_dd_mul(a2, a);
+    if (!x87_cert_input_safe(a3.hi)) return false;
+    *qout = x87_cert_dd_sub(a, x87_cert_dd_mul_by_f64(a3, inv6));
+    return x87_cert_input_safe(qout->hi);
 }
 #endif
 
@@ -3958,36 +3916,36 @@ void ivp_x87_quat_set_very_fast_multiple(ivp_real_t out[4], const float angles[3
                                         double factor)
 {
 #if IVP_X87_CERT_FAST
-    if (cert_round_nearest() &&
-        cert_input_safe(factor) &&
-        cert_input_safe_f32(angles[0]) &&
-        cert_input_safe_f32(angles[1]) &&
-        cert_input_safe_f32(angles[2])) {
+    if (x87_cert_round_nearest() &&
+        x87_cert_input_safe(factor) &&
+        x87_cert_input_safe_f32(angles[0]) &&
+        x87_cert_input_safe_f32(angles[1]) &&
+        x87_cert_input_safe_f32(angles[2])) {
         const double half_factor = factor * 0.5; /* exact exponent -1 */
         const double inv6 = (double)(1.0f / 6.0f);
-        cert_dd_t qx_dd, qy_dd, qz_dd;
+        x87_cert_dd_t qx_dd, qy_dd, qz_dd;
         double x, y;
-        if (ivp_x87_cert_qsin(cert_dd_mul_f64((double)angles[0], half_factor), inv6, &qx_dd) &&
-            ivp_x87_cert_qsin(cert_dd_mul_f64((double)angles[1], half_factor), inv6, &qy_dd) &&
-            ivp_x87_cert_qsin(cert_dd_mul_f64(half_factor, (double)angles[2]), inv6, &qz_dd) &&
-            cert_dd_to_double(qx_dd, &x) &&
-            cert_dd_to_double(qy_dd, &y) &&
-            cert_input_safe(x) && cert_input_safe(y)) {
-            const cert_dd_t sq = cert_dd_add(
-                cert_dd_add(cert_dd_mul(qz_dd, qz_dd),
-                            cert_dd_mul_f64(y, y)),
-                cert_dd_mul_f64(x, x));
-            cert_dd_t w_dd;
-            if (cert_dd_sqrt(cert_dd_sub(cert_dd_exact(1.0), sq), &w_dd)) {
+        if (ivp_x87_cert_qsin(x87_cert_dd_mul_f64((double)angles[0], half_factor), inv6, &qx_dd) &&
+            ivp_x87_cert_qsin(x87_cert_dd_mul_f64((double)angles[1], half_factor), inv6, &qy_dd) &&
+            ivp_x87_cert_qsin(x87_cert_dd_mul_f64(half_factor, (double)angles[2]), inv6, &qz_dd) &&
+            x87_cert_dd_to_double(qx_dd, &x) &&
+            x87_cert_dd_to_double(qy_dd, &y) &&
+            x87_cert_input_safe(x) && x87_cert_input_safe(y)) {
+            const x87_cert_dd_t sq = x87_cert_dd_add(
+                x87_cert_dd_add(x87_cert_dd_mul(qz_dd, qz_dd),
+                            x87_cert_dd_mul_f64(y, y)),
+                x87_cert_dd_mul_f64(x, x));
+            x87_cert_dd_t w_dd;
+            if (x87_cert_dd_sqrt(x87_cert_dd_sub(x87_cert_dd_exact(1.0), sq), &w_dd)) {
 #ifdef IVP_REAL_DOUBLE
                 double rz, rw;
-                if (cert_dd_to_double(qz_dd, &rz) && cert_dd_to_double(w_dd, &rw)) {
+                if (x87_cert_dd_to_double(qz_dd, &rz) && x87_cert_dd_to_double(w_dd, &rw)) {
                     out[0] = x; out[1] = y; out[2] = rz; out[3] = rw;
                     return;
                 }
 #else
                 float rz, rw;
-                if (cert_dd_to_float(qz_dd, &rz) && cert_dd_to_float(w_dd, &rw)) {
+                if (x87_cert_dd_to_float(qz_dd, &rz) && x87_cert_dd_to_float(w_dd, &rw)) {
                     out[0] = (float)x;
                     out[1] = (float)y;
                     out[2] = rz;

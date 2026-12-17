@@ -59,6 +59,9 @@ if (IVP_X87_ARITHMETIC_VALUE OR IVP_X87_ARITHMETIC_TRANSCENDENTAL_VALUE)
     set(IVP_X87_LIBRARY ON)
 endif ()
 
+set(IVP_LIBX87_SOURCE_DIR "" CACHE PATH
+    "Optional local source directory for libx87 (c branch); bypasses find_package and FetchContent")
+
 function(ivp_configure_x87 target)
     set(ivp_x87_definitions
             IVP_ENABLE_X87_EMULATION=$<BOOL:${IVP_ENABLE_X87_EMULATION}>
@@ -68,9 +71,34 @@ function(ivp_configure_x87 target)
     if (NOT IVP_X87_LIBRARY)
         return()
     endif ()
-    # The x87 arithmetic and transcendental backend: the ivp_ext80 soft-float
-    # and the x87 expression sequences on top of it (src/math/ivp_x87.c).
-    add_library(ivp_x87_backend STATIC src/math/ivp_ext80.c src/math/ivp_x87.c)
+
+    if (NOT TARGET libx87::x87)
+        if (IVP_ENABLE_ASAN OR IVP_ENABLE_UBSAN OR IVP_ENABLE_TSAN)
+            set(LIBX87_ENABLE_LTO OFF CACHE BOOL "" FORCE)
+        endif ()
+        set(LIBX87_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(LIBX87_INSTALL OFF CACHE BOOL "" FORCE)
+        if (IVP_LIBX87_SOURCE_DIR)
+            add_subdirectory("${IVP_LIBX87_SOURCE_DIR}"
+                    "${CMAKE_CURRENT_BINARY_DIR}/libx87" EXCLUDE_FROM_ALL)
+        else ()
+            find_package(libx87 QUIET CONFIG)
+            if (NOT TARGET libx87::x87)
+                include(FetchContent)
+                FetchContent_Declare(
+                        libx87
+                        GIT_REPOSITORY https://github.com/doyaGu/libx87.git
+                        GIT_TAG c
+                        GIT_SHALLOW TRUE
+                )
+                FetchContent_MakeAvailable(libx87)
+            endif ()
+        endif ()
+    endif ()
+
+    # The IVP x87 arithmetic and transcendental backend (src/math/ivp_x87.c)
+    # on top of libx87::x87 (<libx87/x87.h>, <libx87/cert.h>).
+    add_library(ivp_x87_backend STATIC src/math/ivp_x87.c)
     set_target_properties(ivp_x87_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(ivp_x87_backend PRIVATE include src)
     target_compile_definitions(ivp_x87_backend PRIVATE ${ivp_x87_definitions})
@@ -85,6 +113,7 @@ function(ivp_configure_x87 target)
         target_compile_options(ivp_x87_backend PRIVATE -ffp-contract=off -fno-fast-math)
     endif ()
     ivp_apply_project_warnings(ivp_x87_backend)
+    target_link_libraries(ivp_x87_backend PRIVATE libx87::x87)
     target_link_libraries(${target} PRIVATE ivp_x87_backend)
     # Let the engine inline the backend's small entry points.  Only where the
     # linker reads the LTO objects of these archives when it links a program

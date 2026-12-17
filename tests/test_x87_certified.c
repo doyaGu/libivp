@@ -1,7 +1,6 @@
 /* test_x87_certified.c — Exhaustive 0-ULP / 0-bit verification of the
  * Certified-f64 / Certified-DD fast paths in src/math/ivp_x87.c against
- * direct ivp_ext80 80-bit extended reference evaluation (through the x87_*
- * register vocabulary of src/math/ivp_x87_fp.h) across:
+ * direct libx87 80-bit extended reference evaluation (<libx87/x87.h>) across:
  *   1. All four IEEE-754 rounding modes (FE_TONEAREST, FE_DOWNWARD, FE_UPWARD,
  *      FE_TOWARDZERO).
  *   2. Adversarial binary64/binary32 midpoint ties, power-of-2 boundaries,
@@ -15,8 +14,11 @@
 #endif
 
 #include "math/ivp_x87.h"
-#include "math/ivp_x87_fp.h"
+#include <libx87/x87.h>
 #include <ivp/math/ivp_fast_math.h>
+
+typedef x87_float80_t x87_t;
+typedef x87_ctx_t x87_fp_t;
 
 #include <fenv.h>
 #include <math.h>
@@ -114,17 +116,17 @@ static bool same_f32_bits(float a, float b)
     return ba == bb;
 }
 
-static ivp_ext80_round_t ref_rounding(int fe_mode)
+static x87_round_t ref_rounding(int fe_mode)
 {
-    ivp_ext80_round_t r = IVP_EXT80_RN;
+    x87_round_t r = X87_ROUND_NEAREST;
 #ifdef FE_DOWNWARD
-    if (fe_mode == FE_DOWNWARD) r = IVP_EXT80_RD;
+    if (fe_mode == FE_DOWNWARD) r = X87_ROUND_DOWN;
 #endif
 #ifdef FE_UPWARD
-    if (fe_mode == FE_UPWARD) r = IVP_EXT80_RU;
+    if (fe_mode == FE_UPWARD) r = X87_ROUND_UP;
 #endif
 #ifdef FE_TOWARDZERO
-    if (fe_mode == FE_TOWARDZERO) r = IVP_EXT80_RZ;
+    if (fe_mode == FE_TOWARDZERO) r = X87_ROUND_TO_ZERO;
 #endif
     return r;
 }
@@ -179,7 +181,7 @@ static int test_rounding_modes(void)
         /* Emscripten's fesetround reports success for directed modes that
          * WebAssembly cannot use: fegetround stays FE_TONEAREST. */
         if (fesetround(modes[m]) != 0 || fegetround() != modes[m]) continue;
-        const x87_fp_t fp = x87_fp_make(IVP_EXT80_PREC_64, ref_rounding(modes[m]));
+        const x87_fp_t fp = x87_ctx_make(X87_PREC_64, ref_rounding(modes[m]));
 
         for (int iter = 0; iter < 500; ++iter) {
             const double a = rng_next_wide(&rng);
@@ -254,7 +256,7 @@ static int check_contact_normal_jacobian(x87_fp_t fp, const char *tag,
 static int test_adversarial_and_fuzz(void)
 {
     fesetround(FE_TONEAREST);
-    const x87_fp_t fp = x87_fp_make(IVP_EXT80_PREC_64, IVP_EXT80_RN);
+    const x87_fp_t fp = x87_ctx_make(X87_PREC_64, X87_ROUND_NEAREST);
     rng_t rng = {UINT64_C(0x9e3779b97f4a7c15)};
 
     /* 1. Adversarial special doubles for divide/multiply/add_scaled_row/back_substitute */
@@ -346,8 +348,8 @@ static int test_adversarial_and_fuzz(void)
             }
             const x87_t diag = x87_load(upper[pivot]);
             bool ok_e = true;
-            if (x87_compare(x87_abs(diag), x87_load(eps)) == IVP_EXT80_LESS) {
-                if (x87_compare(x87_abs(res), x87_mul(fp, x87_load(eps), x87_load(1000.0))) == IVP_EXT80_GREATER) {
+            if (x87_compare(x87_abs(diag), x87_load(eps)) == X87_LESS) {
+                if (x87_compare(x87_abs(res), x87_mul(fp, x87_load(eps), x87_load(1000.0))) == X87_GREATER) {
                     ok_e = false;
                 } else {
                     sol_e[pivot] = 0.0;
@@ -390,7 +392,7 @@ static int test_adversarial_and_fuzz(void)
         const x87_t qx = x87_load(qe[0]), qy = x87_load(qe[1]), qz = x87_load(qe[2]), qw = x87_load(qe[3]);
         const x87_t qsq = x87_add(fp, x87_add(fp, x87_add(fp, x87_mul(fp, qx, qx), x87_mul(fp, qy, qy)),
                                               x87_mul(fp, qz, qz)), x87_mul(fp, qw, qw));
-        const bool qok_e = x87_compare(qsq, x87_load(IVP_REF_DOUBLE_EPS)) == IVP_EXT80_GREATER;
+        const bool qok_e = x87_compare(qsq, x87_load(IVP_REF_DOUBLE_EPS)) == X87_GREATER;
         if (qok_g != qok_e) {
             fprintf(stderr, "FAIL [fuzz/quat_normalize]: ret mismatch\n");
             return 1;
@@ -502,16 +504,16 @@ static int test_adversarial_and_fuzz(void)
 static int test_ext80_core_and_transcendentals(void)
 {
     /* 1. All 12 (precision x rounding) combinations on exact & non-exact values */
-    const ivp_ext80_prec_t precs[3] = { IVP_EXT80_PREC_24, IVP_EXT80_PREC_53, IVP_EXT80_PREC_64 };
-    const ivp_ext80_round_t rounds[4] = {
-        IVP_EXT80_RN, IVP_EXT80_RD, IVP_EXT80_RU, IVP_EXT80_RZ
+    const x87_prec_t precs[3] = { X87_PREC_24, X87_PREC_53, X87_PREC_64 };
+    const x87_round_t rounds[4] = {
+        X87_ROUND_NEAREST, X87_ROUND_DOWN, X87_ROUND_UP, X87_ROUND_TO_ZERO
     };
     const x87_t one = x87_load(1.0);
     const x87_t three = x87_load(3.0);
     const x87_t two = x87_load(2.0);
     for (int pi = 0; pi < 3; ++pi) {
         for (int ri = 0; ri < 4; ++ri) {
-            const x87_fp_t fp = x87_fp_make(precs[pi], rounds[ri]);
+            const x87_fp_t fp = x87_ctx_make(precs[pi], rounds[ri]);
             const x87_t third = x87_div(fp, one, three);
             const x87_t back = x87_mul(fp, third, three);
             const double d_back = x87_to_f64(fp, back);
@@ -530,8 +532,8 @@ static int test_ext80_core_and_transcendentals(void)
             /* Directed rounding monotonicity: RD <= RZ <= RU for positive 1/3 */
             if (ri == 1) {
                 const x87_t t_rd = third;
-                const x87_t t_ru = x87_div(x87_fp_make(precs[pi], IVP_EXT80_RU), one, three);
-                if (x87_compare(t_rd, t_ru) != IVP_EXT80_LESS) {
+                const x87_t t_ru = x87_div(x87_ctx_make(precs[pi], X87_ROUND_UP), one, three);
+                if (x87_compare(t_rd, t_ru) != X87_LESS) {
                     fprintf(stderr, "FAIL ext80/directed_order p=%u\n", (unsigned)precs[pi]);
                     return 1;
                 }
@@ -540,7 +542,7 @@ static int test_ext80_core_and_transcendentals(void)
     }
 
     /* 2. Intel x87 transcendental domain, precision, and |x| >= 2^63 pass-through */
-    const x87_fp_t def = x87_fp_make(IVP_EXT80_PREC_64, IVP_EXT80_RN);
+    const x87_fp_t def = x87_ctx_make(X87_PREC_64, X87_ROUND_NEAREST);
     const double big = ldexp(1.25, 63);
     CHECK_EQ_F64("ext80/sin_out_of_range",
                  x87_to_f64(def, x87_sin(def, x87_load(big))), big);

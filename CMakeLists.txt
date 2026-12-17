@@ -729,6 +729,7 @@ if (IVP_BUILD_TESTS)
         ivp_add_test(test_x87_certified tests/test_x87_certified.c)
         target_include_directories(test_x87_certified PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(test_x87_certified PRIVATE libx87::x87)
         ivp_apply_strict_fp(test_x87_certified)
     endif ()
     ivp_add_test(test_containers tests/test_containers.c)

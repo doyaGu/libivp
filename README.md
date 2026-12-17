@@ -65,9 +65,9 @@ target_link_libraries(my_app PRIVATE ivp)
 | `IVP_BUILD_RENDER` | OFF | Render module: SDL3 GPU natively, WebGL2 under Emscripten |
 | `IVP_ENABLE_ASAN` / `IVP_ENABLE_UBSAN` | OFF | Sanitizers |
 
-`SOFT` evaluates the x87 sequences on a C soft-float of the 80-bit format
-(`src/math/ivp_x87.c` on `src/math/ivp_ext80.c`), with certified hardware
-double-double shortcuts that return the same bits. Its
+`SOFT` evaluates the x87 sequences on the pure-C `libx87` (`c` branch)
+80-bit soft-float (`src/math/ivp_x87.c` on `libx87::x87`), with certified
+hardware double-double shortcuts (`<libx87/cert.h>`) that return the same bits. Its
 intermediates use a 64-bit significand and follow the active C rounding
 mode. Scalar `double` results are stored at binary64 precision before
 returning to C on every target. `HARD` requires a 32-bit x86 target and uses
