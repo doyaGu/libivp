@@ -66,7 +66,7 @@ target_link_libraries(my_app PRIVATE ivp)
 | `IVP_ENABLE_ASAN` / `IVP_ENABLE_UBSAN` | OFF | Sanitizers |
 
 `SOFT` uses the pure-C `libx87` library for 80-bit x87 arithmetic.
-FetchContent pins `libx87` to commit `f8bb4d3`. The backend
+FetchContent pins `libx87` to commit `ef3aec2`. The backend
 (`src/math/ivp_x87.c` on `libx87::x87`) uses certified hardware
 double-double shortcuts (`<libx87/cert.h>`) that return the same bits. Its
 intermediates use a 64-bit significand and follow the active C rounding
