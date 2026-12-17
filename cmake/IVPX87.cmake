@@ -60,7 +60,7 @@ if (IVP_X87_ARITHMETIC_VALUE OR IVP_X87_ARITHMETIC_TRANSCENDENTAL_VALUE)
 endif ()
 
 set(IVP_LIBX87_SOURCE_DIR "" CACHE PATH
-    "Optional local source directory for libx87 (c branch); bypasses find_package and FetchContent")
+    "Optional local source directory for libx87; bypasses find_package and FetchContent")
 
 function(ivp_configure_x87 target)
     set(ivp_x87_definitions
@@ -88,8 +88,7 @@ function(ivp_configure_x87 target)
                 FetchContent_Declare(
                         libx87
                         GIT_REPOSITORY https://github.com/doyaGu/libx87.git
-                        GIT_TAG c
-                        GIT_SHALLOW TRUE
+                        GIT_TAG f8bb4d3a3def9141eb1530463cceb42a5b8d9c4b
                 )
                 FetchContent_MakeAvailable(libx87)
             endif ()

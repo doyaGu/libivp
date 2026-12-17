@@ -126,9 +126,10 @@ and redistributed under the following conditions:
 
 ## libx87
 
-- Not vendored.  Fetched at configure time (`c` branch of
-  https://github.com/doyaGu/libx87, or resolved via `find_package(libx87)` /
-  `IVP_LIBX87_SOURCE_DIR`) only when x87 emulation is enabled
+- Not vendored.  Fetched at configure time from
+  [libx87 at `f8bb4d3`](https://github.com/doyaGu/libx87/commit/f8bb4d3a3def9141eb1530463cceb42a5b8d9c4b)
+  or resolved via `find_package(libx87)` / `IVP_LIBX87_SOURCE_DIR` only when
+  x87 emulation is enabled
   (`IVP_ENABLE_X87_EMULATION=ON` or `IVP_X87_ARITHMETIC` /
   `IVP_X87_ARITHMETIC_TRANSCENDENTAL` set to `SOFT` or `HARD`).
 - License: MIT, Copyright (c) 2026 doyaGu.
