@@ -95,7 +95,7 @@ Feature modules: 71 of 92 headers are used by at least one example; the 21 other
 | `ivp_sim_unit.h` | 0/2 | - (simulation units, merged by the controllers' discovery) |
 | `ivp_time_manager.h` | 0/14 | - (the event queue behind the PSI loop) |
 | `ivp_universe_manager.h` | 3/9 | `universe` |
-| `ivp_world.h` | 0/139 | - |
+| `ivp_world.h` | 0/142 | - |
 | `ivp_world_scheduler.h` | 0/5 | - |
 
 ## events
