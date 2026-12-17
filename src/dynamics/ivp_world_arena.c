@@ -854,6 +854,42 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
     return memcmp(mask, page->reloc_mask, sizeof(mask)) == 0;
 }
 
+#ifdef IVP_WORLD_LZ4
+/* Entries preceding the current page are full. Only replace private
+ * entries. The retained parent may be in use on another thread. */
+static size_t compact_dense_prefix(const ivp_world_arena_t *arena, size_t used,
+                                   const ivp_world_image_t *parent, ivp_cow_page_t **pages,
+                                   size_t count, unsigned char *encoded)
+{
+    size_t saved = 0u;
+    unsigned char prior[IVP_COW_PAGE_SIZE];
+    for (size_t k = 1; k < count; ++k) {
+        ivp_cow_page_t *old = pages[k];
+        if (old->stored <= 512u ||
+            (k < parent->page_count && old == parent->pages[k])) continue;
+        const unsigned char *bytes = arena_read_page(
+            arena, k * IVP_COW_PAGE_SIZE, used, prior);
+        int size = LZ4_compress_default((const char *)bytes, (char *)encoded,
+                                        IVP_COW_PAGE_SIZE, (int)old->stored - 1);
+        if (size <= 0) continue;
+        ivp_cow_page_t *small = cow_page_alloc((size_t)size);
+        if (!small) continue;
+        atomic_init(&small->refcount, 1u);
+        small->base = old->base;
+        small->stored = (size_t)size;
+        small->compressed = true;
+        small->basis = NULL;
+        small->unfiltered_used = old->unfiltered_used;
+        memcpy(small->reloc_mask, old->reloc_mask, sizeof(small->reloc_mask));
+        memcpy(small->data, encoded, small->stored);
+        saved += old->stored - small->stored;
+        pages[k] = small;
+        cow_page_release(old);
+    }
+    return saved;
+}
+#endif
+
 ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool compact,
                                      const ivp_world_image_t *parent,
                                      const ivp_no_reloc_span_t *no_reloc,
@@ -879,6 +915,9 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
     const uintptr_t base_u = (uintptr_t)arena->base;
     size_t shared = 0u;
     size_t unique_bytes = 0u;
+#ifdef IVP_WORLD_LZ4
+    bool dense = false;
+#endif
 
     _Alignas(64) unsigned char scratch[IVP_COW_PAGE_SIZE];
     for (size_t p = 0; p < page_count; ++p) {
@@ -910,7 +949,14 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
             if (stored < IVP_COW_PAGE_SIZE) payload = packed;
             else basis = NULL;
 #ifdef IVP_WORLD_LZ4
-            if (stored > 512u) {
+            /* Keep sparse captures directly readable. When a world
+             * crosses the footprint threshold, revisit the dense pages
+             * created here once, skipping borrowed parent pages. */
+            if (!dense && unique_bytes + stored > 16u * IVP_COW_PAGE_SIZE) {
+                dense = true;
+                unique_bytes -= compact_dense_prefix(arena, used, parent, pages, p, encoded);
+            }
+            if (dense && stored > 512u) {
                 int length = LZ4_compress_default((const char *)raw, (char *)encoded,
                                                   IVP_COW_PAGE_SIZE, (int)stored - 1);
                 if (length > 0) {
