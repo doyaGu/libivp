@@ -27,6 +27,10 @@
 
 #include <ivp/base/ivp_assert.h>
 
+#ifdef IVP_WORLD_LZ4
+#include <lz4.h>
+#endif
+
 #include <stdalign.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,6 +104,8 @@ struct ivp_world_arena {
     size_t         committed;
     size_t         page_size;
     size_t         allocation_failures;
+    unsigned char *decoded;
+    size_t         decoded_capacity;
     bool           cross_base_safe;
 #if defined(__EMSCRIPTEN__)
     void          *raw_backing;
@@ -127,11 +133,11 @@ static world_arena_header_t *arena_header(const ivp_world_arena_t *arena)
 
 /* ── Portable 64-byte aligned host allocation for CoW pages ─────────────── */
 
-static ivp_cow_page_t *cow_page_alloc(void)
+static ivp_cow_page_t *cow_page_alloc(size_t stored)
 {
     const ivp_allocator_t *host = ivp_default_allocator();
-    const size_t align = 64u;
-    const size_t total = sizeof(ivp_cow_page_t) + align + sizeof(void *);
+    const size_t align = _Alignof(ivp_cow_page_t);
+    const size_t total = ivp_cow_page_bytes(stored);
     unsigned char *raw = (unsigned char *)ivp_alloc(host, total);
     if (!raw) return NULL;
     uintptr_t addr = (uintptr_t)(raw + sizeof(void *));
@@ -145,8 +151,7 @@ static void cow_page_free(ivp_cow_page_t *page)
 {
     if (!page) return;
     const ivp_allocator_t *host = ivp_default_allocator();
-    const size_t align = 64u;
-    const size_t total = sizeof(ivp_cow_page_t) + align + sizeof(void *);
+    const size_t total = ivp_cow_page_bytes(page->stored);
     void **back = (void **)((uintptr_t)page - sizeof(void *));
     ivp_free(host, *back, total);
 }
@@ -158,9 +163,10 @@ static void cow_page_retain(ivp_cow_page_t *page)
 
 static void cow_page_release(ivp_cow_page_t *page)
 {
-    if (!page) return;
-    if (atomic_fetch_sub_explicit(&page->refcount, 1u, memory_order_acq_rel) == 1u) {
+    while (page && atomic_fetch_sub_explicit(&page->refcount, 1u, memory_order_acq_rel) == 1u) {
+        ivp_cow_page_t *basis = page->basis;
         cow_page_free(page);
+        page = basis;
     }
 }
 
@@ -538,7 +544,13 @@ void ivp_world_arena_destroy(ivp_world_arena_t *arena)
 {
     if (!arena) return;
     arena_release_backing(arena);
+    if (arena->decoded) ivp_free(ivp_default_allocator(), arena->decoded, arena->decoded_capacity);
     ivp_free(ivp_default_allocator(), arena, sizeof(*arena));
+}
+
+size_t ivp_world_arena_scratch_bytes(const ivp_world_arena_t *arena)
+{
+    return arena->decoded_capacity;
 }
 
 unsigned char *ivp_world_arena_base(const ivp_world_arena_t *arena)
@@ -587,12 +599,100 @@ static bool page_overlaps_no_reloc(size_t page_off, size_t page_end,
 
 _Static_assert(IVP_COW_WORDS_PER_PAGE % 64u == 0u, "only scan full mask blocks");
 
+/* One 64-bit bitmap per 512 bytes followed by the changed 8-byte words,
+ * in increasing address order. The basis is always flat and in the same
+ * address space as the encoded bytes. A child has its own relocation mask:
+ * even equal bytes may change meaning when the arena grows. */
+enum { PATCH_GROUPS = IVP_COW_PAGE_SIZE / 512u, PATCH_HEADER = PATCH_GROUPS * 8u };
+
+#ifdef IVP_COMPACT_WORLD_PAGES
+static size_t pack_words(unsigned char *packed, const unsigned char *raw,
+                         const ivp_cow_page_t *basis)
+{
+    size_t cursor = PATCH_HEADER;
+    for (size_t g = 0; g < PATCH_GROUPS; ++g) {
+        uint64_t mask = 0;
+        for (unsigned bit = 0; bit < 64u; ++bit) {
+            const size_t off = g * 512u + bit * 8u;
+            uint64_t word, previous = 0;
+            memcpy(&word, raw + off, 8u);
+            if (basis) memcpy(&previous, basis->data + off, 8u);
+            if (word == previous) continue;
+            if (cursor >= IVP_COW_PAGE_SIZE - 8u) return IVP_COW_PAGE_SIZE;
+            mask |= UINT64_C(1) << bit;
+            memcpy(packed + cursor, &word, 8u);
+            cursor += 8u;
+        }
+        memcpy(packed + g * 8u, &mask, 8u);
+    }
+    return cursor;
+}
+#endif
+
+static bool page_valid(const ivp_cow_page_t *page)
+{
+    if (!page) return false;
+    if (page->compressed)
+        return !page->basis && page->stored && page->stored < IVP_COW_PAGE_SIZE;
+    if (page->stored == IVP_COW_PAGE_SIZE) return !page->basis;
+    if (page->stored < PATCH_HEADER || page->stored > IVP_COW_PAGE_SIZE ||
+        (page->basis && (page->basis->base != page->base ||
+                         page->basis->stored != IVP_COW_PAGE_SIZE))) return false;
+    size_t bytes = PATCH_HEADER;
+    for (size_t g = 0; g < PATCH_GROUPS; ++g) {
+        uint64_t mask;
+        memcpy(&mask, page->data + g * 8u, 8u);
+#if defined(__GNUC__) || defined(__clang__)
+        bytes += (size_t)__builtin_popcountll(mask) * 8u;
+#else
+        while (mask) {
+            bytes += 8u;
+            mask &= mask - 1u;
+        }
+#endif
+    }
+    return bytes == page->stored;
+}
+
+static void page_copy(unsigned char *dst, const ivp_cow_page_t *page, size_t chunk)
+{
+    if (page->stored == IVP_COW_PAGE_SIZE) {
+        memcpy(dst, page->data, chunk);
+        return;
+    }
+#ifdef IVP_WORLD_LZ4
+    if (page->compressed) {
+        unsigned char tail[IVP_COW_PAGE_SIZE];
+        unsigned char *out = chunk == IVP_COW_PAGE_SIZE ? dst : tail;
+        int size = LZ4_decompress_safe((const char *)page->data, (char *)out,
+                                       (int)page->stored, IVP_COW_PAGE_SIZE);
+        IVP_ASSERT(size == IVP_COW_PAGE_SIZE);
+        (void)size;
+        if (out == tail) memcpy(dst, tail, chunk);
+        return;
+    }
+#endif
+    if (page->basis) memcpy(dst, page->basis->data, chunk);
+    else memset(dst, 0, chunk);
+    size_t cursor = PATCH_HEADER;
+    for (size_t g = 0; g < PATCH_GROUPS; ++g) {
+        uint64_t mask;
+        memcpy(&mask, page->data + g * 8u, 8u);
+        while (mask) {
+            const size_t off = g * 512u + arena_ctz64(mask) * 8u;
+            if (off >= chunk) return;
+            memcpy(dst + off, page->data + cursor, 8u);
+            cursor += 8u;
+            mask &= mask - 1u;
+        }
+    }
+}
+
 /* A page retains the bytes at its own base. A child may share pages from
  * several worlds, so the image's source_base cannot supply this delta. */
-static void arena_copy_rebased(unsigned char *dst, const ivp_cow_page_t *page,
+static void arena_rebase(unsigned char *dst, const ivp_cow_page_t *page,
                                size_t chunk, uintptr_t base)
 {
-    memcpy(dst, page->data, chunk);
     const uintptr_t delta = base - page->base;
     if (delta == 0u) return;
     for (size_t mw = 0; mw < IVP_COW_MASK_WORDS; ++mw) {
@@ -722,7 +822,7 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
 {
     const bool filtered =
         page_overlaps_no_reloc(page_off, page_off + IVP_COW_PAGE_SIZE, spans, count);
-    if (page->base != base && !filtered) {
+    if (page->base != base && !filtered && page->stored == IVP_COW_PAGE_SIZE) {
         const uintptr_t lo = base + arena_header_bytes();
         const uintptr_t span = used - arena_header_bytes();
         for (size_t blk = 0; blk < IVP_COW_MASK_WORDS; ++blk) {
@@ -737,8 +837,9 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
 
     const unsigned char *want = page->data;
     _Alignas(64) unsigned char rebased[IVP_COW_PAGE_SIZE];
-    if (page->base != base) {
-        arena_copy_rebased(rebased, page, IVP_COW_PAGE_SIZE, base);
+    if (page->base != base || page->stored != IVP_COW_PAGE_SIZE) {
+        page_copy(rebased, page, IVP_COW_PAGE_SIZE);
+        arena_rebase(rebased, page, IVP_COW_PAGE_SIZE, base);
         want = rebased;
     }
     if (!arena_bytes_equal(raw, want)) return false;
@@ -753,7 +854,7 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
     return memcmp(mask, page->reloc_mask, sizeof(mask)) == 0;
 }
 
-ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
+ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool compact,
                                      const ivp_world_image_t *parent,
                                      const ivp_no_reloc_span_t *no_reloc,
                                      size_t no_reloc_count,
@@ -784,14 +885,45 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
         const size_t off = p * IVP_COW_PAGE_SIZE;
         const unsigned char *raw = arena_read_page(arena, off, used, scratch);
         ivp_cow_page_t *pp = (parent && p < parent->page_count) ? parent->pages[p] : NULL;
-        if (pp && arena_page_matches(raw, pp, base_u, used, off, no_reloc, no_reloc_count)) {
+        if (pp && (compact || pp->stored == IVP_COW_PAGE_SIZE) &&
+            arena_page_matches(raw, pp, base_u, used, off, no_reloc, no_reloc_count)) {
             cow_page_retain(pp);
             pages[p] = pp;
             shared++;
             continue;
         }
 
-        ivp_cow_page_t *fresh = cow_page_alloc();
+        ivp_cow_page_t *basis = NULL;
+        const unsigned char *payload = raw;
+        size_t stored = IVP_COW_PAGE_SIZE;
+        bool compressed = false;
+#ifdef IVP_COMPACT_WORLD_PAGES
+        /* The first page stays flat for preflight watermark validation. */
+        _Alignas(64) unsigned char packed[IVP_COW_PAGE_SIZE];
+#ifdef IVP_WORLD_LZ4
+        unsigned char encoded[IVP_COW_PAGE_SIZE];
+#endif
+        if (compact && p && parent) {
+            if (pp && pp->base == base_u)
+                basis = pp->stored == IVP_COW_PAGE_SIZE ? pp : pp->basis;
+            stored = pack_words(packed, raw, basis);
+            if (stored < IVP_COW_PAGE_SIZE) payload = packed;
+            else basis = NULL;
+#ifdef IVP_WORLD_LZ4
+            if (stored > 512u) {
+                int length = LZ4_compress_default((const char *)raw, (char *)encoded,
+                                                  IVP_COW_PAGE_SIZE, (int)stored - 1);
+                if (length > 0) {
+                    stored = (size_t)length;
+                    payload = encoded;
+                    compressed = true;
+                    basis = NULL;
+                }
+            }
+#endif
+        }
+#endif
+        ivp_cow_page_t *fresh = cow_page_alloc(stored);
         if (!fresh) {
             for (size_t k = 0; k < p; ++k) {
                 cow_page_release(pages[k]);
@@ -801,14 +933,18 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
         }
         atomic_init(&fresh->refcount, 1u);
         fresh->base = base_u;
+        fresh->stored = stored;
+        fresh->compressed = compressed;
+        fresh->basis = basis;
+        if (basis) cow_page_retain(basis);
         fresh->unfiltered_used =
             page_overlaps_no_reloc(off, off + IVP_COW_PAGE_SIZE, no_reloc, no_reloc_count)
             ? 0u : used;
-        memcpy(fresh->data, raw, IVP_COW_PAGE_SIZE);
-        arena_page_mask(fresh->data, base_u, used, off, no_reloc, no_reloc_count,
+        memcpy(fresh->data, payload, stored);
+        arena_page_mask(raw, base_u, used, off, no_reloc, no_reloc_count,
                         fresh->reloc_mask);
         pages[p] = fresh;
-        unique_bytes += IVP_COW_PAGE_SIZE;
+        unique_bytes += stored;
     }
 
     out_image->magic = WORLD_IMAGE_MAGIC;
@@ -824,8 +960,8 @@ ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
     return IVP_OK;
 }
 
-ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
-                                            const ivp_world_image_t *image)
+static ivp_result_t validate_directory(const ivp_world_arena_t *arena,
+                                       const ivp_world_image_t *image, size_t *needed)
 {
     if (!arena || !image) return IVP_ERR_INVALID_ARG;
     const size_t hdr_size = arena_header_bytes();
@@ -851,8 +987,10 @@ ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
         return IVP_ERR_INVALID_ARG;
     }
     for (size_t p = 0; p < image->page_count; ++p) {
-        if (!image->pages[p]) return IVP_ERR_INVALID_ARG;
+        if (!page_valid(image->pages[p])) return IVP_ERR_INVALID_ARG;
+        if (image->pages[p]->compressed) *needed += IVP_COW_PAGE_SIZE;
     }
+    if (image->pages[0]->stored != IVP_COW_PAGE_SIZE) return IVP_ERR_INVALID_ARG;
     size_t hdr_top = 0u;
     memcpy(&hdr_top,
            image->pages[0]->data + offsetof(world_arena_header_t, top),
@@ -863,15 +1001,52 @@ ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
     return IVP_OK;
 }
 
+static ivp_result_t decode_pages(const ivp_world_image_t *image, unsigned char *decoded)
+{
+#ifdef IVP_WORLD_LZ4
+    unsigned char scratch[IVP_COW_PAGE_SIZE];
+    for (size_t p = 0; p < image->page_count; ++p) {
+        const ivp_cow_page_t *page = image->pages[p];
+        if (!page->compressed) continue;
+        int size = LZ4_decompress_safe((const char *)page->data,
+                                       (char *)(decoded ? decoded : scratch),
+                                       (int)page->stored, IVP_COW_PAGE_SIZE);
+        if (size != IVP_COW_PAGE_SIZE) return IVP_ERR_INVALID_ARG;
+        if (decoded) decoded += IVP_COW_PAGE_SIZE;
+    }
+    return IVP_OK;
+#else
+    (void)image;
+    (void)decoded;
+    return IVP_ERR_INVALID_ARG;
+#endif
+}
+
+ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
+                                            const ivp_world_image_t *image)
+{
+    size_t needed = 0u;
+    ivp_result_t valid = validate_directory(arena, image, &needed);
+    if (valid != IVP_OK || !needed) return valid;
+    return decode_pages(image, NULL);
+}
+
 ivp_result_t ivp_world_arena_prepare_restore(ivp_world_arena_t *arena,
                                              const ivp_world_image_t *image)
 {
-    ivp_result_t valid = ivp_world_arena_validate_image(arena, image);
+    size_t needed = 0u;
+    ivp_result_t valid = validate_directory(arena, image, &needed);
     if (valid != IVP_OK) return valid;
-
-    if (!arena_commit(arena, image->used_bytes)) {
-        return IVP_ERR_OUT_OF_MEMORY;
+    if (needed > arena->decoded_capacity) {
+        const ivp_allocator_t *host = ivp_default_allocator();
+        unsigned char *next = (unsigned char *)ivp_alloc(host, needed);
+        if (!next) return IVP_ERR_OUT_OF_MEMORY;
+        if (arena->decoded) ivp_free(host, arena->decoded, arena->decoded_capacity);
+        arena->decoded = next;
+        arena->decoded_capacity = needed;
     }
+    if (needed && decode_pages(image, arena->decoded) != IVP_OK) return IVP_ERR_INVALID_ARG;
+    if (!arena_commit(arena, image->used_bytes)) return IVP_ERR_OUT_OF_MEMORY;
     return IVP_OK;
 }
 
@@ -906,7 +1081,13 @@ ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
 {
     ivp_result_t prep = ivp_world_arena_prepare_restore(arena, image);
     if (prep != IVP_OK) return prep;
+    ivp_world_arena_commit_restore(arena, image);
+    return IVP_OK;
+}
 
+void ivp_world_arena_commit_restore(ivp_world_arena_t *arena, const ivp_world_image_t *image)
+{
+    const unsigned char *decoded = arena->decoded;
 #ifdef IVP_WORLD_ASAN
     const size_t old_top = arena_header(arena)->top;
     const size_t span = old_top > image->used_bytes ? old_top : image->used_bytes;
@@ -923,10 +1104,14 @@ ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
         const size_t chunk = rem < IVP_COW_PAGE_SIZE ? rem : IVP_COW_PAGE_SIZE;
         unsigned char *dst = arena->base + page_off;
 
-        arena_copy_rebased(dst, page, chunk, base_dst);
+        if (page->compressed) {
+            memcpy(dst, decoded, chunk);
+            decoded += IVP_COW_PAGE_SIZE;
+        } else {
+            page_copy(dst, page, chunk);
+        }
+        arena_rebase(dst, page, chunk, base_dst);
     }
-
-    return IVP_OK;
 }
 
 void ivp_world_image_destroy(ivp_world_image_t *image)

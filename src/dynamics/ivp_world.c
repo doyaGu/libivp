@@ -299,6 +299,7 @@ struct ivp_world_snapshot {
 struct ivp_world {
     ivp_world_arena_t    *arena;
     ivp_world_snapshot_t *last_snap;
+    ivp_world_snapshot_t *prepared;
     ivp_shape_t         **retained_shapes;
     size_t                retained_count;
     size_t                retained_cap;
@@ -1013,6 +1014,7 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
 void ivp_world_destroy(ivp_world_t *world)
 {
     if (!world) return;
+    ivp_world_discard_prepared(world);
     if (world->last_snap) {
         ivp_world_snapshot_release(world->last_snap);
         world->last_snap = NULL;
@@ -2622,8 +2624,10 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
     const ivp_world_image_t *parent_img =
         parent ? &parent->image
                : (world->last_snap ? &world->last_snap->image : NULL);
-    ivp_result_t cap_res = ivp_world_arena_capture(
-        world->arena, parent_img, spans, span_count, &snap->image);
+    /* Keep implicit roots flat so an empty or stale last capture cannot
+       become the delta basis for an entire sector of explicit children. */
+    ivp_result_t cap_res = ivp_world_arena_capture_ex(
+        world->arena, parent != NULL, parent_img, spans, span_count, &snap->image);
     if (cap_res != IVP_OK) {
         ivp_world_snapshot_release(snap);
         ivp_result_set(result, cap_res);
@@ -2650,15 +2654,30 @@ ivp_result_t ivp_world_validate_snapshot(const ivp_world_t *world,
     return ivp_world_arena_validate_image(world->arena, &snap->image);
 }
 
+void ivp_world_discard_prepared(ivp_world_t *world)
+{
+    if (!world) return;
+    ivp_world_snapshot_release(world->prepared);
+    world->prepared = NULL;
+}
+
+size_t ivp_world_restore_workspace_bytes(const ivp_world_t *world)
+{
+    return world ? ivp_world_arena_scratch_bytes(world->arena) : 0u;
+}
+
 ivp_result_t ivp_world_prepare_restore(ivp_world_t *world,
                                        const ivp_world_snapshot_t *snap)
 {
     if (!world || !snap) return IVP_ERR_INVALID_ARG;
+    if (world->prepared == snap) return IVP_OK;
+    ivp_world_discard_prepared(world);
     ivp_result_t prep = ivp_world_arena_prepare_restore(world->arena, &snap->image);
     if (prep != IVP_OK) return prep;
     if (!world_reserve_shapes(world, snap->shape_count)) {
         return IVP_ERR_OUT_OF_MEMORY;
     }
+    world->prepared = ivp_world_snapshot_retain((ivp_world_snapshot_t *)(uintptr_t)snap);
     return IVP_OK;
 }
 
@@ -2678,8 +2697,7 @@ ivp_result_t ivp_world_restore(ivp_world_t *world,
     ivp_result_t prep = ivp_world_prepare_restore(world, snap);
     if (prep != IVP_OK) return prep;
 
-    ivp_result_t res = ivp_world_arena_restore(world->arena, &snap->image);
-    if (res != IVP_OK) return res;
+    ivp_world_arena_commit_restore(world->arena, &snap->image);
 
     for (size_t i = 0; i < snap->shape_count; ++i) {
         ivp_shape_retain(snap->shapes[i]);
@@ -2693,7 +2711,8 @@ ivp_result_t ivp_world_restore(ivp_world_t *world,
     world->retained_count = snap->shape_count;
 
     ivp_world_snapshot_t *old_last = world->last_snap;
-    world->last_snap = ivp_world_snapshot_retain((ivp_world_snapshot_t *)(uintptr_t)snap);
+    world->last_snap = world->prepared;
+    world->prepared = NULL;
     if (old_last) ivp_world_snapshot_release(old_last);
 
     return IVP_OK;
@@ -2742,7 +2761,7 @@ void ivp_world_snapshot_get_stats(const ivp_world_snapshot_t *snap,
     out->snapshot_own_bytes = sizeof(struct ivp_world_snapshot) +
                               snap->image.page_count * sizeof(ivp_cow_page_t *) +
                               snap->shape_count * sizeof(ivp_shape_t *) +
-                              unique_pages * sizeof(ivp_cow_page_t);
+                              unique_pages * ivp_cow_page_bytes(0u) + snap->image.unique_bytes;
     out->retained_shapes = snap->shape_count;
     out->psi_count = snap->psi_count;
     out->time = snap->time;

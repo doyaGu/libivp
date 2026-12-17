@@ -26,11 +26,21 @@ typedef struct ivp_no_reloc_span {
 
 typedef struct ivp_cow_page {
     _Alignas(64) atomic_uint_fast32_t refcount;
-    uintptr_t base;         /* address at which data was copied */
+    _Alignas(64) uintptr_t base; /* immutable metadata on a separate cache line */
     size_t unfiltered_used; /* arena size at capture, or 0 for a filtered page */
+    struct ivp_cow_page *basis; /* retained full page, or NULL for zero fill */
+    bool compressed;
+    size_t stored;              /* IVP_COW_PAGE_SIZE for a full page */
     _Alignas(64) uint64_t reloc_mask[IVP_COW_MASK_WORDS];
-    _Alignas(64) unsigned char data[IVP_COW_PAGE_SIZE];
+    _Alignas(64) unsigned char data[];
 } ivp_cow_page_t;
+
+/* Include both alignment slack and the original allocator pointer in the
+ * physical cost charged to the owner of a freshly allocated page. */
+static inline size_t ivp_cow_page_bytes(size_t stored)
+{
+    return sizeof(ivp_cow_page_t) + stored + _Alignof(ivp_cow_page_t) - 1u + sizeof(void *);
+}
 
 typedef struct ivp_world_image {
     uint64_t         magic;
@@ -84,11 +94,20 @@ size_t         ivp_world_arena_header_size(void);
 /* Capture relocatable 4 KiB CoW pages from arena.  If parent != NULL, pages with
  * identical bytes after rebasing and identical relocation masks are shared
  * without allocating new pages. */
-ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
+ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool compact,
                                      const ivp_world_image_t *parent,
                                      const ivp_no_reloc_span_t *no_reloc,
                                      size_t no_reloc_count,
                                      ivp_world_image_t *out_image);
+
+static inline ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
+                                     const ivp_world_image_t *parent,
+                                     const ivp_no_reloc_span_t *no_reloc,
+                                     size_t no_reloc_count,
+                                     ivp_world_image_t *out_image)
+{
+    return ivp_world_arena_capture_ex(arena, true, parent, no_reloc, no_reloc_count, out_image);
+}
 
 /* Validate image against arena without modifying live state.  Returns
  * IVP_ERR_INVALID_STATE for an image that is not cross_base_safe when the
@@ -101,6 +120,10 @@ ivp_result_t ivp_world_arena_validate_image(const ivp_world_arena_t *arena,
  * same image will not fail. */
 ivp_result_t ivp_world_arena_prepare_restore(ivp_world_arena_t *arena,
                                              const ivp_world_image_t *image);
+
+/* Owner-only commit of the exact image that passed preparation. */
+void ivp_world_arena_commit_restore(ivp_world_arena_t *arena, const ivp_world_image_t *image);
+size_t ivp_world_arena_scratch_bytes(const ivp_world_arena_t *arena);
 
 /* Zero-allocation canonical full-byte equality check between live arena bytes
  * and image (valid even across distinct virtual addresses when portable). */

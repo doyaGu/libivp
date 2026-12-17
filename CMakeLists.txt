@@ -33,6 +33,8 @@ else ()
 endif ()
 include(cmake/IVPX87.cmake)
 include(cmake/IVPInternalState.cmake)
+option(IVP_WORLD_LZ4 "Use LZ4 for dense compact world pages" OFF)
+option(IVP_COMPACT_WORLD_PAGES "Encode sparse changes to immutable world pages" OFF)
 option(IVP_ENABLE_CHECKPOINTS
        "Memory regions with in-place checkpoints and rewinding (ivp_memory_region.h, ivp_rewind.h)"
        OFF)
@@ -392,6 +394,19 @@ target_include_directories(ivp
 )
 
 target_compile_definitions(ivp PRIVATE $<$<CONFIG:Debug>:IVP_ENABLE_ASSERTS>)
+if (IVP_COMPACT_WORLD_PAGES)
+    set_property(SOURCE src/dynamics/ivp_world_arena.c APPEND PROPERTY
+                 COMPILE_DEFINITIONS IVP_COMPACT_WORLD_PAGES=1)
+    if (IVP_WORLD_LZ4)
+        if (NOT IVP_WORLD_LZ4_TARGET)
+            find_package(lz4 CONFIG REQUIRED)
+            set(IVP_WORLD_LZ4_TARGET LZ4::lz4)
+        endif ()
+        target_link_libraries(ivp PRIVATE ${IVP_WORLD_LZ4_TARGET})
+        set_property(SOURCE src/dynamics/ivp_world_arena.c APPEND PROPERTY
+                     COMPILE_DEFINITIONS IVP_WORLD_LZ4=1)
+    endif ()
+endif ()
 target_compile_definitions(ivp PUBLIC
         IVP_REFERENCE_NATIVE=$<BOOL:${IVP_REFERENCE_NATIVE}>
         IVP_STABLE_INTERNAL_STATE=$<BOOL:${IVP_STABLE_INTERNAL_STATE}>

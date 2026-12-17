@@ -557,6 +557,12 @@ ivp_result_t ivp_world_validate_snapshot(const ivp_world_t *world,
 ivp_result_t ivp_world_prepare_restore(ivp_world_t *world,
                                        const ivp_world_snapshot_t *snap);
 
+/* The prepared snapshot is pinned until restore, another preparation,
+ * explicit discard, or world destruction. No live arena bytes are changed. */
+#define IVP_WORLD_PREPARED_CACHE 1
+void ivp_world_discard_prepared(ivp_world_t *world);
+size_t ivp_world_restore_workspace_bytes(const ivp_world_t *world);
+
 /* Zero-allocation canonical full-byte equality check between world's live state
  * and snap (succeeds even across different virtual addresses when portable). */
 bool ivp_world_matches_snapshot(const ivp_world_t *world,
