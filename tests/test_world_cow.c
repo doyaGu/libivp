@@ -1025,19 +1025,19 @@ IVP_TEST(dense_prefix_keeps_borrowed_pages_and_relocations)
     IVP_ASSERT_NOT_NULL(a);
     const size_t p = IVP_COW_PAGE_SIZE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(a, NULL);
-    unsigned char *mem = ivp_alloc(ivp_world_global_allocator(), 24u * p);
+    unsigned char *mem = ivp_alloc(ivp_world_global_allocator(), 32u * p);
     ivp_world_arena_tls_leave(scope);
     IVP_ASSERT_NOT_NULL(mem);
     const uintptr_t base = (uintptr_t)ivp_world_arena_base(a);
     const size_t start = ((uintptr_t)mem - base + p - 1u) / p;
     unsigned char *data = (unsigned char *)(base + start * p);
-    memset(data, 0x33, 22u * p);
+    memset(data, 0x33, 30u * p);
     ivp_world_image_t root, child;
     IVP_ASSERT_EQ(ivp_world_arena_capture(a, NULL, NULL, 0u, &root), IVP_OK);
     /* Leave a shared page between dense pages, with a pointer to it
      * in the prefix that may be repacked when the last pages arrive. */
     memset(data, 0x55, p);
-    memset(data + 2u * p, 0x77, 20u * p);
+    memset(data + 2u * p, 0x77, 28u * p);
     uintptr_t target = (uintptr_t)(data + p);
     memcpy(data, &target, sizeof(target));
     IVP_ASSERT_EQ(ivp_world_arena_capture(a, &root, NULL, 0u, &child), IVP_OK);
@@ -1058,7 +1058,7 @@ IVP_TEST(dense_prefix_keeps_borrowed_pages_and_relocations)
     IVP_ASSERT_EQ(target, (uintptr_t)(out + p));
     IVP_ASSERT_EQ(out[p - 1u], 0x55);
     IVP_ASSERT_EQ(out[p], 0x33);
-    IVP_ASSERT_EQ(out[22u * p - 1u], 0x77);
+    IVP_ASSERT_EQ(out[30u * p - 1u], 0x77);
     IVP_ASSERT_TRUE(ivp_world_arena_matches(dst, &child, NULL, 0u));
     ivp_world_image_destroy(&child);
     ivp_world_arena_destroy(b);
