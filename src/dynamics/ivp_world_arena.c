@@ -1117,11 +1117,20 @@ ivp_result_t ivp_world_arena_prepare_restore(ivp_world_arena_t *arena,
     if (valid != IVP_OK) return valid;
     if (needed > arena->decoded_capacity) {
         const ivp_allocator_t *host = ivp_default_allocator();
-        unsigned char *next = (unsigned char *)ivp_alloc(host, needed);
+        /* Grow the worker's temporary decode area in slabs. Small increases
+         * in the number of dense pages should not keep discarding warm VM
+         * pages. Retry the exact request on a constrained allocator. */
+        const size_t slab = 16u * IVP_COW_PAGE_SIZE;
+        size_t capacity = needed <= SIZE_MAX - slab ? arena_round_up(needed, slab) : needed;
+        unsigned char *next = (unsigned char *)ivp_alloc(host, capacity);
+        if (!next && capacity != needed) {
+            capacity = needed;
+            next = (unsigned char *)ivp_alloc(host, capacity);
+        }
         if (!next) return IVP_ERR_OUT_OF_MEMORY;
         if (arena->decoded) ivp_free(host, arena->decoded, arena->decoded_capacity);
         arena->decoded = next;
-        arena->decoded_capacity = needed;
+        arena->decoded_capacity = capacity;
     }
     if (needed && decode_pages(image, arena->decoded) != IVP_OK) return IVP_ERR_INVALID_ARG;
     if (!arena_commit(arena, image->used_bytes)) return IVP_ERR_OUT_OF_MEMORY;
