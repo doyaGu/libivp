@@ -123,6 +123,13 @@ ivp_result_t ivp_world_arena_prepare_restore(ivp_world_arena_t *arena,
 
 /* Owner-only commit of the exact image that passed preparation. */
 void ivp_world_arena_commit_restore(ivp_world_arena_t *arena, const ivp_world_image_t *image);
+/* Only for the opaque, immutable snapshots produced by ivp_world_capture.
+ * Raw images must use the checked prepare/commit pair above, including
+ * decompression into scratch before the first live write. */
+ivp_result_t ivp_world_arena_prepare_snapshot(ivp_world_arena_t *arena,
+                                              const ivp_world_image_t *image);
+void ivp_world_arena_commit_snapshot(ivp_world_arena_t *arena,
+                                     const ivp_world_image_t *image);
 size_t ivp_world_arena_scratch_bytes(const ivp_world_arena_t *arena);
 
 /* Zero-allocation canonical full-byte equality check between live arena bytes

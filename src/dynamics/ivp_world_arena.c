@@ -1172,9 +1172,21 @@ ivp_result_t ivp_world_arena_restore(ivp_world_arena_t *arena,
     return IVP_OK;
 }
 
-void ivp_world_arena_commit_restore(ivp_world_arena_t *arena, const ivp_world_image_t *image)
+/* A world snapshot can only originate from our encoder. Its page data
+ * stays immutable and pinned through commit. Check directory, watermark,
+ * base compatibility and backing just as for an imported raw image. */
+ivp_result_t ivp_world_arena_prepare_snapshot(ivp_world_arena_t *arena,
+                                              const ivp_world_image_t *image)
 {
-    const unsigned char *decoded = arena->decoded;
+    size_t needed = 0;
+    ivp_result_t valid = validate_directory(arena, image, &needed);
+    if (valid != IVP_OK) return valid;
+    return arena_commit(arena, image->used_bytes) ? IVP_OK : IVP_ERR_OUT_OF_MEMORY;
+}
+
+static void commit_pages(ivp_world_arena_t *arena, const ivp_world_image_t *image,
+                         const unsigned char *decoded)
+{
 #ifdef IVP_WORLD_ASAN
     const size_t old_top = arena_header(arena)->top;
     const size_t span = old_top > image->used_bytes ? old_top : image->used_bytes;
@@ -1191,7 +1203,7 @@ void ivp_world_arena_commit_restore(ivp_world_arena_t *arena, const ivp_world_im
         const size_t chunk = rem < IVP_COW_PAGE_SIZE ? rem : IVP_COW_PAGE_SIZE;
         unsigned char *dst = arena->base + page_off;
 
-        if (page->compressed) {
+        if (decoded && page->compressed) {
             memcpy(dst, decoded, chunk);
             decoded += IVP_COW_PAGE_SIZE;
         } else {
@@ -1199,6 +1211,16 @@ void ivp_world_arena_commit_restore(ivp_world_arena_t *arena, const ivp_world_im
         }
         arena_rebase(dst, page, chunk, base_dst);
     }
+}
+
+void ivp_world_arena_commit_restore(ivp_world_arena_t *arena, const ivp_world_image_t *image)
+{
+    commit_pages(arena, image, arena->decoded);
+}
+
+void ivp_world_arena_commit_snapshot(ivp_world_arena_t *arena, const ivp_world_image_t *image)
+{
+    commit_pages(arena, image, NULL);
 }
 
 void ivp_world_image_destroy(ivp_world_image_t *image)
