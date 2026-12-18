@@ -51,7 +51,7 @@ typedef struct region_large {
 /* bookkeeping at the start of the region */
 typedef struct region_state {
     size_t top;   /* offset of the first byte never handed out */
-    void *small[REGION_SMALL_CLASSES + 1];   /* index: size / REGION_ALIGN */
+    void *small_free_lists[REGION_SMALL_CLASSES + 1];   /* index: size / REGION_ALIGN */
     region_large_t *large;
 } region_state_t;
 
@@ -199,7 +199,7 @@ static void *region_take(ivp_memory_region_t *region, size_t block)
 {
     region_state_t *state = region_state(region);
     if (block <= REGION_SMALL_MAX) {
-        void **head = &state->small[block / REGION_ALIGN];
+        void **head = &state->small_free_lists[block / REGION_ALIGN];
         if (*head) {
             void *found = *head;
             *head = *(void **)found;
@@ -228,7 +228,7 @@ static void region_give(ivp_memory_region_t *region, void *ptr, size_t block)
 {
     region_state_t *state = region_state(region);
     if (block <= REGION_SMALL_MAX) {
-        void **head = &state->small[block / REGION_ALIGN];
+        void **head = &state->small_free_lists[block / REGION_ALIGN];
         *(void **)ptr = *head;
         *head = ptr;
     } else {
