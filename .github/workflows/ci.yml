@@ -6,13 +6,21 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Serialize main pushes and supersede stale PR runs so overlapping workflows do
+# not multiply demand on GitHub's capacity-constrained macOS arm64 runner pool.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  # Library and unit tests; no reference engine, so no parity tests.
+  # Library and unit tests on Linux and Windows; macOS runs both policies and
+  # headless examples on a single runner below to stay within macOS arm64 pool
+  # capacity.
   library:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         policy: [reference, stable]
         include:
           - policy: reference
@@ -24,7 +32,7 @@ jobs:
     name: library (${{ matrix.os }}, ${{ matrix.policy }})
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure
         run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
       - name: Build
@@ -38,10 +46,73 @@ jobs:
           --result-file build/verification/${{ matrix.suite }}-${{ runner.os }}.json
       - name: Upload verification results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verification-${{ matrix.suite }}-${{ runner.os }}
           path: build/verification/*.json
+          if-no-files-found: warn
+
+  # Consolidate the macOS-latest library policies and headless examples onto one
+  # runner so a workflow requests only two macOS arm64 VMs total (this job on
+  # macos-latest and parity + software x87 on macos-15).
+  macos-library-examples:
+    name: macOS (library, examples)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Reference policy (configure, build, test)
+        run: |
+          cmake -B build-reference -S . -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-reference --config Release --parallel
+          python tools/run_verification.py \
+            --suite reference-unit \
+            --build-dir build-reference \
+            --parallel 4 \
+            --result-file build-reference/verification/reference-unit-${{ runner.os }}.json
+      - name: Upload reference verification results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verification-reference-unit-${{ runner.os }}
+          path: build-reference/verification/*.json
+          if-no-files-found: warn
+      - name: Stable policy (configure, build, test)
+        if: ${{ !cancelled() }}
+        run: |
+          cmake -B build-stable -S . -DCMAKE_BUILD_TYPE=Release \
+            -DIVP_STABLE_INTERNAL_STATE=ON -DIVP_REENTRANT_QHULL=ON
+          cmake --build build-stable --config Release --parallel
+          python tools/run_verification.py \
+            --suite release-unit \
+            --build-dir build-stable \
+            --parallel 4 \
+            --result-file build-stable/verification/release-unit-${{ runner.os }}.json
+      - name: Upload stable verification results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verification-release-unit-${{ runner.os }}
+          path: build-stable/verification/*.json
+          if-no-files-found: warn
+      - name: Headless examples (configure, build, test)
+        if: ${{ !cancelled() }}
+        run: |
+          brew install glslang
+          cmake -B build-examples -S . -DCMAKE_BUILD_TYPE=Release \
+            -DIVP_BUILD_EXAMPLES=ON -DIVP_STABLE_INTERNAL_STATE=ON
+          cmake --build build-examples --parallel
+          python tools/run_verification.py \
+            --suite examples-headless \
+            --build-dir build-examples \
+            --parallel 2 \
+            --result-file build-examples/verification/examples-${{ runner.os }}.json
+      - name: Upload example verification results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verification-examples-${{ runner.os }}
+          path: build-examples/verification/*.json
           if-no-files-found: warn
 
   # Continuously enforce configurations that previously ran only as local
@@ -76,7 +147,7 @@ jobs:
     env:
       CC: clang
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure
         run: cmake -B build -S . -DIVP_STABLE_INTERNAL_STATE=ON ${{ matrix.cmake_args }}
       - name: Build
@@ -90,7 +161,7 @@ jobs:
           --result-file build/verification/${{ matrix.name }}.json
       - name: Upload verification results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verification-${{ matrix.name }}
           path: build/verification/*.json
@@ -104,7 +175,7 @@ jobs:
     env:
       CC: clang
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure
         run: >-
           cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
@@ -120,51 +191,24 @@ jobs:
           --result-file build/verification/scenario-invariants.json
       - name: Upload verification results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verification-scenario-invariants
           path: build/verification/*.json
           if-no-files-found: warn
 
-  software-x87-macos:
-    name: Software x87 (macOS arm64)
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure
-        run: |
-          test "$(uname -m)" = arm64
-          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release \
-            -DIVP_ENABLE_X87_EMULATION=ON -DIVP_X87_ARITHMETIC=SOFT \
-            -DIVP_X87_ARITHMETIC_TRANSCENDENTAL=SOFT \
-            -DIVP_STABLE_INTERNAL_STATE=OFF -DIVP_ENABLE_SCENARIO_TESTS=ON
-      - name: Build
-        run: cmake --build build --parallel 4
-      # SOFT is not the default, so its unit tests, test_x87_certified among
-      # them, run only here.
-      - name: Run unit tests
-        run: ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error -L unit
-      - name: Run all software x87 scenarios
-        run: >-
-          ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error
-          -R '^test_scenario_(gen|invariants|self)_'
-      - name: Upload scenario traces
-        uses: actions/upload-artifact@v4
-        with:
-          name: scenario-traces-software-x87-macos-arm64
-          path: build/scenario_output/*.jsonl
-          if-no-files-found: error
-
   # Keep the native C++ reference runner pinned and compare both libivp
-  # internal-state policies on macOS arm64.
+  # internal-state policies on macOS arm64, then run the software x87 unit and
+  # scenario suite on the same macos-15 runner so CI only requests one macos-15
+  # VM per run.
   parity:
+    name: parity and software x87 (macOS arm64)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check out reference engine
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: doyaGu/ivp
           ref: 0c78833c98140f2dd762adcce02f5029733f46d6
@@ -176,35 +220,51 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           python tools/run_verification.py --suite parity --result-file build/verification/parity.json
-      - name: Upload verification results
+      - name: Upload parity verification results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verification-parity
           path: |
             build/verification/parity.json
             build/parity/out/*.txt
           if-no-files-found: warn
+      # SOFT is not the default, so its unit tests, test_x87_certified among
+      # them, run here alongside all 49 software x87 scenarios.
+      - name: Software x87 (unit tests and scenarios)
+        id: software-x87
+        if: ${{ !cancelled() }}
+        run: |
+          test "$(uname -m)" = arm64
+          cmake -B build-x87-soft -S . -DCMAKE_BUILD_TYPE=Release \
+            -DIVP_ENABLE_X87_EMULATION=ON -DIVP_X87_ARITHMETIC=SOFT \
+            -DIVP_X87_ARITHMETIC_TRANSCENDENTAL=SOFT \
+            -DIVP_STABLE_INTERNAL_STATE=OFF -DIVP_ENABLE_SCENARIO_TESTS=ON
+          cmake --build build-x87-soft --parallel 4
+          ctest --test-dir build-x87-soft --parallel 4 --output-on-failure --no-tests=error -L unit
+          ctest --test-dir build-x87-soft --parallel 4 --output-on-failure --no-tests=error \
+            -R '^test_scenario_(gen|invariants|self)_'
+      - name: Upload software x87 scenario traces
+        if: ${{ !cancelled() && steps.software-x87.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: scenario-traces-software-x87-macos-arm64
+          path: build-x87-soft/scenario_output/*.jsonl
+          if-no-files-found: error
 
-  # Examples: build with SDL3 and run every one headless (no window, no GPU).
+  # Examples on Linux: build with SDL3 and run every one headless (no window,
+  # no GPU).  macOS headless examples run in macos-library-examples above.
   examples:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: examples (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install dependencies (Linux)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y glslang-tools libx11-dev libxext-dev libxrandr-dev \
             libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev \
             libxkbcommon-dev libegl-dev libgl-dev libasound2-dev libudev-dev
-      - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install glslang
       - name: Configure
         run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DIVP_BUILD_EXAMPLES=ON -DIVP_STABLE_INTERNAL_STATE=ON
       - name: Build
@@ -218,7 +278,7 @@ jobs:
           --result-file build/verification/examples-${{ runner.os }}.json
       - name: Upload verification results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verification-examples-${{ runner.os }}
           path: build/verification/*.json
@@ -234,7 +294,7 @@ jobs:
     env:
       EMSDK_VERSION: 7.0.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Emscripten
         run: |
           git clone --depth 1 --branch "$EMSDK_VERSION" \
@@ -272,14 +332,14 @@ jobs:
           --result-file build/verification/wasm-browser-smoke.json
       - name: Upload verification results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verification-wasm
           path: build/verification/*.json
           if-no-files-found: warn
       - name: Upload the browser screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: web-screenshots
           path: build/browser_smoke_screenshots
@@ -290,7 +350,7 @@ jobs:
           cp build/examples/index.html build/examples/example_*.html \
              build/examples/example_*.js build/examples/example_*.wasm web-examples/
       - name: Upload the example pages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: web-examples
           path: web-examples
