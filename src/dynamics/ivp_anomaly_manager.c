@@ -21,7 +21,9 @@ void ivp_anomaly_manager_init(ivp_anomaly_manager_t *mgr,
 
 static bool is_nan_or_inf_vec(const ivp_vec3r_t *v)
 {
-    return !ivp_is_finite_double(v->k[0]) || !ivp_is_finite_double(v->k[1]) || !ivp_is_finite_double(v->k[2]);
+    return !ivp_is_finite_double((double)v->k[0]) ||
+           !ivp_is_finite_double((double)v->k[1]) ||
+           !ivp_is_finite_double((double)v->k[2]);
 }
 
 static void fire_callback(ivp_anomaly_manager_t *mgr,
