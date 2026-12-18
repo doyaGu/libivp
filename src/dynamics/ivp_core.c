@@ -1236,11 +1236,11 @@ static bool cnps_has_identity_rotation(const ivp_core_t *core)
            core->rot_speed.k[1] == 0.0f && !signbit(core->rot_speed.k[1]) &&
            core->rot_speed.k[2] == 0.0f && !signbit(core->rot_speed.k[2]) &&
            core->q_world_f_core_next_psi.x == IVP_REAL(0.0) &&
-           !signbit(core->q_world_f_core_next_psi.x) &&
+           copysign(1.0, (double)core->q_world_f_core_next_psi.x) > 0.0 &&
            core->q_world_f_core_next_psi.y == IVP_REAL(0.0) &&
-           !signbit(core->q_world_f_core_next_psi.y) &&
+           copysign(1.0, (double)core->q_world_f_core_next_psi.y) > 0.0 &&
            core->q_world_f_core_next_psi.z == IVP_REAL(0.0) &&
-           !signbit(core->q_world_f_core_next_psi.z) &&
+           copysign(1.0, (double)core->q_world_f_core_next_psi.z) > 0.0 &&
            core->q_world_f_core_next_psi.w == IVP_REAL(1.0);
 }
 

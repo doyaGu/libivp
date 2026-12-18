@@ -3,6 +3,7 @@
 #include <ivp/dynamics/ivp_anomaly_manager.h>
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/math/ivp_fast_math.h>
+#include "math/ivp_finite.h"
 #include <math.h>
 #include <string.h>
 
@@ -20,7 +21,7 @@ void ivp_anomaly_manager_init(ivp_anomaly_manager_t *mgr,
 
 static bool is_nan_or_inf_vec(const ivp_vec3r_t *v)
 {
-    return !isfinite(v->k[0]) || !isfinite(v->k[1]) || !isfinite(v->k[2]);
+    return !ivp_is_finite_double(v->k[0]) || !ivp_is_finite_double(v->k[1]) || !ivp_is_finite_double(v->k[2]);
 }
 
 static void fire_callback(ivp_anomaly_manager_t *mgr,

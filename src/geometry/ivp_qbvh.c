@@ -24,6 +24,7 @@
 
 #include <float.h>
 #include <limits.h>
+#include "math/ivp_finite.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,7 +133,7 @@ static inline void qbvh_emit_leaf(const ivp_compact_ledgetree_node_t *node,
 
 static inline float round_down_f32(double value)
 {
-    if (!isfinite(value)) return -FLT_MAX;
+    if (!ivp_is_finite_double(value)) return -FLT_MAX;
     float f = (float)value;
     if (!isfinite(f)) return -FLT_MAX;
     if ((double)f > value) {
@@ -145,7 +146,7 @@ static inline float round_down_f32(double value)
 
 static inline float round_up_f32(double value)
 {
-    if (!isfinite(value)) return FLT_MAX;
+    if (!ivp_is_finite_double(value)) return FLT_MAX;
     float f = (float)value;
     if (!isfinite(f)) return FLT_MAX;
     if ((double)f < value) {
@@ -930,8 +931,8 @@ void ivp_qbvh_query_ledges_within_radius(
     if (!qbvh || !add_fn || !visitor_position_os) return;
 
     if (qbvh->use_fallback ||
-        !isfinite(visitor_position_os[0]) || !isfinite(visitor_position_os[1]) ||
-        !isfinite(visitor_position_os[2]) || !isfinite(radius) || radius < 0.0 ||
+        !ivp_is_finite_double(visitor_position_os[0]) || !ivp_is_finite_double(visitor_position_os[1]) ||
+        !ivp_is_finite_double(visitor_position_os[2]) || !ivp_is_finite_double(radius) || radius < 0.0 ||
         fabs(visitor_position_os[0]) > QBVH_FAST_COORD_LIMIT ||
         fabs(visitor_position_os[1]) > QBVH_FAST_COORD_LIMIT ||
         fabs(visitor_position_os[2]) > QBVH_FAST_COORD_LIMIT ||

@@ -5,6 +5,7 @@
 #include "dynamics/ivp_environment_parallel.h"
 #include "dynamics/ivp_world_scheduler_internal.h"
 
+#include "math/ivp_finite.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -167,7 +168,7 @@ static ivp_result_t scheduler_dispatch(
 {
     if (!s) return IVP_ERR_INVALID_ARG;
     if (kind == IVP_WORLD_JOB_DTIME &&
-        (!isfinite((double)elapsed_time) || elapsed_time < IVP_REAL(0.0))) {
+        (!ivp_is_finite_double((double)elapsed_time) || elapsed_time < IVP_REAL(0.0))) {
         return IVP_ERR_INVALID_ARG;
     }
 
