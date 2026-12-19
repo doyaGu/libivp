@@ -333,6 +333,7 @@ typedef struct mms {
     D termination_len;   /* ivp_mindist_minimize.hxx:94: used for termination function test */
 #endif
     ivp_vec3r_t pos_opposite_BacksideOs;
+    ivp_vec3r_t ball_center_os;   /* scoped to one minimize_B_POLY walk */
     mm_loop_hash_t loop_hash[IVP_LOOP_LIST_SIZE];
     int loop_hash_size;
 } mms_t;
@@ -582,9 +583,7 @@ static ivp_mrc_type_t p_minimize_BF(mms_t *m, ivp_cache_ball_t *c_B, const ivp_c
                                     ivp_cache_ledge_point_t *c_F)
 {
     ivp_mindist_t *md = m->mindist;
-    ivp_vec3r_t p_Fos;
-    const ivp_vec3r_t *center_B = &c_B->cache_object->m_world_f_object.pos;
-    co_pos_to_object(c_F->clp_cache_object, center_B, &p_Fos);
+    const ivp_vec3r_t p_Fos = m->ball_center_os;
     qr_result_t qr;
     cls_calc_unscaled_qr_vals_F_space(c_F->compact_ledge, F, &p_Fos, &qr);
     if (!qr_is_outside(&qr)) {
@@ -946,10 +945,10 @@ static ivp_mrc_type_t p_minimize_BP(mms_t *m, ivp_cache_ball_t *c_ball, const iv
             return IVP_MRC_ENDLESS_LOOP;
         }
     }
-    ivp_vec3r_t center_ball_Pmos, p_ws;
+    ivp_vec3r_t p_ws;
     cls_give_world_coords_AT(P, c_P, &p_ws);
     const ivp_vec3r_t *center_b_ws = &c_ball->cache_object->m_world_f_object.pos;
-    co_pos_to_object(c_P->clp_cache_object, center_b_ws, &center_ball_Pmos);
+    const ivp_vec3r_t center_ball_Pmos = m->ball_center_os;
     ivp_vec3r_t contact_plane;
     lvp_subtract2(&contact_plane, center_b_ws, &p_ws);
     D dist_plus_radius = lvp_real_length_plus_normize(&contact_plane);
@@ -1106,8 +1105,7 @@ static ivp_mrc_type_t p_minimize_PP(mms_t *m, const ivp_compact_edge_t *A, const
 static ivp_mrc_type_t p_minimize_BK(mms_t *m, ivp_cache_ball_t *c_B, const ivp_compact_edge_t *K,
                                     ivp_cache_ledge_point_t *c_K)
 {
-    ivp_vec3r_t P_Kos;
-    co_pos_to_object(c_K->clp_cache_object, &c_B->cache_object->m_world_f_object.pos, &P_Kos);
+    const ivp_vec3r_t P_Kos = m->ball_center_os;
     s_result_t sr;
     cls_calc_unscaled_s_val_K_space(c_K->compact_ledge, K, &P_Kos, &sr);
     if (sr.checks[0] < 0.0f) return p_minimize_BP(m, c_B, K, c_K);
@@ -1127,8 +1125,7 @@ static ivp_mrc_type_t p_minimize_Leave_BK(mms_t *m, ivp_cache_ball_t *c_ball, co
             return IVP_MRC_ENDLESS_LOOP;
         }
     }
-    ivp_vec3r_t p_ks;
-    co_pos_to_object(c_K->clp_cache_object, &c_ball->cache_object->m_world_f_object.pos, &p_ks);
+    const ivp_vec3r_t p_ks = m->ball_center_os;
     ivp_vec3f_t k_start_os = clp_f(K, c_K);
     ivp_vec3f_t k_next_os = clp_f(ivp_edge_get_next(K), c_K);
     ivp_vec3f_t k_tri_os = clp_f(ivp_edge_get_prev(K), c_K);
@@ -1477,6 +1474,9 @@ static ivp_mrc_type_t minimize_B_POLY(mms_t *m)
     ivp_cache_ledge_point_t cP;
     ivp_cache_ledge_point_init(&cP, syn_P->l_obj, edge_ledge(P));
     cP.tmp.synapse = syn_P;
+    /* The walk changes features on one ledge. Its two transforms remain
+     * locked until this call returns, including transitions via BK. */
+    co_pos_to_object(cP.clp_cache_object, &cB.cache_object->m_world_f_object.pos, &m->ball_center_os);
     IVP_IF(ivp_check_debug_mindist(m->mindist)) {   /* ivp_mindist_minimize.cxx:622 */
         ivp_debug_printf("%32s statii: %i \n", "minimize_default_ball_poly", (int)ivp_md_synapse_get_status(syn_P));
     }
