@@ -135,11 +135,6 @@ static world_arena_header_t *arena_header(const ivp_world_arena_t *arena)
 
 _Static_assert(IVP_COW_PAGE_SIZE <= UINT16_MAX, "page size must fit stored length");
 
-static ivp_cow_page_t *cow_page_alloc(size_t stored)
-{
-    return ivp_alloc(ivp_default_allocator(), ivp_cow_page_bytes(stored));
-}
-
 static void cow_page_free(ivp_cow_page_t *page)
 {
     ivp_free(ivp_default_allocator(), page, ivp_cow_page_bytes(page->stored));
@@ -148,6 +143,21 @@ static void cow_page_free(ivp_cow_page_t *page)
 static void cow_page_retain(ivp_cow_page_t *page)
 {
     atomic_fetch_add_explicit(&page->refcount, 1u, memory_order_relaxed);
+}
+
+/* Every new page owns exactly one reference to its optional flat basis. */
+static ivp_cow_page_t *cow_page_create(size_t stored, uint16_t decoded,
+                                        uintptr_t base, ivp_cow_page_t *basis)
+{
+    ivp_cow_page_t *page = ivp_alloc(ivp_default_allocator(), ivp_cow_page_bytes(stored));
+    if (!page) return NULL;
+    atomic_init(&page->refcount, 1u);
+    page->base = base;
+    page->stored = (uint16_t)stored;
+    page->decoded = decoded;
+    page->basis = basis;
+    if (basis) cow_page_retain(basis);
+    return page;
 }
 
 static void cow_page_release(ivp_cow_page_t *page)
@@ -953,15 +963,9 @@ static size_t compact_dense_prefix(const ivp_world_image_t *parent,
             (previous && k < previous->page_count && old == previous->pages[k])) continue;
         int size = compress_dense_page(old->data, encoded, old->stored);
         if (size <= 0) continue;
-        ivp_cow_page_t *small = cow_page_alloc((size_t)size);
+        ivp_cow_page_t *small = cow_page_create((size_t)size, old->stored, old->base, old->basis);
         if (!small) continue;
-        atomic_init(&small->refcount, 1u);
-        small->base = old->base;
         small->sample = old->stored == IVP_COW_PAGE_SIZE ? page_sample(old->data) : old->sample;
-        small->stored = (uint16_t)size;
-        small->decoded = old->stored;
-        small->basis = old->basis;
-        if (small->basis) cow_page_retain(small->basis);
         small->unfiltered_used = old->unfiltered_used;
         memcpy(small->reloc_mask, old->reloc_mask, sizeof(small->reloc_mask));
         memcpy(small->data, encoded, small->stored);
@@ -1079,7 +1083,7 @@ ivp_result_t ivp_world_arena_capture_reusing(
 #endif
         }
 #endif
-        ivp_cow_page_t *fresh = cow_page_alloc(stored);
+        ivp_cow_page_t *fresh = cow_page_create(stored, decoded, base_u, basis);
         if (!fresh) {
             for (size_t k = 0; k < p; ++k) {
                 cow_page_release(pages[k]);
@@ -1087,13 +1091,7 @@ ivp_result_t ivp_world_arena_capture_reusing(
             ivp_free(host, pages, page_count * sizeof(*pages));
             return IVP_ERR_OUT_OF_MEMORY;
         }
-        atomic_init(&fresh->refcount, 1u);
-        fresh->base = base_u;
         fresh->sample = stored < IVP_COW_PAGE_SIZE ? page_sample(raw) : 0u;
-        fresh->stored = (uint16_t)stored;
-        fresh->decoded = decoded;
-        fresh->basis = basis;
-        if (basis) cow_page_retain(basis);
         fresh->unfiltered_used =
             page_overlaps_no_reloc(off, off + IVP_COW_PAGE_SIZE, no_reloc, no_reloc_count)
             ? 0u : used;
