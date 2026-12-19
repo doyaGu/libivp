@@ -700,41 +700,6 @@ void ivp_constraint_local_core_relax_reference(ivp_constraint_local_core_t *c)
     if (c->has_rot) m3_mmult(c->m_Ars_f_Acs, m_Acs_f_Rcs.rows, c->m_Rrs_f_Rcs);
 }
 
-/* ── reference IVP_Great_Matrix_Many_Zero::solve_great_matrix_many_zero ─ */
-
-/* The small joint system uses the same pivoting and elimination as contacts. */
-static bool solve_great_matrix_many_zero(int n, double a[6][6], double b[6], double x[6])
-{
-#if IVP_GM_VECFPU_SIZE == 4
-    /* The largest joint has six columns. Allow for the padded stride and
-     * the final four-column VecFPU window past the last logical row. */
-    double values[6 * 8 + IVP_GM_VECFPU_SIZE] = {0};
-    double desired[8];
-    double result[8];
-#else
-    double values[6 * 6];
-    double desired[6];
-    double result[6];
-#endif
-    ivp_gmmz_t m = {0};
-    m.columns = n;
-    m.aligned_row_len = ivp_gm_aligned_len(n);
-    m.matrix_eps = CL_MATRIX_EPS;
-    m.matrix_values = values;
-    m.desired_vector = desired;
-    m.result_vector = result;
-    for (int i = 0; i < n; i++) {
-        for (int j = 0; j < n; j++) values[i * m.aligned_row_len + j] = a[i][j];
-        desired[i] = b[i];
-    }
-    if (ivp_gmmz_solve(&m) != IVP_OK) {
-        for (int k = 0; k < n; k++) x[k] = 0.0;
-        return false;
-    }
-    for (int i = 0; i < n; i++) x[i] = result[i];
-    return true;
-}
-
 /* ── core helpers mirroring IVP_Core test pushes ───────────────────────── */
 
 static bool core_static(const ivp_core_t *c)
@@ -1227,13 +1192,26 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
 
     /* build and solve the dense system */
     const int n = c->matrix_size;
-    double A[6][6], b[6], x[6];
-    memset(A, 0, sizeof(A));
-    memset(b, 0, sizeof(b));
-    memset(x, 0, sizeof(x));
+    /* Build directly in solver order. VecFPU windows can extend past
+     * the last logical row, even for a six-axis joint. */
+#if IVP_GM_VECFPU_SIZE == 4
+    double values[6 * 8 + IVP_GM_VECFPU_SIZE] = {0};
+    double b[8] = {0}, x[8] = {0};
+#else
+    double values[6 * 6] = {0};
+    double b[6] = {0}, x[6] = {0};
+#endif
+    const int stride = ivp_gm_aligned_len(n);
+    ivp_gmmz_t m = {0};
+    m.columns = n;
+    m.aligned_row_len = stride;
+    m.matrix_eps = CL_MATRIX_EPS;
+    m.matrix_values = values;
+    m.desired_vector = b;
+    m.result_vector = x;
     if (fast_ball_socket) {
         for (int i = 0; i < 3; i++) {
-            for (int j = 0; j < 3; j++) A[j][i] = testnext_dvRA_fs[i][j];
+            for (int j = 0; j < 3; j++) values[j * stride + i] = testnext_dvRA_fs[i][j];
             b[i] = dvRA_fs[i];
         }
     } else {
@@ -1244,13 +1222,13 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
             int j;
             for (j = 0; j < 3; j++) {
                 if (c->fixed[j] & IVP_CONSTRAINT_AXIS_FIXED) {
-                    A[pos_j][pos_i] = testnext_dvRA_fs[i][j];
+                    values[pos_j * stride + pos_i] = testnext_dvRA_fs[i][j];
                     pos_j++;
                 }
             }
             for (; j < 6; j++) {
                 if (c->fixed[j] & IVP_CONSTRAINT_AXIS_FIXED) {
-                    A[pos_j][pos_i] = testnext_drRA_rs[i][j - 3];
+                    values[pos_j * stride + pos_i] = testnext_drRA_rs[i][j - 3];
                     pos_j++;
                 }
             }
@@ -1258,7 +1236,7 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
             pos_i++;
         }
     }
-    if (!solve_great_matrix_many_zero(n, A, b, x)) {
+    if (ivp_gmmz_solve(&m) != IVP_OK) {
         return false;
     }
 
