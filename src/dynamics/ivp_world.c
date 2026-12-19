@@ -2626,8 +2626,10 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
                : (world->last_snap ? &world->last_snap->image : NULL);
     /* Keep implicit roots flat so an empty or stale last capture cannot
        become the delta basis for an entire sector of explicit children. */
-    ivp_result_t cap_res = ivp_world_arena_capture_ex(
-        world->arena, parent != NULL, parent_img, spans, span_count, &snap->image);
+    const ivp_world_image_t *previous = parent && world->last_snap && parent != world->last_snap
+        ? &world->last_snap->image : NULL;
+    ivp_result_t cap_res = ivp_world_arena_capture_reusing(
+        world->arena, parent != NULL, parent_img, previous, spans, span_count, &snap->image);
     if (cap_res != IVP_OK) {
         ivp_world_snapshot_release(snap);
         ivp_result_set(result, cap_res);

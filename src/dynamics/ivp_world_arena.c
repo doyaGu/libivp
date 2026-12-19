@@ -133,27 +133,16 @@ static world_arena_header_t *arena_header(const ivp_world_arena_t *arena)
 
 /* ── Portable 64-byte aligned host allocation for CoW pages ─────────────── */
 
+_Static_assert(IVP_COW_PAGE_SIZE <= UINT16_MAX, "page size must fit stored length");
+
 static ivp_cow_page_t *cow_page_alloc(size_t stored)
 {
-    const ivp_allocator_t *host = ivp_default_allocator();
-    const size_t align = _Alignof(ivp_cow_page_t);
-    const size_t total = ivp_cow_page_bytes(stored);
-    unsigned char *raw = (unsigned char *)ivp_alloc(host, total);
-    if (!raw) return NULL;
-    uintptr_t addr = (uintptr_t)(raw + sizeof(void *));
-    uintptr_t aligned = (addr + (align - 1u)) & ~(align - 1u);
-    void **back = (void **)(aligned - sizeof(void *));
-    *back = raw;
-    return (ivp_cow_page_t *)aligned;
+    return ivp_alloc(ivp_default_allocator(), ivp_cow_page_bytes(stored));
 }
 
 static void cow_page_free(ivp_cow_page_t *page)
 {
-    if (!page) return;
-    const ivp_allocator_t *host = ivp_default_allocator();
-    const size_t total = ivp_cow_page_bytes(page->stored);
-    void **back = (void **)((uintptr_t)page - sizeof(void *));
-    ivp_free(host, *back, total);
+    ivp_free(ivp_default_allocator(), page, ivp_cow_page_bytes(page->stored));
 }
 
 static void cow_page_retain(ivp_cow_page_t *page)
@@ -879,28 +868,31 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
 }
 
 #ifdef IVP_WORLD_LZ4
-/* Dense pages compete with the word patch already in hand. Probe less
- * frequently on these fixed-size blocks, keeping the original encoding
- * whenever the independent LZ4 block cannot beat it. */
+/* Repacked children already omit identical pages. For remaining dense
+ * blocks prefer the smaller encoding, bounded by the sparse word patch. */
+enum { DENSE_MIN_STORED = 256 };
+
 static int compress_dense_page(const unsigned char *raw, unsigned char *encoded,
                                size_t stored)
 {
-    return LZ4_compress_fast((const char *)raw, (char *)encoded,
-                             IVP_COW_PAGE_SIZE, (int)stored - 1, 8);
+    return LZ4_compress_default((const char *)raw, (char *)encoded,
+                                IVP_COW_PAGE_SIZE, (int)stored - 1);
 }
 
 /* Entries preceding the current page are full. Only replace private
  * entries. The retained parent may be in use on another thread. */
 static size_t compact_dense_prefix(const ivp_world_arena_t *arena, size_t used,
-                                   const ivp_world_image_t *parent, ivp_cow_page_t **pages,
+                                   const ivp_world_image_t *parent, const ivp_world_image_t *previous,
+                                   ivp_cow_page_t **pages,
                                    size_t count, unsigned char *encoded)
 {
     size_t saved = 0u;
     unsigned char prior[IVP_COW_PAGE_SIZE];
     for (size_t k = 1; k < count; ++k) {
         ivp_cow_page_t *old = pages[k];
-        if (old->stored <= 512u ||
-            (k < parent->page_count && old == parent->pages[k])) continue;
+        if (old->stored <= DENSE_MIN_STORED ||
+            (k < parent->page_count && old == parent->pages[k]) ||
+            (previous && k < previous->page_count && old == previous->pages[k])) continue;
         const unsigned char *bytes = arena_read_page(
             arena, k * IVP_COW_PAGE_SIZE, used, prior);
         int size = compress_dense_page(bytes, encoded, old->stored);
@@ -909,7 +901,7 @@ static size_t compact_dense_prefix(const ivp_world_arena_t *arena, size_t used,
         if (!small) continue;
         atomic_init(&small->refcount, 1u);
         small->base = old->base;
-        small->stored = (size_t)size;
+        small->stored = (uint16_t)size;
         small->compressed = true;
         small->basis = NULL;
         small->unfiltered_used = old->unfiltered_used;
@@ -928,6 +920,15 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
                                      const ivp_no_reloc_span_t *no_reloc,
                                      size_t no_reloc_count,
                                      ivp_world_image_t *out_image)
+{
+    return ivp_world_arena_capture_reusing(arena, compact, parent, NULL,
+                                           no_reloc, no_reloc_count, out_image);
+}
+
+ivp_result_t ivp_world_arena_capture_reusing(
+    const ivp_world_arena_t *arena, bool compact, const ivp_world_image_t *parent,
+    const ivp_world_image_t *previous, const ivp_no_reloc_span_t *no_reloc,
+    size_t no_reloc_count, ivp_world_image_t *out_image)
 {
     if (!arena || !out_image) return IVP_ERR_INVALID_ARG;
     memset(out_image, 0, sizeof(*out_image));
@@ -965,6 +966,20 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
             continue;
         }
 
+        /* An explicit sector basis may precede a large allocation. The
+         * last restored/captured snapshot is another immutable candidate,
+         * never proof that live bytes still match. Pin only matching pages. */
+        if (compact && previous && p < previous->page_count) {
+            ivp_cow_page_t *prior = previous->pages[p];
+            if (prior != pp &&
+                arena_page_matches(raw, prior, base_u, used, off, no_reloc, no_reloc_count)) {
+                cow_page_retain(prior);
+                pages[p] = prior;
+                ++shared;
+                continue;
+            }
+        }
+
         ivp_cow_page_t *basis = NULL;
         const unsigned char *payload = raw;
         size_t stored = IVP_COW_PAGE_SIZE;
@@ -992,9 +1007,10 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
              * created here once, skipping borrowed parent pages. */
             if (!dense && unique_bytes + stored > 24u * IVP_COW_PAGE_SIZE) {
                 dense = true;
-                unique_bytes -= compact_dense_prefix(arena, used, parent, pages, p, encoded);
+                unique_bytes -= compact_dense_prefix(
+                    arena, used, parent, previous, pages, p, encoded);
             }
-            if (dense && stored > 512u) {
+            if (dense && stored > DENSE_MIN_STORED) {
                 int length = compress_dense_page(raw, encoded, stored);
                 if (length > 0) {
                     stored = (size_t)length;
@@ -1016,7 +1032,7 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
         }
         atomic_init(&fresh->refcount, 1u);
         fresh->base = base_u;
-        fresh->stored = stored;
+        fresh->stored = (uint16_t)stored;
         fresh->compressed = compressed;
         fresh->basis = basis;
         if (basis) cow_page_retain(basis);

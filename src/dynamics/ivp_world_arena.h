@@ -25,21 +25,20 @@ typedef struct ivp_no_reloc_span {
 } ivp_no_reloc_span_t;
 
 typedef struct ivp_cow_page {
-    _Alignas(64) atomic_uint_fast32_t refcount;
-    _Alignas(64) uintptr_t base; /* immutable metadata on a separate cache line */
+    atomic_uint_fast32_t refcount;
+    uintptr_t base;
     size_t unfiltered_used; /* arena size at capture, or 0 for a filtered page */
     struct ivp_cow_page *basis; /* retained full page, or NULL for zero fill */
     bool compressed;
-    size_t stored;              /* IVP_COW_PAGE_SIZE for a full page */
-    _Alignas(64) uint64_t reloc_mask[IVP_COW_MASK_WORDS];
-    _Alignas(64) unsigned char data[];
+    uint16_t stored;              /* IVP_COW_PAGE_SIZE for a full page */
+    uint64_t reloc_mask[IVP_COW_MASK_WORDS];
+    unsigned char data[];
 } ivp_cow_page_t;
 
-/* Include both alignment slack and the original allocator pointer in the
- * physical cost charged to the owner of a freshly allocated page. */
+/* Pages need only the default allocator's natural alignment. */
 static inline size_t ivp_cow_page_bytes(size_t stored)
 {
-    return sizeof(ivp_cow_page_t) + stored + _Alignof(ivp_cow_page_t) - 1u + sizeof(void *);
+    return sizeof(ivp_cow_page_t) + stored;
 }
 
 typedef struct ivp_world_image {
@@ -99,6 +98,11 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
                                      const ivp_no_reloc_span_t *no_reloc,
                                      size_t no_reloc_count,
                                      ivp_world_image_t *out_image);
+
+ivp_result_t ivp_world_arena_capture_reusing(
+    const ivp_world_arena_t *arena, bool compact, const ivp_world_image_t *parent,
+    const ivp_world_image_t *previous, const ivp_no_reloc_span_t *no_reloc,
+    size_t no_reloc_count, ivp_world_image_t *out_image);
 
 static inline ivp_result_t ivp_world_arena_capture(const ivp_world_arena_t *arena,
                                      const ivp_world_image_t *parent,
