@@ -734,6 +734,8 @@ typedef struct ivp_ledge_partition {
     int count;
     int found;
     ivp_coll_fvector_t *live_vector;
+    unsigned streak;
+    bool indexed;
 } ivp_ledge_partition_t;
 
 static void ledge_partition_swap(ivp_ledge_partition_t *partition,
@@ -748,34 +750,106 @@ static void ledge_partition_swap(ivp_ledge_partition_t *partition,
     partition->elements[second] = tmp;
 }
 
-static bool ledge_partition_check(ivp_ledge_partition_t *partition,
+static const ivp_compact_ledge_t *mindist_ledge(const ivp_mindist_t *md, int side)
+{
+    return ivp_tri_get_compact_ledge_impl(ivp_edge_get_triangle(md->synapse[side].edge));
+}
+
+static bool ledge_pair_matches(ivp_collision_t *c, const ivp_compact_ledge_t *l0,
+                               const ivp_compact_ledge_t *l1)
+{
+    if (c->cvt == &mindist_collision_vt) {
+        const ivp_mindist_t *md = (const ivp_mindist_t *)c;
+        return mindist_ledge(md, 0) == l0 && mindist_ledge(md, 1) == l1;
+    }
+    const ivp_compact_ledge_t *ls[2];
+    c->cvt->get_ledges(c, ls);
+    return ls[0] == l0 && ls[1] == l1;
+}
+
+/* Scratch shared by the two separate passes. Slots store a vector index
+ * plus one, with zero terminating the probe. Only the remaining suffix
+ * needs reverse mappings. Larger vectors keep the reference scan. */
+enum { LEDGE_INDEX_LIMIT = 512 };
+typedef struct ledge_index {
+    uint16_t slots[LEDGE_INDEX_LIMIT * 2];
+    uint16_t position[LEDGE_INDEX_LIMIT];
+    unsigned mask;
+} ledge_index_t;
+
+static unsigned ledge_hash(const ivp_compact_ledge_t *l0,
+                           const ivp_compact_ledge_t *l1)
+{
+    uintptr_t a = (uintptr_t)l0 >> 4;
+    uintptr_t b = (uintptr_t)l1 >> 4;
+    return (unsigned)((a * 31u) ^ b ^ (a >> 10) ^ (b >> 10));
+}
+
+static bool ledge_index_build(ledge_index_t *index, const ivp_ledge_partition_t *p)
+{
+    unsigned size = 128;
+    while (size < 2u * (unsigned)(p->count - p->found)) size *= 2;
+    index->mask = size - 1;
+    memset(index->slots, 0, size * sizeof(index->slots[0]));
+    for (int i = p->found; i < p->count; ++i) {
+        ivp_collision_t *c = p->elements[i];
+        if (c->cvt != &mindist_collision_vt) return false;
+        const ivp_mindist_t *md = (const ivp_mindist_t *)c;
+        if (!md->synapse[0].edge || !md->synapse[1].edge) return false;
+        unsigned h = ledge_hash(mindist_ledge(md, 0), mindist_ledge(md, 1)) & index->mask;
+        while (index->slots[h]) h = (h + 1) & index->mask;
+        index->slots[h] = (uint16_t)(i + 1);
+        index->position[i] = (uint16_t)h;
+    }
+    return true;
+}
+
+static bool ledge_partition_check(ivp_ledge_partition_t *p, ledge_index_t *index,
                                   const ivp_compact_ledge_t *l0,
                                   const ivp_compact_ledge_t *l1)
 {
-    for (int i = partition->found; i < partition->count; i++) {
-        ivp_collision_t *c = partition->elements[i];
-        const ivp_compact_ledge_t *ls[2];
-        /* The built-in getter is pure. Reject on the first ledge before
-         * touching the other triangle. Keep custom getters in scan order. */
-        if (c->cvt == &mindist_collision_vt) {
-            const ivp_mindist_t *md = (const ivp_mindist_t *)c;
-            ls[0] = ivp_tri_get_compact_ledge_impl(
-                ivp_edge_get_triangle(md->synapse[0].edge));
-            if (ls[0] != l0) continue;
-            ls[1] = ivp_tri_get_compact_ledge_impl(
-                ivp_edge_get_triangle(md->synapse[1].edge));
-        } else {
-            c->cvt->get_ledges(c, ls);
+    /* Amortize setup over runs of hits. Never bypass a custom getter. */
+    if (p->count - p->found >= 48 && p->count <= LEDGE_INDEX_LIMIT &&
+        ++p->streak == 4) {
+        p->indexed = ledge_index_build(index, p);
+    }
+    int match = p->count;
+    if (p->indexed) {
+        /* The earliest remaining vector position wins for duplicate pairs,
+         * regardless of probe order. Consumed slots keep the chain intact. */
+        unsigned h = ledge_hash(l0, l1) & index->mask;
+        while (index->slots[h]) {
+            int i = index->slots[h] - 1;
+            if (i >= p->found && i < match && ledge_pair_matches(p->elements[i], l0, l1))
+                match = i;
+            h = (h + 1) & index->mask;
         }
-        if (ls[0] == l0 && ls[1] == l1) {
-            if (i > partition->found) {
-                ledge_partition_swap(partition, partition->found, i);
+    } else {
+        for (int i = p->found; i < p->count; ++i) {
+            if (ledge_pair_matches(p->elements[i], l0, l1)) {
+                match = i;
+                break;
             }
-            partition->found++;
-            return true;
         }
     }
-    return false;
+    if (match == p->count) {
+        /* Allocation or initialization callbacks can run before the next
+         * query. Discard all cached positions before returning a miss. */
+        p->indexed = false;
+        p->streak = 0;
+        return false;
+    }
+    if (match > p->found) {
+        ledge_partition_swap(p, p->found, match);
+        if (p->indexed) {
+            uint16_t displaced = index->position[p->found];
+            index->slots[index->position[match]] = (uint16_t)(p->found + 1);
+            index->slots[displaced] = (uint16_t)(match + 1);
+            index->position[match] = displaced;
+        }
+    }
+    ++p->found;
+    return true;
 }
 
 void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_object *pop1, double scan_radius,
@@ -867,6 +941,7 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
         memcpy(existing_elems, mindists->elems,
                (size_t)mindists->n * sizeof(*mindists->elems));
     }
+    ledge_index_t index;
     ivp_ledge_partition_t pending_partition = {
         .elements = existing_elems,
         .count = mindists->n,
@@ -877,7 +952,7 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
         const ivp_compact_ledge_t *l0 = ledges0.items[i];
         for (int j = ledges1.count - 1; j >= 0; j--) {
             const ivp_compact_ledge_t *l1 = ledges1.items[j];
-            if (ledge_partition_check(&pending_partition, l0, l1)) continue;
+            if (ledge_partition_check(&pending_partition, &index, l0, l1)) continue;
             bool recursive = !ivp_ledge_is_terminal(l0) || !ivp_ledge_is_terminal(l1);
             ivp_mindist_t *pending = ivp_mindist_create(env, oo_watcher, recursive);
             if (!pending) goto cleanup;
@@ -930,7 +1005,7 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
         const ivp_compact_triangle_t *tri0 = ivp_ledge_get_first_triangle(l0);
         for (int j = ledges1.count - 1; j >= 0; j--) {
             const ivp_compact_ledge_t *l1 = ledges1.items[j];
-            if (ledge_partition_check(&live_partition, l0, l1)) {
+            if (ledge_partition_check(&live_partition, &index, l0, l1)) {
 #ifdef IVP_DEBUG_BUILD
                 {
                     ivp_collision_t *found =

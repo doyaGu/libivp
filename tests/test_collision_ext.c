@@ -445,6 +445,103 @@ static const ivp_collision_delegator_vt_t test_collision_delegator_vt = {
     test_collision_deleted, NULL, NULL
 };
 
+enum { pair_count = 96, pair_shapes = 12 };
+typedef struct pair_surface {
+    ivp_surman_polygon_t poly;
+    const ivp_compact_ledge_t *queries[pair_count + 1];
+    int count;
+} pair_surface_t;
+
+static void collect_pair_ledges(const ivp_surman_t *sm, const double position[3],
+                                double radius, const ivp_compact_ledge_t *root,
+                                const ivp_compact_ledge_t *other,
+                                ivp_surman_ledge_fn add, void *ctx)
+{
+    (void)position;
+    (void)radius;
+    (void)root;
+    (void)other;
+    const pair_surface_t *surface = (const pair_surface_t *)sm;
+    for (int i = surface->count - 1; i >= 0; --i) add(ctx, surface->queries[i]);
+}
+
+IVP_TEST(exact_mindist_partition_preserves_first_match_and_backlinks) {
+    ivp_environment_config_t config;
+    ivp_environment_config_init(&config);
+    ivp_environment_t *env = ivp_environment_create(&config);
+    IVP_ASSERT_NOT_NULL(env);
+    ivp_compact_surface_t *boxes[pair_shapes + 1];
+    for (int i = 0; i <= pair_shapes; ++i) {
+        boxes[i] = ivp_build_box_surface(NULL, IVP_REAL(1.0), IVP_REAL(1.0), IVP_REAL(1.0));
+        IVP_ASSERT_NOT_NULL(boxes[i]);
+    }
+    pair_surface_t surface = {0};
+    ivp_surman_polygon_init(&surface.poly, boxes[0]);
+    ivp_surman_vtable_t vt = *surface.poly.base.vtable;
+    vt.get_all_ledges_within_radius = collect_pair_ledges;
+    surface.poly.base.vtable = &vt;
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    t.enable_collision_detection = false;
+    t.start_in_simulation = false;
+    t.type = IVP_OBJECT_BALL;
+    t.ball_radius = IVP_REAL(1.0);
+    ivp_object_t *ball = ivp_environment_create_object(env, &t, NULL);
+    t.type = IVP_OBJECT_POLYGON;
+    t.physical_unmoveable = true;
+    t.position.k[0] = IVP_REAL(4.0);
+    ivp_object_t *box = ivp_environment_create_object(env, &t, &surface.poly.base);
+    IVP_ASSERT_TRUE(ball && box);
+
+    ivp_coll_fvector_t pairs;
+    ivp_coll_fvector_init(&pairs);
+    test_collision_delegator_t delegator = {
+        .base = { .dvt = &test_collision_delegator_vt },
+        .collisions = &pairs
+    };
+    surface.count = pair_count;
+    for (int i = 0; i < pair_count; ++i)
+        surface.queries[i] = ivp_surface_get_single_convex(boxes[i % pair_shapes]);
+    ivp_mindist_mgr_create_exact_mindists(ball, box, 8.0, &pairs,
+        ivp_surman_ball_dummy_ledge(), NULL, NULL, NULL, &delegator.base);
+    IVP_ASSERT_EQ(pairs.n, pair_count);
+
+    /* Permute duplicates and insert one new pair mid-scan. Compute the
+     * reference swaps independently from the original vector order. */
+    ivp_collision_t *expected[pair_count];
+    memcpy(expected, pairs.elems, sizeof(expected));
+    surface.count = 0;
+    for (int i = 0; i < pair_count; ++i) {
+        if (i == 13)
+            surface.queries[surface.count++] = ivp_surface_get_single_convex(boxes[pair_shapes]);
+        int shape = (i * 5 + 3) % pair_shapes;
+        const ivp_compact_ledge_t *key = ivp_surface_get_single_convex(boxes[shape]);
+        surface.queries[surface.count++] = key;
+        int j = i;
+        for (; j < pair_count; ++j) {
+            const ivp_compact_ledge_t *ledges[2];
+            expected[j]->cvt->get_ledges(expected[j], ledges);
+            if (ledges[1] == key) break;
+        }
+        IVP_ASSERT_TRUE(j < pair_count);
+        ivp_collision_t *tmp = expected[i];
+        expected[i] = expected[j];
+        expected[j] = tmp;
+    }
+    ivp_mindist_mgr_create_exact_mindists(ball, box, 8.0, &pairs,
+        ivp_surman_ball_dummy_ledge(), NULL, NULL, NULL, &delegator.base);
+    IVP_ASSERT_EQ(pairs.n, pair_count + 1);
+    for (int i = 0; i < pair_count; ++i) {
+        IVP_ASSERT_TRUE(pairs.elems[i] == expected[i]);
+        IVP_ASSERT_EQ(ivp_coll_fvector_index_of(&pairs, expected[i]), i);
+    }
+    ivp_environment_destroy(env);
+    IVP_ASSERT_EQ(pairs.n, 0);
+    ivp_coll_fvector_clear(&pairs);
+    for (int i = 0; i <= pair_shapes; ++i) ivp_compact_surface_free(NULL, boxes[i]);
+}
+
+
 static void exact_mindist_allocation_attempt(int fail_at, bool expect_collision,
                                              int *attempts_out,
                                              int *_fail_count)
@@ -940,6 +1037,7 @@ int main(void) {
     IVP_REGISTER(ov_tree_hash_grows_and_releases_allocator_storage);
     IVP_REGISTER(ov_tree_insertion_failures_are_recoverable);
     IVP_REGISTER(ov_tree_failed_update_preserves_registration);
+    IVP_REGISTER(exact_mindist_partition_preserves_first_match_and_backlinks);
     IVP_REGISTER(exact_mindist_allocation_failures_leave_collision_set_unchanged);
     IVP_REGISTER(friction_creation_allocation_failures_are_atomic);
     IVP_REGISTER(friction_fusion_allocation_failures_are_atomic);
