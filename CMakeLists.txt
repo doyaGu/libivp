@@ -689,6 +689,13 @@ if (IVP_BUILD_BENCHMARKS)
     endif ()
     ivp_apply_strict_fp(ivp_benchmark)
 
+    add_executable(ivp_world_benchmark EXCLUDE_FROM_ALL benchmarks/ivp_world_benchmark.c)
+    target_link_libraries(ivp_world_benchmark PRIVATE ivp)
+    if (NOT MSVC)
+        target_link_libraries(ivp_world_benchmark PRIVATE m)
+    endif ()
+    ivp_apply_strict_fp(ivp_world_benchmark)
+
     if (IVP_ENABLE_CHECKPOINTS)
         add_executable(ivp_tas_benchmark EXCLUDE_FROM_ALL benchmarks/tas/region.c)
         target_include_directories(ivp_tas_benchmark PRIVATE tests)
