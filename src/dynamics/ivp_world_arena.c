@@ -879,6 +879,16 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
 }
 
 #ifdef IVP_WORLD_LZ4
+/* Dense pages compete with the word patch already in hand. Probe less
+ * frequently on these fixed-size blocks, keeping the original encoding
+ * whenever the independent LZ4 block cannot beat it. */
+static int compress_dense_page(const unsigned char *raw, unsigned char *encoded,
+                               size_t stored)
+{
+    return LZ4_compress_fast((const char *)raw, (char *)encoded,
+                             IVP_COW_PAGE_SIZE, (int)stored - 1, 8);
+}
+
 /* Entries preceding the current page are full. Only replace private
  * entries. The retained parent may be in use on another thread. */
 static size_t compact_dense_prefix(const ivp_world_arena_t *arena, size_t used,
@@ -893,8 +903,7 @@ static size_t compact_dense_prefix(const ivp_world_arena_t *arena, size_t used,
             (k < parent->page_count && old == parent->pages[k])) continue;
         const unsigned char *bytes = arena_read_page(
             arena, k * IVP_COW_PAGE_SIZE, used, prior);
-        int size = LZ4_compress_default((const char *)bytes, (char *)encoded,
-                                        IVP_COW_PAGE_SIZE, (int)old->stored - 1);
+        int size = compress_dense_page(bytes, encoded, old->stored);
         if (size <= 0) continue;
         ivp_cow_page_t *small = cow_page_alloc((size_t)size);
         if (!small) continue;
@@ -986,8 +995,7 @@ ivp_result_t ivp_world_arena_capture_ex(const ivp_world_arena_t *arena, bool com
                 unique_bytes -= compact_dense_prefix(arena, used, parent, pages, p, encoded);
             }
             if (dense && stored > 512u) {
-                int length = LZ4_compress_default((const char *)raw, (char *)encoded,
-                                                  IVP_COW_PAGE_SIZE, (int)stored - 1);
+                int length = compress_dense_page(raw, encoded, stored);
                 if (length > 0) {
                     stored = (size_t)length;
                     payload = encoded;

@@ -1070,6 +1070,45 @@ IVP_TEST(dense_prefix_keeps_borrowed_pages_and_relocations)
     ivp_world_arena_destroy(a);
 }
 
+IVP_TEST(dense_growth_restores_mixed_pages_and_partial_tail)
+{
+    ivp_result_t res;
+    ivp_world_arena_t *a = ivp_world_arena_create(0u, &res);
+    IVP_ASSERT_NOT_NULL(a);
+    ivp_world_image_t root, child;
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a, NULL, NULL, 0u, &root), IVP_OK);
+
+    const size_t p = IVP_COW_PAGE_SIZE;
+    const size_t size = 32u * p + 37u;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(a, NULL);
+    unsigned char *data = ivp_alloc(ivp_world_global_allocator(), size);
+    ivp_world_arena_tls_leave(scope);
+    IVP_ASSERT_NOT_NULL(data);
+    /* Interleave literal-heavy and repetitive blocks on both sides of
+       the dense threshold. Keep a pointer in the final partial page. */
+    uint32_t seed = 17u;
+    for (size_t i = 0; i < size; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        data[i] = (i / p) % 2u ? (unsigned char)(seed >> 24) : 0x6d;
+    }
+    uintptr_t target = (uintptr_t)(data + 7u);
+    memcpy(data + 32u * p, &target, sizeof(target));
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a, &root, NULL, 0u, &child), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_arena_restore(a, &root), IVP_OK);
+    ivp_world_image_destroy(&root);
+    IVP_ASSERT_EQ(ivp_world_arena_prepare_snapshot(a, &child), IVP_OK);
+    ivp_world_arena_commit_snapshot(a, &child);
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &child, NULL, 0u));
+    memcpy(&target, data + 32u * p, sizeof(target));
+    IVP_ASSERT_EQ(target, (uintptr_t)(data + 7u));
+    IVP_ASSERT_EQ(data[size - 1u], 0x6d);
+    memset(data, 0, size);
+    IVP_ASSERT_EQ(ivp_world_arena_restore(a, &child), IVP_OK);
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &child, NULL, 0u));
+    ivp_world_image_destroy(&child);
+    ivp_world_arena_destroy(a);
+}
+
 IVP_TEST(shared_pages_from_different_worlds)
 {
     ivp_result_t res;
@@ -2241,6 +2280,7 @@ int main(void)
     IVP_REGISTER(unchanged_bytes_can_change_relocation_mask);
     IVP_REGISTER(world_page_delta_lifetime_and_rejection);
     IVP_REGISTER(dense_prefix_keeps_borrowed_pages_and_relocations);
+    IVP_REGISTER(dense_growth_restores_mixed_pages_and_partial_tail);
     IVP_REGISTER(shared_pages_from_different_worlds);
     IVP_REGISTER(shapes_handles_and_adversarial_client_ids);
     IVP_REGISTER(owned_events_and_awake_tracking);
