@@ -642,19 +642,12 @@ static size_t pack_words(unsigned char *packed, const unsigned char *raw,
 }
 #endif
 
-static bool page_valid(const ivp_cow_page_t *page)
+static bool patch_valid(const unsigned char *data, size_t size)
 {
-    if (!page) return false;
-    if (page->compressed)
-        return !page->basis && page->stored && page->stored < IVP_COW_PAGE_SIZE;
-    if (page->stored == IVP_COW_PAGE_SIZE) return !page->basis;
-    if (page->stored < PATCH_HEADER || page->stored > IVP_COW_PAGE_SIZE ||
-        (page->basis && (page->basis->base != page->base ||
-                         page->basis->stored != IVP_COW_PAGE_SIZE))) return false;
     size_t bytes = PATCH_HEADER;
     for (size_t g = 0; g < PATCH_GROUPS; ++g) {
         uint64_t mask;
-        memcpy(&mask, page->data + g * 8u, 8u);
+        memcpy(&mask, data + g * 8u, 8u);
 #if defined(__GNUC__) || defined(__clang__)
         bytes += (size_t)__builtin_popcountll(mask) * 8u;
 #else
@@ -664,8 +657,61 @@ static bool page_valid(const ivp_cow_page_t *page)
         }
 #endif
     }
-    return bytes == page->stored;
+    return bytes == size;
 }
+
+static bool page_valid(const ivp_cow_page_t *page)
+{
+    if (!page) return false;
+    const size_t length = page->decoded ? page->decoded : page->stored;
+    if (page->decoded && (!page->stored || page->stored >= length)) return false;
+    if (length == IVP_COW_PAGE_SIZE) return !page->basis;
+    if (length < PATCH_HEADER || length > IVP_COW_PAGE_SIZE || length % 8u ||
+        (page->basis && (page->basis->base != page->base || page->basis->decoded ||
+                         page->basis->stored != IVP_COW_PAGE_SIZE))) return false;
+    return page->decoded || patch_valid(page->data, length);
+}
+
+static void copy_words(unsigned char *dst, const ivp_cow_page_t *page,
+                       const unsigned char *data, size_t chunk)
+{
+    if (page->basis) memcpy(dst, page->basis->data, chunk);
+    else memset(dst, 0, chunk);
+    size_t cursor = PATCH_HEADER;
+    for (size_t g = 0; g < PATCH_GROUPS; ++g) {
+        uint64_t mask;
+        memcpy(&mask, data + g * 8u, 8u);
+        while (mask) {
+            const size_t off = g * 512u + arena_ctz64(mask) * 8u;
+            if (off >= chunk) return;
+            memcpy(dst + off, data + cursor, 8u);
+            cursor += 8u;
+            mask &= mask - 1u;
+        }
+    }
+}
+
+#ifdef IVP_WORLD_LZ4
+/* Checked imports expand into staging storage first. Immutable snapshots
+ * produced here can expand directly into the live page after preflight. */
+static bool expand_page(unsigned char *dst, const ivp_cow_page_t *page, size_t chunk,
+                        bool checked)
+{
+    unsigned char scratch[IVP_COW_PAGE_SIZE];
+    unsigned char *out = page->decoded == IVP_COW_PAGE_SIZE && chunk == IVP_COW_PAGE_SIZE
+        ? dst : scratch;
+    int size = LZ4_decompress_safe((const char *)page->data, (char *)out,
+                                   (int)page->stored, (int)page->decoded);
+    if (size != page->decoded) return false;
+    if (page->decoded != IVP_COW_PAGE_SIZE) {
+        if (checked && !patch_valid(out, page->decoded)) return false;
+        copy_words(dst, page, out, chunk);
+    } else if (out != dst) {
+        memcpy(dst, out, chunk);
+    }
+    return true;
+}
+#endif
 
 static void page_copy(unsigned char *dst, const ivp_cow_page_t *page, size_t chunk)
 {
@@ -674,31 +720,14 @@ static void page_copy(unsigned char *dst, const ivp_cow_page_t *page, size_t chu
         return;
     }
 #ifdef IVP_WORLD_LZ4
-    if (page->compressed) {
-        unsigned char tail[IVP_COW_PAGE_SIZE];
-        unsigned char *out = chunk == IVP_COW_PAGE_SIZE ? dst : tail;
-        int size = LZ4_decompress_safe((const char *)page->data, (char *)out,
-                                       (int)page->stored, IVP_COW_PAGE_SIZE);
-        IVP_ASSERT(size == IVP_COW_PAGE_SIZE);
-        (void)size;
-        if (out == tail) memcpy(dst, tail, chunk);
+    if (page->decoded) {
+        bool ok = expand_page(dst, page, chunk, false);
+        IVP_ASSERT(ok);
+        (void)ok;
         return;
     }
 #endif
-    if (page->basis) memcpy(dst, page->basis->data, chunk);
-    else memset(dst, 0, chunk);
-    size_t cursor = PATCH_HEADER;
-    for (size_t g = 0; g < PATCH_GROUPS; ++g) {
-        uint64_t mask;
-        memcpy(&mask, page->data + g * 8u, 8u);
-        while (mask) {
-            const size_t off = g * 512u + arena_ctz64(mask) * 8u;
-            if (off >= chunk) return;
-            memcpy(dst + off, page->data + cursor, 8u);
-            cursor += 8u;
-            mask &= mask - 1u;
-        }
-    }
+    copy_words(dst, page, page->data, chunk);
 }
 
 /* A page retains the bytes at its own base. A child may share pages from
@@ -893,43 +922,42 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
 }
 
 #ifdef IVP_WORLD_LZ4
-/* Repacked children already omit identical pages. For remaining dense
- * blocks prefer the smaller encoding, bounded by the sparse word patch. */
+/* Compress the existing word patch rather than rereading a full page.
+ * The flat basis remains pinned, so a compressed delta has the same
+ * lifetime and pointer classification as its uncompressed counterpart. */
 enum { DENSE_MIN_STORED = 256 };
 
-static int compress_dense_page(const unsigned char *raw, unsigned char *encoded,
+static int compress_dense_page(const unsigned char *data, unsigned char *encoded,
                                size_t stored)
 {
-    return LZ4_compress_default((const char *)raw, (char *)encoded,
-                                IVP_COW_PAGE_SIZE, (int)stored - 1);
+    return LZ4_compress_default((const char *)data, (char *)encoded,
+                                (int)stored, (int)stored - 1);
 }
 
 /* Entries preceding the current page are full. Only replace private
  * entries. The retained parent may be in use on another thread. */
-static size_t compact_dense_prefix(const ivp_world_arena_t *arena, size_t used,
-                                   const ivp_world_image_t *parent, const ivp_world_image_t *previous,
-                                   ivp_cow_page_t **pages,
-                                   size_t count, unsigned char *encoded)
+static size_t compact_dense_prefix(const ivp_world_image_t *parent,
+                                   const ivp_world_image_t *previous,
+                                   ivp_cow_page_t **pages, size_t count,
+                                   unsigned char *encoded)
 {
     size_t saved = 0u;
-    unsigned char prior[IVP_COW_PAGE_SIZE];
     for (size_t k = 1; k < count; ++k) {
         ivp_cow_page_t *old = pages[k];
         if (old->stored <= DENSE_MIN_STORED ||
             (k < parent->page_count && old == parent->pages[k]) ||
             (previous && k < previous->page_count && old == previous->pages[k])) continue;
-        const unsigned char *bytes = arena_read_page(
-            arena, k * IVP_COW_PAGE_SIZE, used, prior);
-        int size = compress_dense_page(bytes, encoded, old->stored);
+        int size = compress_dense_page(old->data, encoded, old->stored);
         if (size <= 0) continue;
         ivp_cow_page_t *small = cow_page_alloc((size_t)size);
         if (!small) continue;
         atomic_init(&small->refcount, 1u);
         small->base = old->base;
-        small->sample = old->stored == IVP_COW_PAGE_SIZE ? page_sample(bytes) : old->sample;
+        small->sample = old->stored == IVP_COW_PAGE_SIZE ? page_sample(old->data) : old->sample;
         small->stored = (uint16_t)size;
-        small->compressed = true;
-        small->basis = NULL;
+        small->decoded = old->stored;
+        small->basis = old->basis;
+        if (small->basis) cow_page_retain(small->basis);
         small->unfiltered_used = old->unfiltered_used;
         memcpy(small->reloc_mask, old->reloc_mask, sizeof(small->reloc_mask));
         memcpy(small->data, encoded, small->stored);
@@ -1009,7 +1037,7 @@ ivp_result_t ivp_world_arena_capture_reusing(
         ivp_cow_page_t *basis = NULL;
         const unsigned char *payload = raw;
         size_t stored = IVP_COW_PAGE_SIZE;
-        bool compressed = false;
+        uint16_t decoded = 0u;
         uint64_t reloc[IVP_COW_MASK_WORDS];
         bool classified = false;
 #ifdef IVP_COMPACT_WORLD_PAGES
@@ -1034,15 +1062,14 @@ ivp_result_t ivp_world_arena_capture_reusing(
             if (!dense && unique_bytes + stored > 24u * IVP_COW_PAGE_SIZE) {
                 dense = true;
                 unique_bytes -= compact_dense_prefix(
-                    arena, used, parent, previous, pages, p, encoded);
+                    parent, previous, pages, p, encoded);
             }
             if (dense && stored > DENSE_MIN_STORED) {
-                int length = compress_dense_page(raw, encoded, stored);
+                int length = compress_dense_page(payload, encoded, stored);
                 if (length > 0) {
+                    decoded = (uint16_t)stored;
                     stored = (size_t)length;
                     payload = encoded;
-                    compressed = true;
-                    basis = NULL;
                 }
             }
 #endif
@@ -1060,7 +1087,7 @@ ivp_result_t ivp_world_arena_capture_reusing(
         fresh->base = base_u;
         fresh->sample = stored < IVP_COW_PAGE_SIZE ? page_sample(raw) : 0u;
         fresh->stored = (uint16_t)stored;
-        fresh->compressed = compressed;
+        fresh->decoded = decoded;
         fresh->basis = basis;
         if (basis) cow_page_retain(basis);
         fresh->unfiltered_used =
@@ -1117,7 +1144,7 @@ static ivp_result_t validate_directory(const ivp_world_arena_t *arena,
     }
     for (size_t p = 0; p < image->page_count; ++p) {
         if (!page_valid(image->pages[p])) return IVP_ERR_INVALID_ARG;
-        if (image->pages[p]->compressed) *needed += IVP_COW_PAGE_SIZE;
+        if (image->pages[p]->decoded) *needed += IVP_COW_PAGE_SIZE;
     }
     if (image->pages[0]->stored != IVP_COW_PAGE_SIZE) return IVP_ERR_INVALID_ARG;
     size_t hdr_top = 0u;
@@ -1136,11 +1163,9 @@ static ivp_result_t decode_pages(const ivp_world_image_t *image, unsigned char *
     unsigned char scratch[IVP_COW_PAGE_SIZE];
     for (size_t p = 0; p < image->page_count; ++p) {
         const ivp_cow_page_t *page = image->pages[p];
-        if (!page->compressed) continue;
-        int size = LZ4_decompress_safe((const char *)page->data,
-                                       (char *)(decoded ? decoded : scratch),
-                                       (int)page->stored, IVP_COW_PAGE_SIZE);
-        if (size != IVP_COW_PAGE_SIZE) return IVP_ERR_INVALID_ARG;
+        if (!page->decoded) continue;
+        if (!expand_page(decoded ? decoded : scratch, page, IVP_COW_PAGE_SIZE, true))
+            return IVP_ERR_INVALID_ARG;
         if (decoded) decoded += IVP_COW_PAGE_SIZE;
     }
     return IVP_OK;
@@ -1254,7 +1279,7 @@ static void commit_pages(ivp_world_arena_t *arena, const ivp_world_image_t *imag
         const size_t chunk = rem < IVP_COW_PAGE_SIZE ? rem : IVP_COW_PAGE_SIZE;
         unsigned char *dst = arena->base + page_off;
 
-        if (decoded && page->compressed) {
+        if (decoded && page->decoded) {
             memcpy(dst, decoded, chunk);
             decoded += IVP_COW_PAGE_SIZE;
         } else {

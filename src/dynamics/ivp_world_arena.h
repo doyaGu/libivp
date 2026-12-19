@@ -29,7 +29,7 @@ typedef struct ivp_cow_page {
     uintptr_t base;
     size_t unfiltered_used; /* arena size at capture, or 0 for a filtered page */
     struct ivp_cow_page *basis; /* retained full page, or NULL for zero fill */
-    bool compressed;
+    uint16_t decoded; /* LZ4 output length, or zero for uncompressed data */
     uint16_t stored;              /* IVP_COW_PAGE_SIZE for a full page */
     uint32_t sample; /* rejection hint for encoded pages at the same base */
     uint64_t reloc_mask[IVP_COW_MASK_WORDS];
