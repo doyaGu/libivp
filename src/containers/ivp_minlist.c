@@ -159,32 +159,6 @@ static void rb_insert_fixup(ivp_minlist_t *ml, uint32_t z)
     rb_set_red(ml, ml->tree_root, false);
 }
 
-static void rb_insert(ivp_minlist_t *ml, uint32_t z)
-{
-    uint32_t parent = IVP_MINLIST_TREE_UNUSED;
-    uint32_t current = ml->tree_root;
-    ivp_minlist_elem_t *elem = &ml->elems[z];
-    while (current != IVP_MINLIST_TREE_UNUSED) {
-        parent = current;
-        if (rb_key_before(elem->value, &ml->elems[current])) {
-            current = ml->elems[current].tree_left;
-        } else {
-            current = ml->elems[current].tree_right;
-        }
-    }
-    elem->tree_left = IVP_MINLIST_TREE_UNUSED;
-    elem->tree_right = IVP_MINLIST_TREE_UNUSED;
-    elem->tree_parent_color = parent | IVP_MINLIST_RED;
-    if (parent == IVP_MINLIST_TREE_UNUSED) {
-        ml->tree_root = z;
-    } else if (rb_key_before(elem->value, &ml->elems[parent])) {
-        ml->elems[parent].tree_left = z;
-    } else {
-        ml->elems[parent].tree_right = z;
-    }
-    rb_insert_fixup(ml, z);
-}
-
 static void rb_transplant(ivp_minlist_t *ml, uint32_t u, uint32_t v)
 {
     uint32_t parent = rb_parent(ml, u);
@@ -406,24 +380,41 @@ static void link_after(ivp_minlist_t *ml, uint32_t index, uint32_t prev)
     ml->elems[prev].next = index;
 }
 
-static void find_tree_neighbors(const ivp_minlist_t *ml, float value,
-                                uint32_t *out_prev, uint32_t *out_next)
+static void rb_insert(ivp_minlist_t *ml, uint32_t z, bool link)
 {
-    uint32_t prev = IVP_MINLIST_UNUSED;
     uint32_t next = IVP_MINLIST_UNUSED;
+    uint32_t parent = IVP_MINLIST_TREE_UNUSED;
     uint32_t current = ml->tree_root;
+    ivp_minlist_elem_t *elem = &ml->elems[z];
     while (current != IVP_MINLIST_TREE_UNUSED) {
-        COUNT_COMPARISON();
-        if (rb_key_before(value, &ml->elems[current])) {
+        if (link) COUNT_COMPARISON();
+        parent = current;
+        if (rb_key_before(elem->value, &ml->elems[current])) {
             next = current;
             current = ml->elems[current].tree_left;
         } else {
-            prev = current;
             current = ml->elems[current].tree_right;
         }
     }
-    *out_prev = prev;
-    *out_next = next;
+    elem->tree_left = IVP_MINLIST_TREE_UNUSED;
+    elem->tree_right = IVP_MINLIST_TREE_UNUSED;
+    elem->tree_parent_color = parent | IVP_MINLIST_RED;
+    if (parent == IVP_MINLIST_TREE_UNUSED) {
+        ml->tree_root = z;
+    } else if (rb_key_before(elem->value, &ml->elems[parent])) {
+        ml->elems[parent].tree_left = z;
+    } else {
+        ml->elems[parent].tree_right = z;
+    }
+    if (link) {
+        /* Match the old neighbor search even after a NaN has disturbed
+         * list order. Prefer the successor. Without one we followed only
+         * right branches, so the parent is the maximum (or the tree was empty). */
+        if (next != IVP_MINLIST_UNUSED) link_before(ml, z, next);
+        else if (parent != IVP_MINLIST_TREE_UNUSED) link_after(ml, z, parent);
+        else link_before(ml, z, ml->first_element);
+    }
+    rb_insert_fixup(ml, z);
 }
 
 static void activate_tree_index(ivp_minlist_t *ml)
@@ -444,7 +435,7 @@ static void activate_tree_index(ivp_minlist_t *ml)
         ml->elems[tail].tree_left = IVP_MINLIST_TREE_UNUSED;
         ml->elems[tail].tree_right = IVP_MINLIST_TREE_UNUSED;
         ml->elems[tail].tree_parent_color = IVP_MINLIST_TREE_UNUSED;
-        rb_insert(ml, tail);
+        rb_insert(ml, tail, false);
         tail = prev;
     }
 }
@@ -617,21 +608,12 @@ ivp_minlist_index_t ivp_minlist_add(ivp_minlist_t *ml, void *elem, float value)
     if (!ml->tree_active) {
         link_with_reference_skip_search(ml, index);
     } else if (finite && ml->nonfinite_count == 0) {
-        uint32_t prev, next;
-        find_tree_neighbors(ml, value, &prev, &next);
-        if (next != IVP_MINLIST_UNUSED) {
-            link_before(ml, index, next);
-        } else if (prev != IVP_MINLIST_UNUSED) {
-            link_after(ml, index, prev);
-        } else {
-            link_before(ml, index, ml->first_element);
-        }
+        rb_insert(ml, index, true);
     } else {
         link_with_linear_reference_search(ml, index);
+        if (finite) rb_insert(ml, index, false);
     }
-    if (finite && ml->tree_active) {
-        rb_insert(ml, index);
-    } else if (!finite) {
+    if (!finite) {
         ml->nonfinite_count++;
         /* Its skip chain need not stay ordered even after later removal. */
         if (!ml->tree_active) ml->tree_root = IVP_MINLIST_LONG_UNUSED;

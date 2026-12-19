@@ -292,6 +292,50 @@ IVP_TEST(minlist_index_activates_for_finite_values) {
     ivp_minlist_destroy(&ml);
 }
 
+IVP_TEST(minlist_indexed_repopulation_preserves_reference_order) {
+    ivp_minlist_t ml;
+    ivp_minlist_init(&ml, ivp_default_allocator(), 4);
+    for (int i = 0; i < 2048; ++i)
+        ivp_minlist_add(&ml, &dummy_a, (float)i);
+    while (ivp_minlist_has_elements(&ml))
+        ivp_minlist_remove(&ml, ml.first_element);
+    IVP_ASSERT_TRUE(ml.tree_active);
+    IVP_ASSERT_EQ(ml.tree_root, IVP_MINLIST_TREE_UNUSED);
+
+    /* Refill an empty index. Equal keys precede older entries even when
+     * their insertion parent is not the first entry with that key. */
+    float keys[] = {4, 2, 6, 1, 3, 5, 7, 4, 2, 6};
+    const int order[] = {3, 8, 1, 4, 7, 0, 5, 9, 2, 6};
+    enum { count = sizeof(keys) / sizeof(keys[0]) };
+    ivp_minlist_index_t ids[count];
+    for (int i = 0; i < count; ++i)
+        ids[i] = ivp_minlist_add(&ml, &keys[i], keys[i]);
+    for (int i = 0; i < count; ++i) {
+        const ivp_minlist_elem_t *e = &ml.elems[ids[order[i]]];
+        IVP_ASSERT_EQ(e->prev, i ? ids[order[i - 1]] : IVP_MINLIST_UNUSED);
+        IVP_ASSERT_EQ(e->next, i + 1 < count ? ids[order[i + 1]] : IVP_MINLIST_UNUSED);
+    }
+    for (int i = 0; i < count; ++i) {
+        IVP_ASSERT_EQ(ml.first_element, ids[order[i]]);
+        ivp_minlist_remove(&ml, ml.first_element);
+    }
+    IVP_ASSERT_FALSE(ivp_minlist_has_elements(&ml));
+
+    /* A NaN can separate tree neighbors in the list even after removal.
+     * Reference insertion prefers the successor over the predecessor. */
+    ivp_minlist_index_t one = ivp_minlist_add(&ml, &dummy_a, 1.0f);
+    ivp_minlist_index_t three = ivp_minlist_add(&ml, &dummy_b, 3.0f);
+    ivp_minlist_add(&ml, &dummy_c, 5.0f);
+    ivp_minlist_index_t barrier = ivp_minlist_add(&ml, &dummy_d, NAN);
+    ivp_minlist_index_t four = ivp_minlist_add(&ml, &dummy_e, 4.0f);
+    ivp_minlist_remove(&ml, barrier);
+    ivp_minlist_index_t two = ivp_minlist_add(&ml, &dummy_d, 2.0f);
+    IVP_ASSERT_EQ(ml.elems[one].next, four);
+    IVP_ASSERT_EQ(ml.elems[four].next, two);
+    IVP_ASSERT_EQ(ml.elems[two].next, three);
+    ivp_minlist_destroy(&ml);
+}
+
 IVP_TEST(minlist_indexed_zero_and_nonfinite_keys) {
     ivp_minlist_t ml;
     ivp_minlist_init(&ml, ivp_default_allocator(), 4);
@@ -835,6 +879,7 @@ int main(void) {
     IVP_REGISTER(minlist_equal_zero_and_index_reuse);
     IVP_REGISTER(minlist_nonfinite_values_use_reference_fallback);
     IVP_REGISTER(minlist_index_activates_for_finite_values);
+    IVP_REGISTER(minlist_indexed_repopulation_preserves_reference_order);
     IVP_REGISTER(minlist_indexed_zero_and_nonfinite_keys);
     IVP_REGISTER(minlist_randomized_differential);
     IVP_REGISTER(minlist_local_reinsert_differential);
