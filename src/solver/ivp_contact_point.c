@@ -708,16 +708,17 @@ static void p_calc_friction_qr_PF(ivp_contact_pt_t *cp, const ivp_vec3r_t *pp, c
     }
     { /* calc surface normal */
         ivp_vec3r_t wHesse_vecF_Fos;
-        cls_calc_hesse_vec_object_not_normized(F, m_cache_F->compact_ledge, &wHesse_vecF_Fos);
+        const ivp_vec3f_t p0 = clp_f(F, m_cache_F);
+        const ivp_vec3f_t p1 = clp_f(ivp_edge_get_next(F), m_cache_F);
+        const ivp_vec3f_t p2 = obj_f(ivp_edge_get_prev(F), m_cache_F->compact_ledge);
+        lvp_set_vert_to_area_fff(&wHesse_vecF_Fos, &p0, &p2, &p1);
         lvp_mult(&wHesse_vecF_Fos, (D)cp->inv_triangle_det);
         ivp_vec3r_t hesse_vec_ws;
         co_vec_to_world(m_cache_F->clp_cache_object, &wHesse_vecF_Fos, &hesse_vec_ws);
-        ivp_vec3f_t F_O_Fos = clp_f(F, m_cache_F);
-        ivp_vec3f_t F_1_Fos = clp_f(ivp_edge_get_next(F), m_cache_F);
-        cp->last_gap_len = (float)(lvp_dot(&wHesse_vecF_Fos, &pp_Fos) - lvp_dot_f(&wHesse_vecF_Fos, &F_O_Fos));
+        cp->last_gap_len = (float)(lvp_dot(&wHesse_vecF_Fos, &pp_Fos) - lvp_dot_f(&wHesse_vecF_Fos, &p0));
         lvf_set_multiple_p(&info->surf_normal, &hesse_vec_ws, -1.0f);
         ivp_vec3f_t qvec_Fos;
-        lvf_subtract2(&qvec_Fos, &F_1_Fos, &F_O_Fos);
+        lvf_subtract2(&qvec_Fos, &p1, &p0);
         /* transform_vector_to_world_coords(const IVP_U_Float_Point*, IVP_U_Float_Point*) */
         lvm_vmult3_f(&m_cache_F->clp_cache_object->m_world_f_object, &qvec_Fos, &info->span_friction_v[0]);
     }
@@ -908,11 +909,19 @@ void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
     {
         ivp_cache_ledge_point_t m_cache_0, m_cache_1;
         const ivp_compact_edge_t *e1 = syn1->edge;
-        ivp_cache_ledge_point_init(&m_cache_1, syn1->l_obj, ivp_edge_get_compact_ledge(e1));
+        ivp_cache_ledge_point_init(&m_cache_1, syn1->l_obj,
+                                   ivp_tri_get_compact_ledge_impl(ivp_edge_get_triangle(e1)));
         m_cache_1.tmp.synapse_friction = syn1;
         const ivp_compact_edge_t *e0 = syn0->edge;
-        ivp_cache_ledge_point_init(&m_cache_0, syn0->l_obj, ivp_edge_get_compact_ledge(e0));
-        m_cache_0.tmp.synapse_friction = syn0;
+        if (stat0 == IVP_ST_BALL) {
+            /* Spheres only need the center. Still lock the cache in the
+             * same order and release it with the other endpoint below. */
+            m_cache_0.clp_cache_object = ivp_object_get_cache_object(syn0->l_obj);
+        } else {
+            ivp_cache_ledge_point_init(&m_cache_0, syn0->l_obj,
+                                       ivp_tri_get_compact_ledge_impl(ivp_edge_get_triangle(e0)));
+            m_cache_0.tmp.synapse_friction = syn0;
+        }
 #ifdef IVP_BENCHMARK_DIAGNOSTICS
         cp_contact_recalc_diagnostics_record(cp, m_cache_0.clp_cache_object,
                                              m_cache_1.clp_cache_object,
