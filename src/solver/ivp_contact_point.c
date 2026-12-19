@@ -21,6 +21,7 @@
 #include "collision/ivp_recheck_diagnostics.h"
 #include "dynamics/ivp_env_internal.h"
 #include "dynamics/ivp_env_hot.h"
+#include "dynamics/ivp_core_hot.h"
 #include "solver/ivp_friction_internal.h"
 
 /* env->get_debug_manager() */
@@ -993,7 +994,7 @@ void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
             cp_contact_normal_cross(m, &info->surf_normal, &info->contact_point_cs[0],
                                     &info->contact_cross_nomal_cs[0], false);
             ivp_vec3f_t sp = ivp_core_speed_f(core0);
-            ivp_core_get_surface_speed_on_test(core0, &info->contact_point_cs[0], &sp, &core0->rot_speed,
+            ivp_core_surface_speed_impl(core0, &info->contact_point_cs[0], &sp, &core0->rot_speed,
                                                &delta_velocity_ws);
             info->inv_virtual_mass = cp_contact_inverse_mass(&info->contact_cross_nomal_cs[0], core0, 0.0f);
         } else {
@@ -1014,7 +1015,7 @@ void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
                                     &info->contact_cross_nomal_cs[1], true);
             ivp_vec3f_t dh;
             ivp_vec3f_t sp = ivp_core_speed_f(core1);
-            ivp_core_get_surface_speed_on_test(core1, &info->contact_point_cs[1], &sp, &core1->rot_speed, &dh);
+            ivp_core_surface_speed_impl(core1, &info->contact_point_cs[1], &sp, &core1->rot_speed, &dh);
             lvf_subtract(&delta_velocity_ws, &dh);
             info->inv_virtual_mass = cp_contact_inverse_mass(&info->contact_cross_nomal_cs[1], core1,
                                                              info->inv_virtual_mass);
