@@ -779,6 +779,13 @@ if (IVP_BUILD_TESTS)
     target_include_directories(test_world_cow PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_world_cow PRIVATE Threads::Threads)
+    if (IVP_COMPACT_WORLD_PAGES)
+        target_compile_definitions(test_world_cow PRIVATE IVP_COMPACT_WORLD_PAGES=1)
+        if (IVP_WORLD_LZ4)
+            target_compile_definitions(test_world_cow PRIVATE IVP_WORLD_LZ4=1)
+            target_link_libraries(test_world_cow PRIVATE ${IVP_WORLD_LZ4_TARGET})
+        endif ()
+    endif ()
     # Its raw-IVP reference must round like the engine it is compared with.
     ivp_apply_strict_fp(test_world_cow)
     set_tests_properties(test_world_cow PROPERTIES LABELS "unit;threading")

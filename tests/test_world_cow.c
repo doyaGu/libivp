@@ -22,6 +22,9 @@
 #include <ivp/math/ivp_transform.h>
 
 #include "dynamics/ivp_world_arena.h"
+#ifdef IVP_WORLD_LZ4
+#include <lz4.h>
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -1100,7 +1103,9 @@ IVP_TEST(dense_word_patch_rejects_invalid_sizes_and_keeps_its_basis)
     IVP_ASSERT_FALSE(ivp_world_arena_matches(a, &child, NULL, 0u));
     data[23] ^= 1u;
     IVP_ASSERT_EQ(ivp_world_arena_restore(a, &root), IVP_OK);
-    if (child.pages[start + 1u]->decoded) {
+#ifdef IVP_WORLD_LZ4
+    IVP_ASSERT_EQ(child.pages[start + 1u]->decoded, p);
+    {
         for (size_t i = 0; i < 2u; ++i) {
             size_t index = start + 31u * i;
             ivp_cow_page_t *page = child.pages[index];
@@ -1111,8 +1116,33 @@ IVP_TEST(dense_word_patch_rejects_invalid_sizes_and_keeps_its_basis)
             IVP_ASSERT_EQ(ivp_world_arena_restore(a, &child), IVP_ERR_INVALID_ARG);
             IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &root, NULL, 0u));
             page->decoded = saved;
+
+            /* A valid LZ4 stream of exactly the expected length, but
+             * an empty bitmap cannot account for the payload words. */
+            char empty[IVP_COW_PAGE_SIZE] = {0};
+            unsigned char original[IVP_COW_PAGE_SIZE];
+            uint16_t stored = page->stored;
+            memcpy(original, page->data, stored);
+            int n = LZ4_compress_default(empty, (char *)page->data, saved, stored);
+            IVP_ASSERT_TRUE(n > 0);
+            page->stored = (uint16_t)n;
+            IVP_ASSERT_EQ(ivp_world_arena_validate_image(a, &child), IVP_ERR_INVALID_ARG);
+            IVP_ASSERT_EQ(ivp_world_arena_restore(a, &child), IVP_ERR_INVALID_ARG);
+            IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &root, NULL, 0u));
+            memcpy(page->data, original, stored);
+            page->stored = stored;
         }
     }
+#endif
+#ifdef IVP_COMPACT_WORLD_PAGES
+    /* The capture hint is not part of the canonical image. */
+    IVP_ASSERT_TRUE(child.pages[start]->stored < p);
+    child.pages[start]->sample ^= 1u;
+    IVP_ASSERT_EQ(ivp_world_arena_restore(a, &child), IVP_OK);
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &child, NULL, 0u));
+    child.pages[start]->sample ^= 1u;
+    IVP_ASSERT_EQ(ivp_world_arena_restore(a, &root), IVP_OK);
+#endif
     ivp_world_image_destroy(&root);
     ivp_world_arena_t *b = ivp_world_arena_create(0u, &res);
     IVP_ASSERT_NOT_NULL(b);
