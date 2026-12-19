@@ -1070,6 +1070,70 @@ IVP_TEST(dense_prefix_keeps_borrowed_pages_and_relocations)
     ivp_world_arena_destroy(a);
 }
 
+IVP_TEST(dense_word_patch_rejects_invalid_sizes_and_keeps_its_basis)
+{
+    ivp_result_t res;
+    ivp_world_arena_t *a = ivp_world_arena_create(0u, &res);
+    IVP_ASSERT_NOT_NULL(a);
+    const size_t p = IVP_COW_PAGE_SIZE;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(a, NULL);
+    unsigned char *mem = ivp_alloc(ivp_world_global_allocator(), 34u * p);
+    ivp_world_arena_tls_leave(scope);
+    IVP_ASSERT_NOT_NULL(mem);
+    const uintptr_t base = (uintptr_t)ivp_world_arena_base(a);
+    const size_t start = ((uintptr_t)mem - base + p - 1u) / p;
+    unsigned char *data = (unsigned char *)(base + start * p);
+    memset(data, 0x33, 32u * p);
+    ivp_world_image_t root, child;
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a, NULL, NULL, 0u, &root), IVP_OK);
+    /* Compress a word patch both before and after the dense threshold. */
+    memset(data, 0x55, 31u * p);
+    memset(data + p / 2u, 0x33, p / 2u);
+    memset(data + 31u * p, 0x55, p / 2u);
+    uintptr_t target = (uintptr_t)(data + 31u * p);
+    memcpy(data, &target, sizeof(target));
+    IVP_ASSERT_EQ(ivp_world_arena_capture(a, &root, NULL, 0u, &child), IVP_OK);
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &child, NULL, 0u));
+    /* This byte lies between sampled vectors. A sample hit must still
+     * compare the entire reconstructed page. */
+    data[23] ^= 1u;
+    IVP_ASSERT_FALSE(ivp_world_arena_matches(a, &child, NULL, 0u));
+    data[23] ^= 1u;
+    IVP_ASSERT_EQ(ivp_world_arena_restore(a, &root), IVP_OK);
+    if (child.pages[start + 1u]->decoded) {
+        for (size_t i = 0; i < 2u; ++i) {
+            size_t index = start + 31u * i;
+            ivp_cow_page_t *page = child.pages[index];
+            IVP_ASSERT_EQ(page->basis, root.pages[index]);
+            IVP_ASSERT_EQ(page->decoded, p / 2u + 64u);
+            uint16_t saved = page->decoded;
+            page->decoded = (uint16_t)(saved + 8u);
+            IVP_ASSERT_EQ(ivp_world_arena_restore(a, &child), IVP_ERR_INVALID_ARG);
+            IVP_ASSERT_TRUE(ivp_world_arena_matches(a, &root, NULL, 0u));
+            page->decoded = saved;
+        }
+    }
+    ivp_world_image_destroy(&root);
+    ivp_world_arena_t *b = ivp_world_arena_create(0u, &res);
+    IVP_ASSERT_NOT_NULL(b);
+    ivp_world_arena_t *dst = ivp_world_arena_cross_base_safe(a) ? b : a;
+    IVP_ASSERT_EQ(ivp_world_arena_restore(dst, &child), IVP_OK);
+    unsigned char *out = (unsigned char *)ivp_world_arena_base(dst) + start * p;
+    memcpy(&target, out, sizeof(target));
+    IVP_ASSERT_EQ(target, (uintptr_t)(out + 31u * p));
+    IVP_ASSERT_EQ(out[23], 0x55);
+    IVP_ASSERT_EQ(out[p - 1u], 0x33);
+    IVP_ASSERT_EQ(out[31u * p], 0x55);
+    IVP_ASSERT_EQ(out[32u * p - 1u], 0x33);
+    out[23] = 0;
+    IVP_ASSERT_EQ(ivp_world_arena_prepare_snapshot(dst, &child), IVP_OK);
+    ivp_world_arena_commit_snapshot(dst, &child);
+    IVP_ASSERT_TRUE(ivp_world_arena_matches(dst, &child, NULL, 0u));
+    ivp_world_image_destroy(&child);
+    ivp_world_arena_destroy(b);
+    ivp_world_arena_destroy(a);
+}
+
 IVP_TEST(dense_growth_restores_mixed_pages_and_partial_tail)
 {
     ivp_result_t res;
@@ -2322,6 +2386,7 @@ int main(void)
     IVP_REGISTER(unchanged_bytes_can_change_relocation_mask);
     IVP_REGISTER(world_page_delta_lifetime_and_rejection);
     IVP_REGISTER(dense_prefix_keeps_borrowed_pages_and_relocations);
+    IVP_REGISTER(dense_word_patch_rejects_invalid_sizes_and_keeps_its_basis);
     IVP_REGISTER(dense_growth_restores_mixed_pages_and_partial_tail);
     IVP_REGISTER(growth_reuses_only_matching_pages_from_a_sibling);
     IVP_REGISTER(shared_pages_from_different_worlds);
