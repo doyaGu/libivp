@@ -925,7 +925,7 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
 /* Compress the existing word patch rather than rereading a full page.
  * The flat basis remains pinned, so a compressed delta has the same
  * lifetime and pointer classification as its uncompressed counterpart. */
-enum { DENSE_MIN_STORED = 256 };
+enum { DENSE_MIN_STORED = 512 };
 
 static int compress_dense_page(const unsigned char *data, unsigned char *encoded,
                                size_t stored)
