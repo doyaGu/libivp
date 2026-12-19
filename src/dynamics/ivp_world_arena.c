@@ -681,10 +681,14 @@ static void copy_words(unsigned char *dst, const ivp_cow_page_t *page,
     for (size_t g = 0; g < PATCH_GROUPS; ++g) {
         uint64_t mask;
         memcpy(&mask, data + g * 8u, 8u);
+        /* The tail may include zero-fill deltas past the live watermark.
+         * Clip the final bitmap once, before scattering any words. */
+        const size_t start = g * 512u;
+        if (start >= chunk) break;
+        if (chunk - start < 512u)
+            mask &= (UINT64_C(1) << ((chunk - start) / 8u)) - 1u;
         while (mask) {
-            const size_t off = g * 512u + arena_ctz64(mask) * 8u;
-            if (off >= chunk) return;
-            memcpy(dst + off, data + cursor, 8u);
+            memcpy(dst + start + arena_ctz64(mask) * 8u, data + cursor, 8u);
             cursor += 8u;
             mask &= mask - 1u;
         }
