@@ -829,10 +829,35 @@ static bool arena_bytes_equal(const unsigned char *a, const unsigned char *b)
 #endif
 }
 
+/* A mismatch rules out sharing before unpacking a candidate. Sample
+ * half of each cache line and still verify every byte and relocation bit
+ * on a hit. Never compare samples across different pointer bases. */
+static uint32_t page_sample(const unsigned char *raw)
+{
+#ifdef IVP_WORLD_USE_NEON
+    uint32x4_t a = vdupq_n_u32(0u), b = a;
+    for (size_t i = 0; i < IVP_COW_PAGE_SIZE; i += 64u) {
+        a = vaddq_u32(a, vreinterpretq_u32_u8(vld1q_u8(raw + i)));
+        b = vaddq_u32(b, vreinterpretq_u32_u8(vld1q_u8(raw + i + 32u)));
+    }
+    return vaddvq_u32(vaddq_u32(a, b));
+#else
+    uint32_t sum = 0u;
+    for (size_t i = 0; i < IVP_COW_PAGE_SIZE; i += 32u) {
+        uint32_t words[4];
+        memcpy(words, raw + i, sizeof(words));
+        sum += words[0] + words[1] + words[2] + words[3];
+    }
+    return sum;
+#endif
+}
+
 static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *page,
                                uintptr_t base, size_t used, size_t page_off,
                                const ivp_no_reloc_span_t *spans, size_t count)
 {
+    if (page->base == base && page->stored != IVP_COW_PAGE_SIZE &&
+        page_sample(raw) != page->sample) return false;
     const bool filtered =
         page_overlaps_no_reloc(page_off, page_off + IVP_COW_PAGE_SIZE, spans, count);
     if (page->base != base && !filtered && page->stored == IVP_COW_PAGE_SIZE) {
@@ -901,6 +926,7 @@ static size_t compact_dense_prefix(const ivp_world_arena_t *arena, size_t used,
         if (!small) continue;
         atomic_init(&small->refcount, 1u);
         small->base = old->base;
+        small->sample = old->stored == IVP_COW_PAGE_SIZE ? page_sample(bytes) : old->sample;
         small->stored = (uint16_t)size;
         small->compressed = true;
         small->basis = NULL;
@@ -1032,6 +1058,7 @@ ivp_result_t ivp_world_arena_capture_reusing(
         }
         atomic_init(&fresh->refcount, 1u);
         fresh->base = base_u;
+        fresh->sample = stored < IVP_COW_PAGE_SIZE ? page_sample(raw) : 0u;
         fresh->stored = (uint16_t)stored;
         fresh->compressed = compressed;
         fresh->basis = basis;

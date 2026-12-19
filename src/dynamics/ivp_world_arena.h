@@ -31,6 +31,7 @@ typedef struct ivp_cow_page {
     struct ivp_cow_page *basis; /* retained full page, or NULL for zero fill */
     bool compressed;
     uint16_t stored;              /* IVP_COW_PAGE_SIZE for a full page */
+    uint32_t sample; /* rejection hint for encoded pages at the same base */
     uint64_t reloc_mask[IVP_COW_MASK_WORDS];
     unsigned char data[];
 } ivp_cow_page_t;
