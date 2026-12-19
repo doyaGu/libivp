@@ -83,13 +83,15 @@ static ivp_environment_t *make_env(ivp_real_t dt, bool gravity) {
 }
 
 /* Helper to create a ball object at given position */
-static ivp_object_t *make_ball(ivp_environment_t *env, ivp_real_t mass,
-                                ivp_real_t x, ivp_real_t y, ivp_real_t z) {
+static ivp_object_t *make_ball_with_mobility(ivp_environment_t *env, ivp_real_t mass,
+                                              ivp_real_t x, ivp_real_t y, ivp_real_t z,
+                                              bool unmoveable) {
     ivp_object_template_t t;
     ivp_object_template_init(&t);
     t.type = IVP_OBJECT_BALL;
     t.ball_radius = IVP_REAL(0.5); /* IVP_Template_Ball::radius */
     t.mass = mass;
+    t.physical_unmoveable = unmoveable;
     ivp_real_t I = IVP_REAL(0.4) * mass * IVP_REAL(0.25); /* r=0.5 */
     ivp_vec3r_set(&t.rot_inertia, I, I, I);
     t.rot_inertia_is_factor = false; /* absolute inertia */
@@ -106,6 +108,11 @@ static ivp_object_t *make_ball(ivp_environment_t *env, ivp_real_t mass,
         obj->physical_core->delta_world_f_core_psis = obj->physical_core->speed;
     }
     return obj;
+}
+
+static ivp_object_t *make_ball(ivp_environment_t *env, ivp_real_t mass,
+                                ivp_real_t x, ivp_real_t y, ivp_real_t z) {
+    return make_ball_with_mobility(env, mass, x, y, z, false);
 }
 
 static void step(ivp_environment_t *env, int n) {
@@ -568,19 +575,25 @@ static bool constraint_core_state_equal(const ivp_core_t *a, const ivp_core_t *b
                   sizeof(a->q_world_f_core_next_psi)) == 0;
 }
 
-IVP_TEST(constraint_ball_socket_fast_matches_generic_bitwise) {
+static void check_ball_socket_paths(int *_fail_count, bool fixed_a, bool fixed_b) {
     ivp_environment_t *fast_env = make_env(DT60, false);
     ivp_environment_t *generic_env = make_env(DT60, false);
-    ivp_object_t *fast_a = make_ball(fast_env, IVP_REAL(1.3), IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
-    ivp_object_t *fast_b = make_ball(fast_env, IVP_REAL(0.7), IVP_REAL(3.0), IVP_REAL(0.2), IVP_REAL(-0.1));
-    ivp_object_t *generic_a = make_ball(generic_env, IVP_REAL(1.3), IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
-    ivp_object_t *generic_b = make_ball(generic_env, IVP_REAL(0.7), IVP_REAL(3.0), IVP_REAL(0.2), IVP_REAL(-0.1));
+    ivp_object_t *fast_a =
+        make_ball_with_mobility(fast_env, IVP_REAL(1.3), IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0), fixed_a);
+    ivp_object_t *fast_b =
+        make_ball_with_mobility(fast_env, IVP_REAL(0.7), IVP_REAL(3.0), IVP_REAL(0.2), IVP_REAL(-0.1), fixed_b);
+    ivp_object_t *generic_a =
+        make_ball_with_mobility(generic_env, IVP_REAL(1.3), IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0), fixed_a);
+    ivp_object_t *generic_b =
+        make_ball_with_mobility(generic_env, IVP_REAL(0.7), IVP_REAL(3.0), IVP_REAL(0.2), IVP_REAL(-0.1), fixed_b);
+    ivp_core_t *fast_moving = (fixed_b ? fast_a : fast_b)->physical_core;
+    ivp_core_t *generic_moving = (fixed_b ? generic_a : generic_b)->physical_core;
     ivp_vec3r_t speed = ivp_vec3r(IVP_REAL(2.0), IVP_REAL(-1.0), IVP_REAL(0.5));
-    fast_b->physical_core->speed = speed;
-    generic_b->physical_core->speed = speed;
-    fast_b->physical_core->rot_speed.k[0] = generic_b->physical_core->rot_speed.k[0] = 0.2f;
-    fast_b->physical_core->rot_speed.k[1] = generic_b->physical_core->rot_speed.k[1] = -0.3f;
-    fast_b->physical_core->rot_speed.k[2] = generic_b->physical_core->rot_speed.k[2] = 0.4f;
+    fast_moving->speed = speed;
+    generic_moving->speed = speed;
+    fast_moving->rot_speed.k[0] = generic_moving->rot_speed.k[0] = 0.2f;
+    fast_moving->rot_speed.k[1] = generic_moving->rot_speed.k[1] = -0.3f;
+    fast_moving->rot_speed.k[2] = generic_moving->rot_speed.k[2] = 0.4f;
 
     ivp_vec3r_t anchor_a = ivp_vec3r(IVP_REAL(0.3), IVP_REAL(-0.2), IVP_REAL(0.1));
     ivp_vec3r_t anchor_b = ivp_vec3r(IVP_REAL(-0.4), IVP_REAL(0.25), IVP_REAL(-0.15));
@@ -594,6 +607,7 @@ IVP_TEST(constraint_ball_socket_fast_matches_generic_bitwise) {
     for (int i = 0; i < 120; i++) {
         ivp_environment_simulate_one_psi(fast_env);
         ivp_environment_simulate_one_psi(generic_env);
+        IVP_ASSERT_TRUE(fast_state.core.matrix_size == 3);
         IVP_ASSERT_TRUE(constraint_core_state_equal(fast_a->physical_core, generic_a->physical_core));
         IVP_ASSERT_TRUE(constraint_core_state_equal(fast_b->physical_core, generic_b->physical_core));
         IVP_ASSERT_TRUE(memcmp(fast_state.core.last_impulse, generic_state.core.last_impulse,
@@ -601,6 +615,12 @@ IVP_TEST(constraint_ball_socket_fast_matches_generic_bitwise) {
     }
     ivp_environment_destroy(fast_env);
     ivp_environment_destroy(generic_env);
+}
+
+IVP_TEST(constraint_ball_socket_fast_matches_generic_bitwise) {
+    check_ball_socket_paths(_fail_count, false, false);
+    check_ball_socket_paths(_fail_count, true, false);
+    check_ball_socket_paths(_fail_count, false, true);
 }
 
 IVP_TEST(constraint_ball_socket_world) {
