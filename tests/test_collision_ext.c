@@ -494,6 +494,23 @@ static void exact_mindist_allocation_attempt(int fail_at, bool expect_collision,
         (*_fail_count)++;
     }
 
+    if (expect_collision && collisions.n == 1) {
+        /* A second scan must retain the published pair and both backlinks. */
+        ivp_collision_t *original = collisions.elems[0];
+        /* Ball pairs can be reordered during mindist initialization. */
+        ivp_object_t *pair[2];
+        original->cvt->get_objects(original, pair);
+        struct ivp_md_synapse *first = object0->exact_synapses;
+        struct ivp_md_synapse *second = object1->exact_synapses;
+        ivp_mindist_mgr_create_exact_mindists(
+            pair[0], pair[1], 4.0, &collisions,
+            NULL, NULL, NULL, NULL, &delegator.base);
+        IVP_ASSERT_EQ(collisions.n, 1);
+        IVP_ASSERT_TRUE(collisions.elems[0] == original);
+        IVP_ASSERT_TRUE(object0->exact_synapses == first);
+        IVP_ASSERT_TRUE(object1->exact_synapses == second);
+    }
+
     ivp_test_fault_allocator_reset(&state, INT_MAX);
     ivp_environment_destroy(environment);
     IVP_ASSERT_EQ(collisions.n, 0);

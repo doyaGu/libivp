@@ -755,7 +755,18 @@ static bool ledge_partition_check(ivp_ledge_partition_t *partition,
     for (int i = partition->found; i < partition->count; i++) {
         ivp_collision_t *c = partition->elements[i];
         const ivp_compact_ledge_t *ls[2];
-        c->cvt->get_ledges(c, ls);
+        /* The built-in getter is pure. Reject on the first ledge before
+         * touching the other triangle. Keep custom getters in scan order. */
+        if (c->cvt == &mindist_collision_vt) {
+            const ivp_mindist_t *md = (const ivp_mindist_t *)c;
+            ls[0] = ivp_tri_get_compact_ledge_impl(
+                ivp_edge_get_triangle(md->synapse[0].edge));
+            if (ls[0] != l0) continue;
+            ls[1] = ivp_tri_get_compact_ledge_impl(
+                ivp_edge_get_triangle(md->synapse[1].edge));
+        } else {
+            c->cvt->get_ledges(c, ls);
+        }
         if (ls[0] == l0 && ls[1] == l1) {
             if (i > partition->found) {
                 ledge_partition_swap(partition, partition->found, i);
