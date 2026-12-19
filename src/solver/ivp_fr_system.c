@@ -1954,8 +1954,12 @@ static void frs_setup_coords_mindists(fr_solver_t *s, ivp_fr_system_t *fs)
             info->index_in_fs = -1;
             continue;
         }
-        info->friction.friction_infos[0] = ivp_core_get_friction_info(cp_core(my_dist, 0), fs);
-        info->friction.friction_infos[1] = ivp_core_get_friction_info(cp_core(my_dist, 1), fs);
+        /* The serial and parallel column builders only consult moving
+         * endpoints. A stationary core can belong to many systems. */
+        for (int side = 0; side < 2; side++) {
+            ivp_core_t *core = info->contact_core[side];
+            info->friction.friction_infos[side] = core ? ivp_core_get_friction_info(core, fs) : NULL;
+        }
         info->friction.dist_len = ivp_cp_get_gap_length(my_dist);
         info->friction.has_negative_pull_since = my_dist->has_negative_pull_since;
         if (s->contact_infos_overflow) {
