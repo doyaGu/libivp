@@ -673,6 +673,9 @@ static bool patch_valid(const unsigned char *data, size_t size)
 static bool page_valid(const ivp_cow_page_t *page)
 {
     if (!page) return false;
+#ifndef IVP_WORLD_LZ4
+    if (page->decoded) return false;
+#endif
     const size_t length = page->decoded ? page->decoded : page->stored;
     if (page->decoded && (!page->stored || page->stored >= length)) return false;
     if (length == IVP_COW_PAGE_SIZE) return !page->basis;
@@ -727,21 +730,20 @@ static bool expand_page(unsigned char *dst, const ivp_cow_page_t *page, size_t c
 }
 #endif
 
-static void page_copy(unsigned char *dst, const ivp_cow_page_t *page, size_t chunk)
+static bool page_copy(unsigned char *dst, const ivp_cow_page_t *page, size_t chunk,
+                      bool checked)
 {
     if (page->stored == IVP_COW_PAGE_SIZE) {
         memcpy(dst, page->data, chunk);
-        return;
+        return true;
     }
 #ifdef IVP_WORLD_LZ4
-    if (page->decoded) {
-        bool ok = expand_page(dst, page, chunk, false);
-        IVP_ASSERT(ok);
-        (void)ok;
-        return;
-    }
+    if (page->decoded) return expand_page(dst, page, chunk, checked);
+#else
+    (void)checked;
 #endif
     copy_words(dst, page, page->data, chunk);
+    return true;
 }
 
 /* A page retains the bytes at its own base. A child may share pages from
@@ -897,9 +899,12 @@ static uint32_t page_sample(const unsigned char *raw)
 
 static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *page,
                                uintptr_t base, size_t used, size_t page_off,
-                               const ivp_no_reloc_span_t *spans, size_t count)
+                               const ivp_no_reloc_span_t *spans, size_t count,
+                               bool for_capture)
 {
-    if (page->base == base && page->stored != IVP_COW_PAGE_SIZE &&
+    /* Only the encoder may use the hint to decline sharing. Canonical
+     * equality depends on bytes and relocation bits alone. */
+    if (for_capture && page->base == base && page->stored != IVP_COW_PAGE_SIZE &&
         page_sample(raw) != page->sample) return false;
     const bool filtered =
         page_overlaps_no_reloc(page_off, page_off + IVP_COW_PAGE_SIZE, spans, count);
@@ -919,7 +924,7 @@ static bool arena_page_matches(const unsigned char *raw, const ivp_cow_page_t *p
     const unsigned char *want = page->data;
     _Alignas(64) unsigned char rebased[IVP_COW_PAGE_SIZE];
     if (page->base != base || page->stored != IVP_COW_PAGE_SIZE) {
-        page_copy(rebased, page, IVP_COW_PAGE_SIZE);
+        if (!page_copy(rebased, page, IVP_COW_PAGE_SIZE, !for_capture)) return false;
         arena_rebase(rebased, page, IVP_COW_PAGE_SIZE, base);
         want = rebased;
     }
@@ -1021,7 +1026,7 @@ ivp_result_t ivp_world_arena_capture_reusing(
         const unsigned char *raw = arena_read_page(arena, off, used, scratch);
         ivp_cow_page_t *pp = (parent && p < parent->page_count) ? parent->pages[p] : NULL;
         if (pp && (compact || pp->stored == IVP_COW_PAGE_SIZE) &&
-            arena_page_matches(raw, pp, base_u, used, off, no_reloc, no_reloc_count)) {
+            arena_page_matches(raw, pp, base_u, used, off, no_reloc, no_reloc_count, true)) {
             cow_page_retain(pp);
             pages[p] = pp;
             shared++;
@@ -1034,7 +1039,7 @@ ivp_result_t ivp_world_arena_capture_reusing(
         if (compact && previous && p < previous->page_count) {
             ivp_cow_page_t *prior = previous->pages[p];
             if (prior != pp &&
-                arena_page_matches(raw, prior, base_u, used, off, no_reloc, no_reloc_count)) {
+                arena_page_matches(raw, prior, base_u, used, off, no_reloc, no_reloc_count, true)) {
                 cow_page_retain(prior);
                 pages[p] = prior;
                 ++shared;
@@ -1220,7 +1225,9 @@ bool ivp_world_arena_matches(const ivp_world_arena_t *arena,
                              const ivp_no_reloc_span_t *no_reloc,
                              size_t no_reloc_count)
 {
-    if (ivp_world_arena_validate_image(arena, image) != IVP_OK) {
+    /* Decode and validate each compressed page once, as it is compared. */
+    size_t needed = 0u;
+    if (validate_directory(arena, image, &needed) != IVP_OK) {
         return false;
     }
     const size_t used = arena_header(arena)->top;
@@ -1234,7 +1241,7 @@ bool ivp_world_arena_matches(const ivp_world_arena_t *arena,
         const size_t off = p * IVP_COW_PAGE_SIZE;
         const unsigned char *raw = arena_read_page(arena, off, used, scratch);
         if (!arena_page_matches(raw, image->pages[p], (uintptr_t)arena->base,
-                                used, off, no_reloc, no_reloc_count)) {
+                                used, off, no_reloc, no_reloc_count, false)) {
             return false;
         }
     }
@@ -1285,7 +1292,9 @@ static void commit_pages(ivp_world_arena_t *arena, const ivp_world_image_t *imag
             memcpy(dst, decoded, chunk);
             decoded += IVP_COW_PAGE_SIZE;
         } else {
-            page_copy(dst, page, chunk);
+            bool ok = page_copy(dst, page, chunk, false);
+            IVP_ASSERT(ok);
+            (void)ok;
         }
         arena_rebase(dst, page, chunk, base_dst);
     }
