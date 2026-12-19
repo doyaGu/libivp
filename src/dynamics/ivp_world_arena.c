@@ -930,8 +930,8 @@ enum { DENSE_MIN_STORED = 256 };
 static int compress_dense_page(const unsigned char *data, unsigned char *encoded,
                                size_t stored)
 {
-    return LZ4_compress_default((const char *)data, (char *)encoded,
-                                (int)stored, (int)stored - 1);
+    return LZ4_compress_fast((const char *)data, (char *)encoded,
+                             (int)stored, (int)stored - 1, 3);
 }
 
 /* Entries preceding the current page are full. Only replace private
