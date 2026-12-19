@@ -1439,10 +1439,9 @@ void ivp_gmmz_plausible_input_check(const ivp_gmmz_t *m)
 
 /* matrix is upper triangular, solve from bottom to top; vec_min is the
  * vectorization threshold of the reference copy being reproduced */
-static ivp_result_t gmmz_solve_lower_null_impl(ivp_gmmz_t *m, int vec_min)
+IVP_FORCEINLINE ivp_result_t gmmz_back_substitute(ivp_gmmz_t *m, int vec_min,
+                                                  int columns, int arl)
 {
-    int columns = m->columns;
-    int arl = m->aligned_row_len;
     double *mv = m->matrix_values;
     double *dv = m->desired_vector;
 #if IVP_X87_ARITHMETIC
@@ -1499,6 +1498,19 @@ static ivp_result_t gmmz_solve_lower_null_impl(ivp_gmmz_t *m, int vec_min)
         m->result_vector[i] = dv[i];
     }
     return IVP_OK;
+}
+
+static ivp_result_t gmmz_solve_lower_null_impl(ivp_gmmz_t *m, int vec_min)
+{
+#if IVP_GM_VECFPU_SIZE == 1 && !IVP_X87_ARITHMETIC
+    /* Give the compiler constant loop bounds for compact joint systems.
+     * The generic path shares the same descending sums and rank checks. */
+    if (m->columns == 3 && m->aligned_row_len == 3)
+        return gmmz_back_substitute(m, vec_min, 3, 3);
+    if (m->columns == 5 && m->aligned_row_len == 5)
+        return gmmz_back_substitute(m, vec_min, 5, 5);
+#endif
+    return gmmz_back_substitute(m, vec_min, m->columns, m->aligned_row_len);
 }
 
 ivp_result_t ivp_gmmz_solve_lower_null_matrix(ivp_gmmz_t *m)

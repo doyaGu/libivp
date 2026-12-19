@@ -540,6 +540,52 @@ static double gmmz_dense_value(int row, int column, int seed)
     return value;
 }
 
+IVP_TEST(gmmz_compact_back_substitution_matches_padded)
+{
+    fp_rounding_fixture_t rounding;
+    IVP_ASSERT_TRUE(fp_rounding_fixture_begin(&rounding));
+    bool equal = true;
+    for (size_t mode = 0; mode < sizeof(k_rounding_modes) / sizeof(k_rounding_modes[0]); mode++) {
+        equal &= fp_rounding_fixture_select(mode);
+        for (int n = 3; n <= 5; n += 2) {
+            for (int sample = 0; sample < 32; sample++) {
+                double compact[25] = {0}, padded[40] = {0};
+                double rhs[5] = {0}, ref_rhs[5] = {0}, x[5] = {0}, ref_x[5] = {0};
+                for (int i = 0; i < n; i++) {
+                    for (int j = i; j < n; j++) {
+                        compact[i * n + j] = padded[i * 8 + j] = gmmz_dense_value(i, j, sample);
+                    }
+                    rhs[i] = ref_rhs[i] = gmmz_dense_value(i, n, sample);
+                }
+                /* Exercise both outcomes of the singular diagonal check. */
+                if (sample < 2) {
+                    compact[n * n - 1] = padded[(n - 1) * 8 + n - 1] = -0.0;
+                    rhs[n - 1] = ref_rhs[n - 1] = sample == 0 ? -0.0 : 1.0;
+                }
+                ivp_gmmz_t m = {0};
+                m.columns = n;
+                m.matrix_eps = IVP_GMMZ_DEFAULT_EPS;
+                m.aligned_row_len = n;
+                m.matrix_values = compact;
+                m.desired_vector = rhs;
+                m.result_vector = x;
+                ivp_gmmz_t ref = m;
+                ref.aligned_row_len = 8;
+                ref.matrix_values = padded;
+                ref.desired_vector = ref_rhs;
+                ref.result_vector = ref_x;
+                ivp_result_t status = ivp_gmmz_solve_lower_null_matrix(&m);
+                equal &= status == ivp_gmmz_solve_lower_null_matrix(&ref);
+                equal &= status == (sample == 1 ? IVP_GM_FAULT : IVP_OK);
+                equal &= memcmp(rhs, ref_rhs, sizeof(rhs)) == 0;
+                equal &= memcmp(x, ref_x, sizeof(x)) == 0;
+            }
+        }
+    }
+    IVP_ASSERT_TRUE(fp_rounding_fixture_end(&rounding));
+    IVP_ASSERT_TRUE(equal);
+}
+
 IVP_TEST(gmmz_large_transform_matches_serial_reference)
 {
     static const int sizes[] = {63, 64, 65, 96, 127, 128, 149, 150};
@@ -917,6 +963,7 @@ int main(void)
     IVP_REGISTER(vecfpu_unaligned_window);
     IVP_REGISTER(vecfpu_add_multiple_row_matches_scalar_rounding);
     IVP_REGISTER(vecfpu_reduction_bitwise_scalar);
+    IVP_REGISTER(gmmz_compact_back_substitution_matches_padded);
     IVP_REGISTER(gmmz_large_transform_matches_serial_reference);
     IVP_REGISTER(incr_lu_solve_bitwise_scalar);
 #if IVP_X87_ARITHMETIC
