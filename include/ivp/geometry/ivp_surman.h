@@ -208,12 +208,24 @@ static inline void ivp_surman_remove_reference_to_ledge(const ivp_surman_t *sm,
 /* ── Polygon surface manager ────────────────────────────────────────────── */
 
 struct ivp_qbvh;
+struct ivp_edge_weld;
+
+typedef enum ivp_analytic_primitive {
+    IVP_ANALYTIC_NONE     = 0,
+    IVP_ANALYTIC_CAPSULE  = 1, /* local Y segment [-half_height, +half_height] + radius */
+    IVP_ANALYTIC_CYLINDER = 2  /* local Y cylinder [-half_height, +half_height], radius */
+} ivp_analytic_primitive_t;
 
 /* Surface manager for polygon objects (wraps an ivp_compact_surface_t). */
 typedef struct ivp_surman_polygon {
     ivp_surman_t                 base;
     const ivp_compact_surface_t *compact_surface;
-    const struct ivp_qbvh       *qbvh; /* optional borrowed read-only QBVH accelerator */
+    const struct ivp_qbvh       *qbvh;                   /* optional borrowed read-only QBVH */
+    const struct ivp_edge_weld  *edge_weld;              /* optional borrowed Voronoi edge weld table */
+    ivp_analytic_primitive_t     analytic_kind;          /* IVP_ANALYTIC_NONE for general polygons */
+    float                        analytic_radius;        /* capsule / cylinder outer radius */
+    float                        analytic_half_height;   /* capsule / cylinder outer half-height */
+    float                        analytic_convex_radius; /* cylinder edge rounding (0 for capsule) */
 } ivp_surman_polygon_t;
 
 /* Initialize a polygon surface manager. The compact surface must outlive
@@ -225,6 +237,30 @@ void ivp_surman_polygon_init(ivp_surman_polygon_t *sm,
  * sm->compact_surface.  The QBVH must outlive the surface manager while set. */
 void ivp_surman_polygon_set_qbvh(ivp_surman_polygon_t *sm,
                                   const struct ivp_qbvh *qbvh);
+
+/* Attach or detach an optional borrowed immutable internal-edge weld table. */
+void ivp_surman_polygon_set_edge_weld(ivp_surman_polygon_t *sm,
+                                      const struct ivp_edge_weld *edge_weld);
+
+/* Query the borrowed internal-edge weld table (NULL if unwelded or non-polygon). */
+const struct ivp_edge_weld *ivp_surman_get_edge_weld(const ivp_surman_t *sm);
+
+/* Tag a polygon surface manager with exact analytic capsule/cylinder parameters
+ * for rigid-rigid narrowphase, AT spatial queries, and multiphysics coupling. */
+void ivp_surman_polygon_set_analytic(ivp_surman_polygon_t *sm,
+                                     ivp_analytic_primitive_t kind,
+                                     float radius,
+                                     float half_height,
+                                     float convex_radius);
+
+/* Query analytic primitive metadata (returns IVP_ANALYTIC_NONE for general shapes). */
+ivp_analytic_primitive_t ivp_surman_get_analytic(const ivp_surman_t *sm,
+                                                 float *out_radius,
+                                                 float *out_half_height,
+                                                 float *out_convex_radius);
+
+/* Fast predicate: true iff `sm` carries an analytic capsule or cylinder tag. */
+bool ivp_surman_is_analytic(const ivp_surman_t *sm);
 
 /* The compact surface of a plain polygon surface manager; NULL for every
  * other kind (balls, compact grids ...).  Surface managers of other kinds

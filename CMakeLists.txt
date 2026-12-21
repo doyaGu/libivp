@@ -237,6 +237,7 @@ set(IVP_GEOMETRY_SOURCES
         src/geometry/ivp_surman.c
         src/geometry/ivp_surman_grid.c
         src/geometry/ivp_compact_ledge_geom.c
+        src/geometry/ivp_edge_weld.c
 )
 
 set(IVP_BUILDER_SOURCES

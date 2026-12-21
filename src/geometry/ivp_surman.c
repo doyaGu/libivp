@@ -288,12 +288,66 @@ void ivp_surman_polygon_init(ivp_surman_polygon_t *sm,
     sm->base.vtable = &s_polygon_vtable;
     sm->compact_surface = surface;
     sm->qbvh = NULL;
+    sm->edge_weld = NULL;
+    sm->analytic_kind = IVP_ANALYTIC_NONE;
+    sm->analytic_radius = 0.0f;
+    sm->analytic_half_height = 0.0f;
+    sm->analytic_convex_radius = 0.0f;
 }
 
 void ivp_surman_polygon_set_qbvh(ivp_surman_polygon_t *sm,
                                   const struct ivp_qbvh *qbvh)
 {
     if (sm) sm->qbvh = qbvh;
+}
+
+void ivp_surman_polygon_set_edge_weld(ivp_surman_polygon_t *sm,
+                                      const struct ivp_edge_weld *edge_weld)
+{
+    if (sm) sm->edge_weld = edge_weld;
+}
+
+const struct ivp_edge_weld *ivp_surman_get_edge_weld(const ivp_surman_t *sm)
+{
+    if (!sm || sm->vtable != &s_polygon_vtable) return NULL;
+    return ((const ivp_surman_polygon_t *)sm)->edge_weld;
+}
+
+void ivp_surman_polygon_set_analytic(ivp_surman_polygon_t *sm,
+                                     ivp_analytic_primitive_t kind,
+                                     float radius,
+                                     float half_height,
+                                     float convex_radius)
+{
+    if (!sm) return;
+    sm->analytic_kind = kind;
+    sm->analytic_radius = radius;
+    sm->analytic_half_height = half_height;
+    sm->analytic_convex_radius = convex_radius;
+}
+
+ivp_analytic_primitive_t ivp_surman_get_analytic(const ivp_surman_t *sm,
+                                                 float *out_radius,
+                                                 float *out_half_height,
+                                                 float *out_convex_radius)
+{
+    if (!sm || sm->vtable != &s_polygon_vtable) {
+        if (out_radius) *out_radius = 0.0f;
+        if (out_half_height) *out_half_height = 0.0f;
+        if (out_convex_radius) *out_convex_radius = 0.0f;
+        return IVP_ANALYTIC_NONE;
+    }
+    const ivp_surman_polygon_t *poly = (const ivp_surman_polygon_t *)sm;
+    if (out_radius) *out_radius = poly->analytic_radius;
+    if (out_half_height) *out_half_height = poly->analytic_half_height;
+    if (out_convex_radius) *out_convex_radius = poly->analytic_convex_radius;
+    return poly->analytic_kind;
+}
+
+bool ivp_surman_is_analytic(const ivp_surman_t *sm)
+{
+    return sm && sm->vtable == &s_polygon_vtable &&
+           ((const ivp_surman_polygon_t *)sm)->analytic_kind != IVP_ANALYTIC_NONE;
 }
 
 const ivp_compact_surface_t *ivp_surman_get_polygon_surface(const ivp_surman_t *sm)
