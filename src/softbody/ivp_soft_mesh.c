@@ -1300,3 +1300,631 @@ size_t ivp_soft_mesh_memory_bytes(const ivp_soft_mesh_t *mesh)
 {
     return mesh ? mesh->total_bytes : 0u;
 }
+
+/* ── Canonical little-endian .ivpasset payload codec ────────────────────── */
+
+#define SOFT_SER_MAX_ELEMS           (1u << 22)
+#define SOFT_OPT_TET_NEIGHBORS       (1u << 0)
+#define SOFT_OPT_TRI_OWNER_TET       (1u << 1)
+#define SOFT_OPT_TRI_REST_AREA       (1u << 2)
+#define SOFT_OPT_TRI_REST_INV        (1u << 3)
+#define SOFT_OPT_TRI_REST_EDGE_LEN   (1u << 4)
+#define SOFT_OPT_EMBEDDED_TRIS       (1u << 5)
+#define SOFT_OPT_ALL                 (SOFT_OPT_TET_NEIGHBORS | SOFT_OPT_TRI_OWNER_TET | \
+                                      SOFT_OPT_TRI_REST_AREA | SOFT_OPT_TRI_REST_INV | \
+                                      SOFT_OPT_TRI_REST_EDGE_LEN | SOFT_OPT_EMBEDDED_TRIS)
+
+static void soft_write_color_table_le(ivp_le_writer_t *w, const ivp_soft_color_table_t *tbl)
+{
+    ivp_le_write_u32(w, tbl->count);
+    ivp_le_write_u32(w, tbl->color_count);
+    if (tbl->count > 0u && tbl->order && tbl->offsets) {
+        for (uint32_t i = 0u; i < tbl->count; ++i) ivp_le_write_u32(w, tbl->order[i]);
+        for (uint32_t c = 0u; c <= tbl->color_count; ++c) ivp_le_write_u32(w, tbl->offsets[c]);
+    }
+}
+
+static bool soft_read_color_table_le(ivp_le_reader_t *r,
+                                     const ivp_allocator_t *alloc,
+                                     uint32_t expected_count,
+                                     bool required,
+                                     ivp_soft_color_table_t *out,
+                                     size_t *total_bytes_acc)
+{
+    memset(out, 0, sizeof(*out));
+    const uint32_t count = ivp_le_read_u32(r);
+    const uint32_t color_count = ivp_le_read_u32(r);
+    if (r->failed) return false;
+    if (count == 0u) {
+        return !required && color_count == 0u;
+    }
+    if (count != expected_count || color_count == 0u || color_count > count) {
+        return false;
+    }
+    size_t entries = 0u, need_bytes = 0u;
+    if (ivp_add_overflow_size((size_t)count, (size_t)color_count + 1u, &entries) ||
+        ivp_mul_overflow_size(entries, 4u, &need_bytes) ||
+        need_bytes > ivp_le_reader_remaining(r)) {
+        return false;
+    }
+
+    uint32_t *order = (uint32_t *)ivp_alloc(alloc, (size_t)count * sizeof(uint32_t));
+    uint32_t *offsets = (uint32_t *)ivp_alloc(alloc, (size_t)(color_count + 1u) * sizeof(uint32_t));
+    uint8_t *seen = (uint8_t *)ivp_alloc(alloc, (size_t)count);
+    if (!order || !offsets || !seen) {
+        if (order) ivp_free(alloc, order, (size_t)count * sizeof(uint32_t));
+        if (offsets) ivp_free(alloc, offsets, (size_t)(color_count + 1u) * sizeof(uint32_t));
+        if (seen) ivp_free(alloc, seen, (size_t)count);
+        return false;
+    }
+    memset(seen, 0, (size_t)count);
+
+    bool ok = true;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t idx = ivp_le_read_u32(r);
+        order[i] = idx;
+        if (idx >= count || seen[idx] != 0u) {
+            ok = false;
+        } else {
+            seen[idx] = 1u;
+        }
+    }
+    ivp_free(alloc, seen, (size_t)count);
+
+    for (uint32_t c = 0u; c <= color_count; ++c) {
+        offsets[c] = ivp_le_read_u32(r);
+    }
+    if (!ok || r->failed || offsets[0] != 0u || offsets[color_count] != count) {
+        ivp_free(alloc, order, (size_t)count * sizeof(uint32_t));
+        ivp_free(alloc, offsets, (size_t)(color_count + 1u) * sizeof(uint32_t));
+        return false;
+    }
+    for (uint32_t c = 0u; c < color_count; ++c) {
+        if (offsets[c] > offsets[c + 1u]) {
+            ivp_free(alloc, order, (size_t)count * sizeof(uint32_t));
+            ivp_free(alloc, offsets, (size_t)(color_count + 1u) * sizeof(uint32_t));
+            return false;
+        }
+    }
+    out->order = order;
+    out->offsets = offsets;
+    out->count = count;
+    out->color_count = color_count;
+    *total_bytes_acc += ((size_t)count + (size_t)(color_count + 1u)) * sizeof(uint32_t);
+    return true;
+}
+
+static bool soft_add_section_bytes(size_t *acc, uint32_t count, size_t per_elem, size_t fixed)
+{
+    size_t prod = 0u, sum = 0u;
+    if (ivp_mul_overflow_size((size_t)count, per_elem, &prod)) return false;
+    if (ivp_add_overflow_size(prod, fixed, &sum)) return false;
+    if (ivp_add_overflow_size(*acc, sum, acc)) return false;
+    return true;
+}
+
+bool ivp_soft_mesh_write_le(const ivp_soft_mesh_t *m, ivp_le_writer_t *w)
+{
+    if (!m || !w) return false;
+    uint32_t opt_flags = 0u;
+    if (m->tet_neighbors) opt_flags |= SOFT_OPT_TET_NEIGHBORS;
+    if (m->tri_owner_tet) opt_flags |= SOFT_OPT_TRI_OWNER_TET;
+    if (m->tri_rest_area) opt_flags |= SOFT_OPT_TRI_REST_AREA;
+    if (m->tri_rest_inv) opt_flags |= SOFT_OPT_TRI_REST_INV;
+    if (m->tri_rest_edge_len) opt_flags |= SOFT_OPT_TRI_REST_EDGE_LEN;
+    if (m->embedded_tris && m->embedded_tri_tets) opt_flags |= SOFT_OPT_EMBEDDED_TRIS;
+
+    ivp_le_write_u32(w, (uint32_t)m->kind);
+    ivp_le_write_u32(w, opt_flags);
+    ivp_le_write_u32(w, m->node_count);
+    ivp_le_write_u32(w, m->max_node_capacity);
+    ivp_le_write_u32(w, m->tet_count);
+    ivp_le_write_u32(w, m->tri_count);
+    ivp_le_write_u32(w, m->bend_count);
+    ivp_le_write_u32(w, m->edge_count);
+    ivp_le_write_u32(w, m->rod_bend_count);
+    ivp_le_write_u32(w, m->embedded_vertex_count);
+    ivp_le_write_u32(w, m->embedded_tri_count);
+
+    for (uint32_t i = 0u; i < m->node_count; ++i) {
+        ivp_le_write_f64(w, (double)m->rest_pos_x[i]);
+        ivp_le_write_f64(w, (double)m->rest_pos_y[i]);
+        ivp_le_write_f64(w, (double)m->rest_pos_z[i]);
+        ivp_le_write_u8(w, m->rest_pinned[i]);
+        ivp_le_write_f32(w, m->unit_mass[i]);
+    }
+
+    if (m->tet_count > 0u) {
+        for (uint32_t i = 0u; i < m->tet_count * 4u; ++i) ivp_le_write_u32(w, m->tet_indices[i]);
+        for (uint32_t i = 0u; i < m->tet_count * 9u; ++i) ivp_le_write_f32(w, m->tet_dm_inv[i]);
+        for (uint32_t i = 0u; i < m->tet_count; ++i) ivp_le_write_f32(w, m->tet_rest_vol[i]);
+        if (m->tet_neighbors) {
+            for (uint32_t i = 0u; i < m->tet_count * 4u; ++i) {
+                ivp_le_write_i32(w, m->tet_neighbors[i]);
+            }
+        }
+        soft_write_color_table_le(w, &m->tet_colors);
+    }
+
+    if (m->tri_count > 0u) {
+        for (uint32_t i = 0u; i < m->tri_count * 3u; ++i) ivp_le_write_u32(w, m->tri_indices[i]);
+        if (m->tri_owner_tet) {
+            for (uint32_t i = 0u; i < m->tri_count; ++i) ivp_le_write_u32(w, m->tri_owner_tet[i]);
+        }
+        if (m->tri_rest_area) {
+            for (uint32_t i = 0u; i < m->tri_count; ++i) ivp_le_write_f32(w, m->tri_rest_area[i]);
+        }
+        if (m->tri_rest_inv) {
+            for (uint32_t i = 0u; i < m->tri_count * 4u; ++i) {
+                ivp_le_write_f32(w, m->tri_rest_inv[i]);
+            }
+        }
+        if (m->tri_rest_edge_len) {
+            for (uint32_t i = 0u; i < m->tri_count * 3u; ++i) {
+                ivp_le_write_f32(w, m->tri_rest_edge_len[i]);
+            }
+        }
+        soft_write_color_table_le(w, &m->tri_colors);
+    }
+
+    if (m->bend_count > 0u) {
+        for (uint32_t i = 0u; i < m->bend_count; ++i) {
+            const ivp_soft_bend_pair_t *bp = &m->bends[i];
+            ivp_le_write_u32(w, bp->v0);
+            ivp_le_write_u32(w, bp->v1);
+            ivp_le_write_u32(w, bp->v2);
+            ivp_le_write_u32(w, bp->v3);
+            ivp_le_write_u32(w, bp->tri_a);
+            ivp_le_write_u32(w, bp->tri_b);
+            ivp_le_write_f32(w, bp->rest_angle);
+            ivp_le_write_f32(w, bp->edge_len);
+        }
+        soft_write_color_table_le(w, &m->bend_colors);
+    }
+
+    if (m->edge_count > 0u) {
+        for (uint32_t i = 0u; i < m->edge_count * 2u; ++i) ivp_le_write_u32(w, m->edge_indices[i]);
+        for (uint32_t i = 0u; i < m->edge_count; ++i) ivp_le_write_f32(w, m->edge_rest_len[i]);
+        for (uint32_t i = 0u; i < m->edge_count * 4u; ++i) ivp_le_write_f32(w, m->edge_rest_q[i]);
+        soft_write_color_table_le(w, &m->edge_colors);
+    }
+
+    if (m->rod_bend_count > 0u) {
+        for (uint32_t i = 0u; i < m->rod_bend_count; ++i) {
+            const ivp_soft_rod_bend_t *rb = &m->rod_bends[i];
+            ivp_le_write_u32(w, rb->seg0);
+            ivp_le_write_u32(w, rb->seg1);
+            for (int k = 0; k < 4; ++k) ivp_le_write_f32(w, rb->rest_darboux[k]);
+            ivp_le_write_f32(w, rb->mean_len);
+        }
+        soft_write_color_table_le(w, &m->rod_bend_colors);
+    }
+
+    if (m->embedded_vertex_count > 0u) {
+        for (uint32_t i = 0u; i < m->embedded_vertex_count; ++i) {
+            ivp_le_write_u32(w, m->embedded_tet[i]);
+        }
+        for (uint32_t i = 0u; i < m->embedded_vertex_count * 4u; ++i) {
+            ivp_le_write_f32(w, m->embedded_bary[i]);
+        }
+    }
+    if (m->embedded_tri_count > 0u && m->embedded_tris && m->embedded_tri_tets) {
+        for (uint32_t i = 0u; i < m->embedded_tri_count * 3u; ++i) {
+            ivp_le_write_u32(w, m->embedded_tris[i]);
+        }
+        for (uint32_t i = 0u; i < m->embedded_tri_count * 3u; ++i) {
+            ivp_le_write_u32(w, m->embedded_tri_tets[i]);
+        }
+    }
+    return !w->failed;
+}
+
+ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
+{
+    if (!r) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return NULL;
+    }
+
+    const uint32_t kind_u = ivp_le_read_u32(r);
+    const uint32_t opt_flags = ivp_le_read_u32(r);
+    const uint32_t nc = ivp_le_read_u32(r);
+    const uint32_t max_cap = ivp_le_read_u32(r);
+    const uint32_t tc = ivp_le_read_u32(r);
+    const uint32_t trc = ivp_le_read_u32(r);
+    const uint32_t bc = ivp_le_read_u32(r);
+    const uint32_t ec = ivp_le_read_u32(r);
+    const uint32_t rbc = ivp_le_read_u32(r);
+    const uint32_t evc = ivp_le_read_u32(r);
+    const uint32_t etc = ivp_le_read_u32(r);
+
+    if (r->failed || kind_u > (uint32_t)IVP_SOFTBODY_COSSERAT_ROD ||
+        (opt_flags & ~SOFT_OPT_ALL) != 0u ||
+        nc < 2u || nc > SOFT_SER_MAX_ELEMS ||
+        max_cap < nc || (max_cap & 7u) != 0u || max_cap > SOFT_SER_MAX_ELEMS * 2u ||
+        tc > SOFT_SER_MAX_ELEMS || trc > SOFT_SER_MAX_ELEMS ||
+        bc > SOFT_SER_MAX_ELEMS || ec > SOFT_SER_MAX_ELEMS ||
+        rbc > SOFT_SER_MAX_ELEMS || evc > SOFT_SER_MAX_ELEMS ||
+        etc > SOFT_SER_MAX_ELEMS) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return NULL;
+    }
+
+    /* Enforce exact per-kind structural and opt_flags invariants before any allocation. */
+    const ivp_softbody_kind_t kind = (ivp_softbody_kind_t)kind_u;
+    if (kind == IVP_SOFTBODY_TET_VOLUME) {
+        uint32_t req = SOFT_OPT_TET_NEIGHBORS;
+        if (trc > 0u) req |= SOFT_OPT_TRI_OWNER_TET;
+        if (etc > 0u) {
+            if (evc == 0u) {
+                ivp_result_set(result, IVP_ERR_INVALID_ARG);
+                return NULL;
+            }
+            req |= SOFT_OPT_EMBEDDED_TRIS;
+        }
+        const uint32_t forbidden = SOFT_OPT_TRI_REST_AREA | SOFT_OPT_TRI_REST_INV |
+                                   SOFT_OPT_TRI_REST_EDGE_LEN |
+                                   (etc == 0u ? SOFT_OPT_EMBEDDED_TRIS : 0u) |
+                                   (trc == 0u ? SOFT_OPT_TRI_OWNER_TET : 0u);
+        if (tc == 0u || bc != 0u || ec != 0u || rbc != 0u ||
+            (opt_flags & req) != req || (opt_flags & forbidden) != 0u) {
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+    } else if (kind == IVP_SOFTBODY_CLOTH_SHELL) {
+        const uint32_t req = SOFT_OPT_TRI_REST_AREA | SOFT_OPT_TRI_REST_INV |
+                             SOFT_OPT_TRI_REST_EDGE_LEN;
+        if (trc == 0u || tc != 0u || ec != 0u || rbc != 0u || evc != 0u || etc != 0u ||
+            opt_flags != req) {
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+    } else { /* IVP_SOFTBODY_COSSERAT_ROD */
+        if (ec == 0u || tc != 0u || trc != 0u || bc != 0u || evc != 0u || etc != 0u ||
+            opt_flags != 0u) {
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+    }
+
+    /* Pre-validate overflow-checked minimum remaining payload bytes BEFORE allocating. */
+    size_t min_bytes = 0u;
+    bool len_ok = soft_add_section_bytes(&min_bytes, nc, 29u, 0u);
+    if (len_ok && tc > 0u) {
+        const size_t per_tet = 56u + ((opt_flags & SOFT_OPT_TET_NEIGHBORS) ? 16u : 0u);
+        /* Color table for tets is mandatory: 8-byte header + tc order + >=2 offsets */
+        len_ok = soft_add_section_bytes(&min_bytes, tc, per_tet + 4u, 16u);
+    }
+    if (len_ok && trc > 0u) {
+        size_t per_tri = 12u;
+        if (opt_flags & SOFT_OPT_TRI_OWNER_TET) per_tri += 4u;
+        if (opt_flags & SOFT_OPT_TRI_REST_AREA) per_tri += 4u;
+        if (opt_flags & SOFT_OPT_TRI_REST_INV) per_tri += 16u;
+        if (opt_flags & SOFT_OPT_TRI_REST_EDGE_LEN) per_tri += 12u;
+        if (kind == IVP_SOFTBODY_CLOTH_SHELL) {
+            len_ok = soft_add_section_bytes(&min_bytes, trc, per_tri + 4u, 16u);
+        } else {
+            len_ok = soft_add_section_bytes(&min_bytes, trc, per_tri, 8u);
+        }
+    }
+    if (len_ok && bc > 0u) {
+        len_ok = soft_add_section_bytes(&min_bytes, bc, 32u + 4u, 16u);
+    }
+    if (len_ok && ec > 0u) {
+        len_ok = soft_add_section_bytes(&min_bytes, ec, 28u + 4u, 16u);
+    }
+    if (len_ok && rbc > 0u) {
+        len_ok = soft_add_section_bytes(&min_bytes, rbc, 28u + 4u, 16u);
+    }
+    if (len_ok && evc > 0u) {
+        len_ok = soft_add_section_bytes(&min_bytes, evc, 20u, 0u);
+    }
+    if (len_ok && etc > 0u) {
+        len_ok = soft_add_section_bytes(&min_bytes, etc, 24u, 0u);
+    }
+    if (!len_ok || min_bytes > ivp_le_reader_remaining(r)) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return NULL;
+    }
+
+    const ivp_allocator_t *alloc = ivp_default_allocator();
+    ivp_soft_mesh_t *m = (ivp_soft_mesh_t *)soft_aligned64_alloc(sizeof(*m));
+    if (!m) {
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    atomic_init(&m->refcount, 1u);
+    m->kind = kind;
+    m->node_count = nc;
+    m->max_node_capacity = max_cap;
+    m->tet_count = tc;
+    m->tri_count = trc;
+    m->bend_count = bc;
+    m->edge_count = ec;
+    m->rod_bend_count = rbc;
+    m->embedded_vertex_count = evc;
+    m->embedded_tri_count = etc;
+
+    size_t total_bytes = sizeof(*m);
+
+    m->rest_pos_x = (ivp_real_t *)ivp_alloc(alloc, (size_t)nc * sizeof(ivp_real_t));
+    m->rest_pos_y = (ivp_real_t *)ivp_alloc(alloc, (size_t)nc * sizeof(ivp_real_t));
+    m->rest_pos_z = (ivp_real_t *)ivp_alloc(alloc, (size_t)nc * sizeof(ivp_real_t));
+    m->rest_pinned = (uint8_t *)ivp_alloc(alloc, (size_t)nc * sizeof(uint8_t));
+    m->unit_mass = (float *)ivp_alloc(alloc, (size_t)nc * sizeof(float));
+    if (!m->rest_pos_x || !m->rest_pos_y || !m->rest_pos_z || !m->rest_pinned || !m->unit_mass) {
+        soft_mesh_destroy_now(m);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    total_bytes += (size_t)nc * (3u * sizeof(ivp_real_t) + sizeof(uint8_t) + sizeof(float));
+
+    for (uint32_t i = 0u; i < nc; ++i) {
+        const double x = ivp_le_read_f64(r);
+        const double y = ivp_le_read_f64(r);
+        const double z = ivp_le_read_f64(r);
+        const uint8_t pin = ivp_le_read_u8(r);
+        const float um = ivp_le_read_f32(r);
+        if (r->failed || !ivp_is_finite_double(x) || !ivp_is_finite_double(y) ||
+            !ivp_is_finite_double(z) || !ivp_is_finite_float(um) || um < 0.0f) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+        m->rest_pos_x[i] = (ivp_real_t)x;
+        m->rest_pos_y[i] = (ivp_real_t)y;
+        m->rest_pos_z[i] = (ivp_real_t)z;
+        m->rest_pinned[i] = pin ? 1u : 0u;
+        m->unit_mass[i] = um;
+    }
+
+    if (tc > 0u) {
+        m->tet_indices = (uint32_t *)ivp_alloc(alloc, (size_t)tc * 4u * sizeof(uint32_t));
+        m->tet_dm_inv = (float *)ivp_alloc(alloc, (size_t)tc * 9u * sizeof(float));
+        m->tet_rest_vol = (float *)ivp_alloc(alloc, (size_t)tc * sizeof(float));
+        m->tet_neighbors = (int32_t *)ivp_alloc(alloc, (size_t)tc * 4u * sizeof(int32_t));
+        if (!m->tet_indices || !m->tet_dm_inv || !m->tet_rest_vol || !m->tet_neighbors) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        total_bytes += (size_t)tc * (4u * sizeof(uint32_t) + 10u * sizeof(float) + 4u * sizeof(int32_t));
+
+        for (uint32_t i = 0u; i < tc * 4u; ++i) {
+            m->tet_indices[i] = ivp_le_read_u32(r);
+            if (m->tet_indices[i] >= nc) r->failed = true;
+        }
+        for (uint32_t i = 0u; i < tc * 9u; ++i) {
+            m->tet_dm_inv[i] = ivp_le_read_f32(r);
+            if (!ivp_is_finite_float(m->tet_dm_inv[i])) r->failed = true;
+        }
+        for (uint32_t i = 0u; i < tc; ++i) {
+            m->tet_rest_vol[i] = ivp_le_read_f32(r);
+            if (!ivp_is_finite_float(m->tet_rest_vol[i]) || m->tet_rest_vol[i] < 0.0f) {
+                r->failed = true;
+            }
+        }
+        for (uint32_t i = 0u; i < tc * 4u; ++i) {
+            const int32_t nb = ivp_le_read_i32(r);
+            if (nb < -1 || (nb >= 0 && (uint32_t)nb >= tc)) r->failed = true;
+            m->tet_neighbors[i] = nb;
+        }
+        if (r->failed || !soft_read_color_table_le(r, alloc, tc, true, &m->tet_colors, &total_bytes)) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+    }
+
+    if (trc > 0u) {
+        m->tri_indices = (uint32_t *)ivp_alloc(alloc, (size_t)trc * 3u * sizeof(uint32_t));
+        if (opt_flags & SOFT_OPT_TRI_OWNER_TET) {
+            m->tri_owner_tet = (uint32_t *)ivp_alloc(alloc, (size_t)trc * sizeof(uint32_t));
+        }
+        if (opt_flags & SOFT_OPT_TRI_REST_AREA) {
+            m->tri_rest_area = (float *)ivp_alloc(alloc, (size_t)trc * sizeof(float));
+        }
+        if (opt_flags & SOFT_OPT_TRI_REST_INV) {
+            m->tri_rest_inv = (float *)ivp_alloc(alloc, (size_t)trc * 4u * sizeof(float));
+        }
+        if (opt_flags & SOFT_OPT_TRI_REST_EDGE_LEN) {
+            m->tri_rest_edge_len = (float *)ivp_alloc(alloc, (size_t)trc * 3u * sizeof(float));
+        }
+        if (!m->tri_indices ||
+            ((opt_flags & SOFT_OPT_TRI_OWNER_TET) != 0u && !m->tri_owner_tet) ||
+            ((opt_flags & SOFT_OPT_TRI_REST_AREA) != 0u && !m->tri_rest_area) ||
+            ((opt_flags & SOFT_OPT_TRI_REST_INV) != 0u && !m->tri_rest_inv) ||
+            ((opt_flags & SOFT_OPT_TRI_REST_EDGE_LEN) != 0u && !m->tri_rest_edge_len)) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        total_bytes += (size_t)trc * 3u * sizeof(uint32_t);
+        if (m->tri_owner_tet) total_bytes += (size_t)trc * sizeof(uint32_t);
+        if (m->tri_rest_area) total_bytes += (size_t)trc * sizeof(float);
+        if (m->tri_rest_inv) total_bytes += (size_t)trc * 4u * sizeof(float);
+        if (m->tri_rest_edge_len) total_bytes += (size_t)trc * 3u * sizeof(float);
+
+        for (uint32_t i = 0u; i < trc * 3u; ++i) {
+            m->tri_indices[i] = ivp_le_read_u32(r);
+            if (m->tri_indices[i] >= nc) r->failed = true;
+        }
+        if (m->tri_owner_tet) {
+            for (uint32_t i = 0u; i < trc; ++i) {
+                m->tri_owner_tet[i] = ivp_le_read_u32(r);
+                if (tc == 0u || m->tri_owner_tet[i] >= tc) r->failed = true;
+            }
+        }
+        if (m->tri_rest_area) {
+            for (uint32_t i = 0u; i < trc; ++i) {
+                m->tri_rest_area[i] = ivp_le_read_f32(r);
+                if (!ivp_is_finite_float(m->tri_rest_area[i]) || m->tri_rest_area[i] < 0.0f) {
+                    r->failed = true;
+                }
+            }
+        }
+        if (m->tri_rest_inv) {
+            for (uint32_t i = 0u; i < trc * 4u; ++i) {
+                m->tri_rest_inv[i] = ivp_le_read_f32(r);
+                if (!ivp_is_finite_float(m->tri_rest_inv[i])) r->failed = true;
+            }
+        }
+        if (m->tri_rest_edge_len) {
+            for (uint32_t i = 0u; i < trc * 3u; ++i) {
+                m->tri_rest_edge_len[i] = ivp_le_read_f32(r);
+                if (!ivp_is_finite_float(m->tri_rest_edge_len[i]) || m->tri_rest_edge_len[i] < 0.0f) {
+                    r->failed = true;
+                }
+            }
+        }
+        const bool need_tri_colors = (kind == IVP_SOFTBODY_CLOTH_SHELL);
+        if (r->failed || !soft_read_color_table_le(r, alloc, trc, need_tri_colors,
+                                                   &m->tri_colors, &total_bytes)) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+    }
+
+    if (bc > 0u) {
+        m->bends = (ivp_soft_bend_pair_t *)ivp_alloc(alloc, (size_t)bc * sizeof(ivp_soft_bend_pair_t));
+        if (!m->bends) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        total_bytes += (size_t)bc * sizeof(ivp_soft_bend_pair_t);
+        for (uint32_t i = 0u; i < bc; ++i) {
+            ivp_soft_bend_pair_t *bp = &m->bends[i];
+            bp->v0 = ivp_le_read_u32(r);
+            bp->v1 = ivp_le_read_u32(r);
+            bp->v2 = ivp_le_read_u32(r);
+            bp->v3 = ivp_le_read_u32(r);
+            bp->tri_a = ivp_le_read_u32(r);
+            bp->tri_b = ivp_le_read_u32(r);
+            bp->rest_angle = ivp_le_read_f32(r);
+            bp->edge_len = ivp_le_read_f32(r);
+            if (bp->v0 >= nc || bp->v1 >= nc || bp->v2 >= nc || bp->v3 >= nc ||
+                bp->tri_a >= trc || bp->tri_b >= trc ||
+                !ivp_is_finite_float(bp->rest_angle) || !ivp_is_finite_float(bp->edge_len)) {
+                r->failed = true;
+            }
+        }
+        if (r->failed || !soft_read_color_table_le(r, alloc, bc, true,
+                                                   &m->bend_colors, &total_bytes)) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+    }
+
+    if (ec > 0u) {
+        m->edge_indices = (uint32_t *)ivp_alloc(alloc, (size_t)ec * 2u * sizeof(uint32_t));
+        m->edge_rest_len = (float *)ivp_alloc(alloc, (size_t)ec * sizeof(float));
+        m->edge_rest_q = (float *)ivp_alloc(alloc, (size_t)ec * 4u * sizeof(float));
+        if (!m->edge_indices || !m->edge_rest_len || !m->edge_rest_q) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        total_bytes += (size_t)ec * (2u * sizeof(uint32_t) + 5u * sizeof(float));
+        for (uint32_t i = 0u; i < ec * 2u; ++i) {
+            m->edge_indices[i] = ivp_le_read_u32(r);
+            if (m->edge_indices[i] >= nc) r->failed = true;
+        }
+        for (uint32_t i = 0u; i < ec; ++i) {
+            m->edge_rest_len[i] = ivp_le_read_f32(r);
+            if (!ivp_is_finite_float(m->edge_rest_len[i]) || m->edge_rest_len[i] < 0.0f) {
+                r->failed = true;
+            }
+        }
+        for (uint32_t i = 0u; i < ec * 4u; ++i) {
+            m->edge_rest_q[i] = ivp_le_read_f32(r);
+            if (!ivp_is_finite_float(m->edge_rest_q[i])) r->failed = true;
+        }
+        if (r->failed || !soft_read_color_table_le(r, alloc, ec, true,
+                                                   &m->edge_colors, &total_bytes)) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+    }
+
+    if (rbc > 0u) {
+        m->rod_bends = (ivp_soft_rod_bend_t *)ivp_alloc(alloc, (size_t)rbc * sizeof(ivp_soft_rod_bend_t));
+        if (!m->rod_bends) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        total_bytes += (size_t)rbc * sizeof(ivp_soft_rod_bend_t);
+        for (uint32_t i = 0u; i < rbc; ++i) {
+            ivp_soft_rod_bend_t *rb = &m->rod_bends[i];
+            rb->seg0 = ivp_le_read_u32(r);
+            rb->seg1 = ivp_le_read_u32(r);
+            for (int k = 0; k < 4; ++k) {
+                rb->rest_darboux[k] = ivp_le_read_f32(r);
+                if (!ivp_is_finite_float(rb->rest_darboux[k])) r->failed = true;
+            }
+            rb->mean_len = ivp_le_read_f32(r);
+            if (rb->seg0 >= ec || rb->seg1 >= ec ||
+                !ivp_is_finite_float(rb->mean_len) || rb->mean_len < 0.0f) {
+                r->failed = true;
+            }
+        }
+        if (r->failed || !soft_read_color_table_le(r, alloc, rbc, true,
+                                                   &m->rod_bend_colors, &total_bytes)) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+    }
+
+    if (evc > 0u) {
+        m->embedded_tet = (uint32_t *)ivp_alloc(alloc, (size_t)evc * sizeof(uint32_t));
+        m->embedded_bary = (float *)ivp_alloc(alloc, (size_t)evc * 4u * sizeof(float));
+        if (!m->embedded_tet || !m->embedded_bary) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        total_bytes += (size_t)evc * (sizeof(uint32_t) + 4u * sizeof(float));
+        for (uint32_t i = 0u; i < evc; ++i) {
+            m->embedded_tet[i] = ivp_le_read_u32(r);
+            if (m->embedded_tet[i] >= tc) r->failed = true;
+        }
+        for (uint32_t i = 0u; i < evc * 4u; ++i) {
+            m->embedded_bary[i] = ivp_le_read_f32(r);
+            if (!ivp_is_finite_float(m->embedded_bary[i])) r->failed = true;
+        }
+    }
+
+    if (etc > 0u) {
+        m->embedded_tris = (uint32_t *)ivp_alloc(alloc, (size_t)etc * 3u * sizeof(uint32_t));
+        m->embedded_tri_tets = (uint32_t *)ivp_alloc(alloc, (size_t)etc * 3u * sizeof(uint32_t));
+        if (!m->embedded_tris || !m->embedded_tri_tets) {
+            soft_mesh_destroy_now(m);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        total_bytes += (size_t)etc * 6u * sizeof(uint32_t);
+        for (uint32_t i = 0u; i < etc * 3u; ++i) {
+            m->embedded_tris[i] = ivp_le_read_u32(r);
+            if (m->embedded_tris[i] >= evc) r->failed = true;
+        }
+        for (uint32_t i = 0u; i < etc * 3u; ++i) {
+            m->embedded_tri_tets[i] = ivp_le_read_u32(r);
+            if (m->embedded_tri_tets[i] >= tc) r->failed = true;
+        }
+    }
+
+    if (r->failed || r->pos != r->len) {
+        soft_mesh_destroy_now(m);
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return NULL;
+    }
+
+    m->total_bytes = total_bytes;
+    ivp_result_set(result, IVP_OK);
+    return m;
+}

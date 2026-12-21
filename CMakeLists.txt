@@ -384,6 +384,10 @@ if (IVP_ENABLE_SOFTBODY)
     )
 endif ()
 
+set(IVP_SERIALIZE_SOURCES
+        src/serialize/ivp_serialize.c
+)
+
 # ── Third-party: external Qhull dependency and private adapter seam ───────
 include(cmake/IVPQhull.cmake)
 ivp_add_qhull_backend()
@@ -401,6 +405,7 @@ add_library(ivp STATIC
         ${IVP_EVENT_SOURCES}
         ${IVP_SOLVER_SOURCES}
         ${IVP_SOFTBODY_SOURCES}
+        ${IVP_SERIALIZE_SOURCES}
         ${IVP_UTILITY_SOURCES}
         ${IVP_DIAGNOSTICS_SOURCES}
 )

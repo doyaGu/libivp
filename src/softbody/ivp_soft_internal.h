@@ -12,6 +12,7 @@
 #include <ivp/dynamics/ivp_object.h>
 
 #include "base/ivp_arena_internal.h"
+#include "base/ivp_le_stream.h"
 #include "base/ivp_simd_internal.h"
 #include "dynamics/ivp_sim_internal.h"
 #include "dynamics/ivp_world_arena.h"
@@ -649,5 +650,11 @@ static inline void ivp_soft_world_point_to_object_space(
         *out_os = p_cs;
     }
 }
+
+/* Canonical little-endian .ivpasset payload codec owned by ivp_soft_mesh.c. */
+bool             ivp_soft_mesh_write_le(const ivp_soft_mesh_t *mesh,
+                                        ivp_le_writer_t *w);
+ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r,
+                                       ivp_result_t *result);
 
 #endif /* IVP_SOFT_INTERNAL_H */
