@@ -41,6 +41,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef IVP_ENABLE_SOFTBODY
+#define IVP_ENABLE_SOFTBODY 1
+#endif
+#if IVP_ENABLE_SOFTBODY
+#include <ivp/softbody/ivp_softbody.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -67,6 +74,18 @@ typedef struct ivp_liquid_h {
     uint32_t slot;
     uint32_t gen;
 } ivp_liquid_h_t;
+
+#if IVP_ENABLE_SOFTBODY
+typedef struct ivp_soft_h {
+    uint32_t slot;
+    uint32_t gen;
+} ivp_soft_h_t;
+
+typedef struct ivp_soft_anchor_h {
+    uint32_t slot;
+    uint32_t gen;
+} ivp_soft_anchor_h_t;
+#endif
 
 static inline ivp_body_h_t ivp_body_invalid(void)
 {
@@ -121,6 +140,44 @@ static inline bool ivp_liquid_h_eq(ivp_liquid_h_t a, ivp_liquid_h_t b)
 {
     return a.slot == b.slot && a.gen == b.gen;
 }
+
+#if IVP_ENABLE_SOFTBODY
+static inline ivp_soft_h_t ivp_soft_invalid(void)
+{
+    ivp_soft_h_t h;
+    h.slot = UINT32_MAX;
+    h.gen = 0u;
+    return h;
+}
+
+static inline bool ivp_soft_h_is_valid(ivp_soft_h_t h)
+{
+    return h.slot != UINT32_MAX && h.gen != 0u;
+}
+
+static inline bool ivp_soft_h_eq(ivp_soft_h_t a, ivp_soft_h_t b)
+{
+    return a.slot == b.slot && a.gen == b.gen;
+}
+
+static inline ivp_soft_anchor_h_t ivp_soft_anchor_invalid(void)
+{
+    ivp_soft_anchor_h_t h;
+    h.slot = UINT32_MAX;
+    h.gen = 0u;
+    return h;
+}
+
+static inline bool ivp_soft_anchor_h_is_valid(ivp_soft_anchor_h_t h)
+{
+    return h.slot != UINT32_MAX && h.gen != 0u;
+}
+
+static inline bool ivp_soft_anchor_h_eq(ivp_soft_anchor_h_t a, ivp_soft_anchor_h_t b)
+{
+    return a.slot == b.slot && a.gen == b.gen;
+}
+#endif
 
 /* ── Immutable refcounted shapes (shared across threads & snapshots) ────── */
 
@@ -487,14 +544,19 @@ ivp_result_t   ivp_world_liquid_remove_body(ivp_world_t *world,
 #define IVP_WORLD_EVENT_FLAG_LISTEN_B 0x02u /* body_b had listen_collisions enabled */
 
 typedef enum ivp_world_event_kind {
-    IVP_WORLD_EVENT_NONE             = 0,
-    IVP_WORLD_EVENT_COLLISION        = 1,
-    IVP_WORLD_EVENT_FRICTION_CREATED = 2,
-    IVP_WORLD_EVENT_FRICTION_DELETED = 3,
-    IVP_WORLD_EVENT_BODY_AWAKE       = 4,
-    IVP_WORLD_EVENT_BODY_ASLEEP      = 5,
-    IVP_WORLD_EVENT_BODY_DELETED     = 6,
-    IVP_WORLD_EVENT_JOINT_BROKEN     = 7
+    IVP_WORLD_EVENT_NONE               = 0,
+    IVP_WORLD_EVENT_COLLISION          = 1,
+    IVP_WORLD_EVENT_FRICTION_CREATED   = 2,
+    IVP_WORLD_EVENT_FRICTION_DELETED   = 3,
+    IVP_WORLD_EVENT_BODY_AWAKE         = 4,
+    IVP_WORLD_EVENT_BODY_ASLEEP        = 5,
+    IVP_WORLD_EVENT_BODY_DELETED       = 6,
+    IVP_WORLD_EVENT_JOINT_BROKEN       = 7
+#if IVP_ENABLE_SOFTBODY
+    ,
+    IVP_WORLD_EVENT_SOFT_TORN          = 8,
+    IVP_WORLD_EVENT_SOFT_ANCHOR_BROKEN = 9
+#endif
 } ivp_world_event_kind_t;
 
 typedef struct ivp_world_event {
@@ -502,9 +564,22 @@ typedef struct ivp_world_event {
     uint32_t               flags;             /* IVP_WORLD_EVENT_FLAG_* */
     uint64_t               sequence;
     ivp_time_t             time;
+#if IVP_ENABLE_SOFTBODY
+    union {
+        ivp_body_h_t       body_a;
+        ivp_soft_h_t       soft;
+    };
+    ivp_body_h_t           body_b;
+    union {
+        ivp_joint_h_t       joint;
+        ivp_soft_anchor_h_t soft_anchor;
+    };
+    uint32_t               soft_element_index; /* torn tet/tri/edge or anchor node index */
+#else
     ivp_body_h_t           body_a;
     ivp_body_h_t           body_b;
     ivp_joint_h_t          joint;
+#endif
     uint64_t               client_id_a;
     uint64_t               client_id_b;
     ivp_vec3r_t            contact_point_ws;
@@ -599,6 +674,75 @@ ivp_world_snapshot_t *ivp_world_snapshot_retain(ivp_world_snapshot_t *snap);
 void                  ivp_world_snapshot_release(ivp_world_snapshot_t *snap);
 void                  ivp_world_snapshot_get_stats(const ivp_world_snapshot_t *snap,
                                                    ivp_world_snapshot_stats_t *out);
+
+#if IVP_ENABLE_SOFTBODY
+/* ── Zero-raw-pointer Soft Bodies (CoW snapshot compatible) ─────────────── */
+
+typedef struct ivp_world_soft_desc {
+    uint64_t            client_id;
+    ivp_soft_mesh_t    *mesh;             /* required (retained by world & snapshots) */
+    ivp_transform_r_t   world_from_mesh;
+    ivp_soft_material_t material;
+    int                 collision_group;
+    uint32_t            layer_mask;
+    int                 substeps_per_psi;
+    bool                self_collision;
+    bool                two_way_rigid;
+    bool                listen_events;    /* emit SOFT_TORN / SOFT_ANCHOR_BROKEN events */
+} ivp_world_soft_desc_t;
+
+void                ivp_world_soft_desc_init(ivp_world_soft_desc_t *desc);
+ivp_soft_h_t        ivp_world_create_softbody(ivp_world_t *world,
+                                              const ivp_world_soft_desc_t *desc,
+                                              ivp_result_t *result);
+ivp_result_t        ivp_world_destroy_softbody(ivp_world_t *world,
+                                               ivp_soft_h_t soft);
+bool                ivp_world_softbody_is_alive(const ivp_world_t *world,
+                                                ivp_soft_h_t soft);
+size_t              ivp_world_softbody_count(const ivp_world_t *world);
+
+ivp_soft_anchor_h_t ivp_world_attach_soft_node(ivp_world_t *world,
+                                               ivp_soft_h_t soft,
+                                               uint32_t node_index,
+                                               ivp_body_h_t rigid_body,
+                                               const ivp_vec3r_t *anchor_ws,
+                                               ivp_real_t compliance,
+                                               ivp_real_t break_force,
+                                               ivp_result_t *result);
+ivp_result_t        ivp_world_detach_soft_anchor(ivp_world_t *world,
+                                                 ivp_soft_anchor_h_t anchor);
+bool                ivp_world_soft_anchor_is_alive(const ivp_world_t *world,
+                                                   ivp_soft_anchor_h_t anchor);
+
+ivp_result_t        ivp_world_softbody_set_wind(ivp_world_t *world,
+                                                ivp_soft_h_t soft,
+                                                const ivp_vec3r_t *wind_velocity_ws,
+                                                ivp_real_t drag_coeff,
+                                                ivp_real_t lift_coeff);
+void                ivp_world_softbody_apply_explosion(ivp_world_t *world,
+                                                       const ivp_vec3r_t *center_ws,
+                                                       ivp_real_t radius,
+                                                       ivp_real_t peak_pressure_pa);
+ivp_result_t        ivp_world_softbody_add_node_impulse(ivp_world_t *world,
+                                                        ivp_soft_h_t soft,
+                                                        uint32_t node_index,
+                                                        const ivp_vec3r_t *impulse_ws);
+ivp_result_t        ivp_world_softbody_get_stats(const ivp_world_t *world,
+                                                 ivp_soft_h_t soft,
+                                                 ivp_softbody_stats_t *out_stats);
+ivp_result_t        ivp_world_softbody_get_render_view_at(ivp_world_t *world,
+                                                          ivp_soft_h_t soft,
+                                                          ivp_time_t at_time,
+                                                          ivp_softbody_render_view_t *out_view);
+bool                ivp_world_softbody_raycast_at(ivp_world_t *world,
+                                                  ivp_time_t at_time,
+                                                  const ivp_vec3r_t *start_ws,
+                                                  const ivp_vec3r_t *dir_unit_ws,
+                                                  ivp_real_t max_length,
+                                                  uint32_t layer_mask,
+                                                  ivp_soft_h_t *out_soft,
+                                                  ivp_soft_ray_hit_t *out_hit);
+#endif
 
 #ifdef __cplusplus
 }

@@ -21,6 +21,9 @@
 #include "base/ivp_arena_internal.h"
 #include "dynamics/ivp_env_pipeline.h"
 #include "dynamics/ivp_world_arena.h"
+#if IVP_ENABLE_SOFTBODY
+#include "softbody/ivp_soft_internal.h"
+#endif
 
 #include <math.h>
 #include <stdalign.h>
@@ -247,6 +250,27 @@ typedef struct world_liquid_slot {
     uint32_t               next_free;
 } world_liquid_slot_t;
 
+#if IVP_ENABLE_SOFTBODY
+typedef struct world_soft_slot {
+    ivp_softbody_handle_t env_handle;
+    ivp_soft_mesh_t      *mesh;
+    uint32_t              gen;
+    uint32_t              next_free;
+    uint8_t               alive;
+    uint8_t               listen_events;
+} world_soft_slot_t;
+
+typedef struct world_soft_anchor_slot {
+    ivp_soft_anchor_handle_t env_handle;
+    uint32_t                 soft_slot;
+    uint32_t                 soft_gen;
+    ivp_body_h_t             rigid_body;
+    uint32_t                 gen;
+    uint32_t                 next_free;
+    uint8_t                  alive;
+} world_soft_anchor_slot_t;
+#endif
+
 /* Always allocated at offset ivp_world_arena_header_size() inside arena. */
 typedef struct world_state {
     ivp_environment_t        *env;
@@ -283,6 +307,17 @@ typedef struct world_state {
 
     ivp_listener_object_t     object_listener;
     ivp_collision_listener_t  collision_listener;
+#if IVP_ENABLE_SOFTBODY
+    world_soft_slot_t        *softs;
+    uint64_t                 *soft_client_ids;
+    uint32_t                  soft_cap;
+    uint32_t                  soft_count;
+    uint32_t                  soft_free_head;
+    world_soft_anchor_slot_t *soft_anchors;
+    uint32_t                  soft_anchor_cap;
+    uint32_t                  soft_anchor_count;
+    uint32_t                  soft_anchor_free_head;
+#endif
 } world_state_t;
 
 /* ── Host-side world shell & immutable snapshot ─────────────────────────── */
@@ -292,6 +327,11 @@ struct ivp_world_snapshot {
     ivp_world_image_t  image;
     ivp_shape_t      **shapes;
     size_t             shape_count;
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_mesh_t  **soft_meshes;
+    size_t             soft_mesh_count;
+    size_t             no_reloc_span_count;
+#endif
     uint64_t           psi_count;
     ivp_time_t         time;
 };
@@ -303,6 +343,13 @@ struct ivp_world {
     ivp_shape_t         **retained_shapes;
     size_t                retained_count;
     size_t                retained_cap;
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_mesh_t     **retained_soft_meshes;
+    size_t                retained_soft_mesh_count;
+    size_t                retained_soft_mesh_cap;
+    ivp_no_reloc_span_t  *no_reloc_scratch;
+    size_t                no_reloc_scratch_cap;
+#endif
 };
 
 static inline world_state_t *world_state_of(const ivp_world_t *world)
@@ -627,6 +674,20 @@ static void world_on_object_deleted(ivp_listener_object_t *self, ivp_event_objec
     }
 
     world_body_slot_t *bs = &ws->bodies[slot];
+#if IVP_ENABLE_SOFTBODY
+    for (uint32_t a = 0u; a < ws->soft_anchor_cap; ++a) {
+        if (ws->soft_anchors[a].alive &&
+            ivp_body_h_eq(ws->soft_anchors[a].rigid_body, dying)) {
+            ws->soft_anchors[a].alive = 0u;
+            ws->soft_anchors[a].rigid_body = ivp_body_invalid();
+            ws->soft_anchors[a].gen++;
+            if (ws->soft_anchors[a].gen == 0u) ws->soft_anchors[a].gen = 1u;
+            ws->soft_anchors[a].next_free = ws->soft_anchor_free_head;
+            ws->soft_anchor_free_head = a;
+            if (ws->soft_anchor_count > 0u) ws->soft_anchor_count--;
+        }
+    }
+#endif
     bs->alive = 0u;
     bs->awake = 0u;
     bs->prev_awake = UINT32_MAX;
@@ -933,6 +994,10 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
     ws->awake_count = 0u;
     ws->joint_free_head = UINT32_MAX;
     ws->liquid_free_head = UINT32_MAX;
+#if IVP_ENABLE_SOFTBODY
+    ws->soft_free_head = UINT32_MAX;
+    ws->soft_anchor_free_head = UINT32_MAX;
+#endif
 
     uint32_t init_bodies = cfg.initial_body_capacity ? cfg.initial_body_capacity : 64u;
     uint32_t init_joints = cfg.initial_joint_capacity ? cfg.initial_joint_capacity : 32u;
@@ -1027,6 +1092,19 @@ void ivp_world_destroy(ivp_world_t *world)
         ivp_free(host, world->retained_shapes,
                  world->retained_cap * sizeof(*world->retained_shapes));
     }
+#if IVP_ENABLE_SOFTBODY
+    if (world->retained_soft_meshes) {
+        for (size_t i = 0; i < world->retained_soft_mesh_count; ++i) {
+            ivp_soft_mesh_release(world->retained_soft_meshes[i]);
+        }
+        ivp_free(host, world->retained_soft_meshes,
+                 world->retained_soft_mesh_cap * sizeof(*world->retained_soft_meshes));
+    }
+    if (world->no_reloc_scratch) {
+        ivp_free(host, world->no_reloc_scratch,
+                 world->no_reloc_scratch_cap * sizeof(*world->no_reloc_scratch));
+    }
+#endif
     ivp_world_arena_destroy(world->arena);
     ivp_free(host, world, sizeof(*world));
 }
@@ -1225,6 +1303,20 @@ uint64_t ivp_world_state_hash(const ivp_world_t *world)
         h = world_fnv_float(h, w.k[1]);
         h = world_fnv_float(h, w.k[2]);
     }
+#if IVP_ENABLE_SOFTBODY
+    /* Only fold soft bodies when live so pure rigid worlds match bit-for-bit! */
+    if (ws->soft_count > 0u) {
+        h = world_fnv_bytes(h, &ws->soft_count, sizeof(ws->soft_count));
+        for (uint32_t i = 0u; i < ws->soft_cap; ++i) {
+            const world_soft_slot_t *ss = &ws->softs[i];
+            if (!ss->alive) continue;
+            h = world_fnv_bytes(h, &i, sizeof(i));
+            h = world_fnv_bytes(h, &ss->gen, sizeof(ss->gen));
+            h = world_fnv_bytes(h, &ws->soft_client_ids[i], sizeof(uint64_t));
+            h = ivp_soft_system_hash_body(ws->env, ss->env_handle, h);
+        }
+    }
+#endif
     return h;
 }
 
@@ -2531,26 +2623,176 @@ static void world_clear_idle_arena(ivp_arena_t *arena)
     }
 }
 
-static size_t world_collect_no_reloc_spans(const ivp_world_t *world,
-                                           const world_state_t *ws,
-                                           ivp_no_reloc_span_t spans[2])
+typedef struct world_no_reloc_list {
+    ivp_no_reloc_span_t  inline_spans[64];
+    ivp_no_reloc_span_t *spans;
+    size_t               count;
+    size_t               cap;
+} world_no_reloc_list_t;
+
+static void world_no_reloc_init(world_no_reloc_list_t *list)
+{
+    list->spans = list->inline_spans;
+    list->count = 0u;
+    list->cap = 64u;
+}
+
+static void world_no_reloc_destroy(world_no_reloc_list_t *list)
+{
+    if (list->spans && list->spans != list->inline_spans) {
+        ivp_free(ivp_default_allocator(), list->spans,
+                 list->cap * sizeof(ivp_no_reloc_span_t));
+    }
+    list->spans = list->inline_spans;
+    list->count = 0u;
+    list->cap = 64u;
+}
+
+static bool world_no_reloc_reserve(world_no_reloc_list_t *list, size_t needed, bool allow_alloc)
+{
+    if (needed <= list->cap) return true;
+    if (!allow_alloc) return false;
+    size_t new_cap = list->cap ? list->cap : 64u;
+    while (new_cap < needed) new_cap *= 2u;
+    const ivp_allocator_t *host = ivp_default_allocator();
+    ivp_no_reloc_span_t *arr = (ivp_no_reloc_span_t *)ivp_alloc(
+        host, new_cap * sizeof(ivp_no_reloc_span_t));
+    if (!arr) return false;
+    if (list->count > 0u) {
+        memcpy(arr, list->spans, list->count * sizeof(ivp_no_reloc_span_t));
+    }
+    if (list->spans && list->spans != list->inline_spans) {
+        ivp_free(host, list->spans, list->cap * sizeof(ivp_no_reloc_span_t));
+    }
+    list->spans = arr;
+    list->cap = new_cap;
+    return true;
+}
+
+static bool world_no_reloc_push(world_no_reloc_list_t *list, size_t start, size_t end, bool allow_alloc)
+{
+    if (end <= start) return true;
+    if (!world_no_reloc_reserve(list, list->count + 1u, allow_alloc)) return false;
+    list->spans[list->count].start = start;
+    list->spans[list->count].end = end;
+    list->count++;
+    return true;
+}
+
+static void world_no_reloc_sort(ivp_no_reloc_span_t *spans, size_t count)
+{
+    for (size_t i = 1u; i < count; ++i) {
+        ivp_no_reloc_span_t key = spans[i];
+        size_t j = i;
+        while (j > 0u && spans[j - 1u].start > key.start) {
+            spans[j] = spans[j - 1u];
+            j--;
+        }
+        spans[j] = key;
+    }
+}
+
+static bool world_collect_no_reloc_spans(const ivp_world_t *world,
+                                         const world_state_t *ws,
+                                         world_no_reloc_list_t *list,
+                                         bool allow_alloc)
 {
     const uintptr_t base_u = (uintptr_t)ivp_world_arena_base(world->arena);
-    size_t span_count = 0u;
+    const size_t used = ivp_world_arena_used(world->arena);
     if (ws->body_client_ids && ws->body_cap > 0u) {
         size_t start = (size_t)((uintptr_t)ws->body_client_ids - base_u);
-        spans[span_count].start = start;
-        spans[span_count].end = start + (size_t)ws->body_cap * sizeof(uint64_t);
-        span_count++;
+        if (!world_no_reloc_push(list, start, start + (size_t)ws->body_cap * sizeof(uint64_t), allow_alloc)) {
+            return false;
+        }
     }
     if (ws->events && ws->event_cap > 0u) {
         size_t start = (size_t)((uintptr_t)ws->events - base_u);
-        spans[span_count].start = start;
-        spans[span_count].end = start + (size_t)ws->event_cap * sizeof(ivp_world_event_t);
-        span_count++;
+        if (!world_no_reloc_push(list, start, start + (size_t)ws->event_cap * sizeof(ivp_world_event_t), allow_alloc)) {
+            return false;
+        }
     }
-    return span_count;
+#if IVP_ENABLE_SOFTBODY
+    if (ws->soft_client_ids && ws->soft_cap > 0u) {
+        size_t start = (size_t)((uintptr_t)ws->soft_client_ids - base_u);
+        if (!world_no_reloc_push(list, start, start + (size_t)ws->soft_cap * sizeof(uint64_t), allow_alloc)) {
+            return false;
+        }
+    }
+    if (ws->env && ws->env->pl && ws->env->pl->soft_system) {
+        size_t needed = ivp_soft_system_collect_no_reloc_spans(
+            ws->env, base_u, used, NULL, 0u);
+        if (needed > 0u) {
+            if (!world_no_reloc_reserve(list, list->count + needed, allow_alloc)) {
+                return false;
+            }
+            size_t added = ivp_soft_system_collect_no_reloc_spans(
+                ws->env, base_u, used, list->spans + list->count, list->cap - list->count);
+            list->count += added;
+        }
+    }
+#else
+    (void)used;
+#endif
+    world_no_reloc_sort(list->spans, list->count);
+    return true;
 }
+
+#if IVP_ENABLE_SOFTBODY
+static bool world_reserve_no_reloc_scratch(ivp_world_t *world, size_t needed)
+{
+    if (needed <= 64u || needed <= world->no_reloc_scratch_cap) return true;
+    size_t new_cap = world->no_reloc_scratch_cap ? world->no_reloc_scratch_cap : 128u;
+    while (new_cap < needed) new_cap *= 2u;
+    const ivp_allocator_t *host = ivp_default_allocator();
+    ivp_no_reloc_span_t *arr = (ivp_no_reloc_span_t *)ivp_realloc(
+        host, world->no_reloc_scratch,
+        world->no_reloc_scratch_cap * sizeof(*arr),
+        new_cap * sizeof(*arr));
+    if (!arr) return false;
+    world->no_reloc_scratch = arr;
+    world->no_reloc_scratch_cap = new_cap;
+    return true;
+}
+#endif
+
+#if IVP_ENABLE_SOFTBODY
+static bool world_pin_soft_mesh(ivp_world_t *world, ivp_soft_mesh_t *mesh)
+{
+    if (!mesh) return true;
+    for (size_t i = 0; i < world->retained_soft_mesh_count; ++i) {
+        if (world->retained_soft_meshes[i] == mesh) return true;
+    }
+    if (world->retained_soft_mesh_count == world->retained_soft_mesh_cap) {
+        size_t new_cap = world->retained_soft_mesh_cap ? world->retained_soft_mesh_cap * 2u : 8u;
+        const ivp_allocator_t *host = ivp_default_allocator();
+        ivp_soft_mesh_t **arr = (ivp_soft_mesh_t **)ivp_realloc(
+            host, world->retained_soft_meshes,
+            world->retained_soft_mesh_cap * sizeof(*arr),
+            new_cap * sizeof(*arr));
+        if (!arr) return false;
+        world->retained_soft_meshes = arr;
+        world->retained_soft_mesh_cap = new_cap;
+    }
+    world->retained_soft_meshes[world->retained_soft_mesh_count++] = ivp_soft_mesh_retain(mesh);
+    return true;
+}
+
+static bool world_reserve_soft_meshes(ivp_world_t *world, size_t needed)
+{
+    if (needed <= world->retained_soft_mesh_cap) return true;
+    size_t new_cap = world->retained_soft_mesh_cap ? world->retained_soft_mesh_cap : 8u;
+    while (new_cap < needed) new_cap *= 2u;
+    const ivp_allocator_t *host = ivp_default_allocator();
+    ivp_soft_mesh_t **arr = (ivp_soft_mesh_t **)ivp_realloc(
+        host, world->retained_soft_meshes,
+        world->retained_soft_mesh_cap * sizeof(*arr),
+        new_cap * sizeof(*arr));
+    if (!arr) return false;
+    world->retained_soft_meshes = arr;
+    world->retained_soft_mesh_cap = new_cap;
+    return true;
+}
+#endif
 
 ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
                                                     const ivp_world_snapshot_t *parent,
@@ -2565,6 +2807,9 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
     if (ws->clear_scratch_arenas && ws->env && ws->env->pl) {
         world_clear_idle_arena(&ws->env->pl->sim_unit_mem);
         world_clear_idle_arena(&ws->env->pl->short_term_mem);
+#if IVP_ENABLE_SOFTBODY
+        ivp_soft_system_clear_idle_arenas(ws->env);
+#endif
     }
 
     ivp_world_snapshot_t *snap =
@@ -2618,8 +2863,54 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
         ivp_free(host, tmp, (size_t)ws->body_count * sizeof(*tmp));
     }
 
-    ivp_no_reloc_span_t spans[2];
-    size_t span_count = world_collect_no_reloc_spans(world, ws, spans);
+#if IVP_ENABLE_SOFTBODY
+    if (ws->soft_count > 0u) {
+        ivp_soft_mesh_t **tmp = (ivp_soft_mesh_t **)ivp_alloc(
+            host, (size_t)ws->soft_count * sizeof(*tmp));
+        if (!tmp) {
+            ivp_world_snapshot_release(snap);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        size_t unique_meshes = 0u;
+        for (uint32_t i = 0u; i < ws->soft_cap; ++i) {
+            ivp_soft_mesh_t *m = ws->softs[i].alive ? ws->softs[i].mesh : NULL;
+            if (!m) continue;
+            bool seen = false;
+            for (size_t k = 0u; k < unique_meshes; ++k) {
+                if (tmp[k] == m) { seen = true; break; }
+            }
+            if (!seen) tmp[unique_meshes++] = m;
+        }
+        if (unique_meshes > 0u) {
+            snap->soft_meshes = (ivp_soft_mesh_t **)ivp_alloc(
+                host, unique_meshes * sizeof(*snap->soft_meshes));
+            if (!snap->soft_meshes) {
+                ivp_free(host, tmp, (size_t)ws->soft_count * sizeof(*tmp));
+                ivp_world_snapshot_release(snap);
+                ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+                return NULL;
+            }
+            for (size_t k = 0u; k < unique_meshes; ++k) {
+                snap->soft_meshes[k] = ivp_soft_mesh_retain(tmp[k]);
+            }
+            snap->soft_mesh_count = unique_meshes;
+        }
+        ivp_free(host, tmp, (size_t)ws->soft_count * sizeof(*tmp));
+    }
+#endif
+
+    world_no_reloc_list_t nrl;
+    world_no_reloc_init(&nrl);
+    if (!world_collect_no_reloc_spans(world, ws, &nrl, true)) {
+        world_no_reloc_destroy(&nrl);
+        ivp_world_snapshot_release(snap);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
+#if IVP_ENABLE_SOFTBODY
+    snap->no_reloc_span_count = nrl.count;
+#endif
 
     const ivp_world_image_t *parent_img =
         parent ? &parent->image
@@ -2629,7 +2920,8 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
     const ivp_world_image_t *previous = parent && world->last_snap && parent != world->last_snap
         ? &world->last_snap->image : NULL;
     ivp_result_t cap_res = ivp_world_arena_capture_reusing(
-        world->arena, parent != NULL, parent_img, previous, spans, span_count, &snap->image);
+        world->arena, parent != NULL, parent_img, previous, nrl.spans, nrl.count, &snap->image);
+    world_no_reloc_destroy(&nrl);
     if (cap_res != IVP_OK) {
         ivp_world_snapshot_release(snap);
         ivp_result_set(result, cap_res);
@@ -2679,6 +2971,14 @@ ivp_result_t ivp_world_prepare_restore(ivp_world_t *world,
     if (!world_reserve_shapes(world, snap->shape_count)) {
         return IVP_ERR_OUT_OF_MEMORY;
     }
+#if IVP_ENABLE_SOFTBODY
+    if (!world_reserve_soft_meshes(world, snap->soft_mesh_count)) {
+        return IVP_ERR_OUT_OF_MEMORY;
+    }
+    if (!world_reserve_no_reloc_scratch(world, snap->no_reloc_span_count + 8u)) {
+        return IVP_ERR_OUT_OF_MEMORY;
+    }
+#endif
     world->prepared = ivp_world_snapshot_retain((ivp_world_snapshot_t *)(uintptr_t)snap);
     return IVP_OK;
 }
@@ -2688,9 +2988,19 @@ bool ivp_world_matches_snapshot(const ivp_world_t *world,
 {
     if (!world || !snap) return false;
     const world_state_t *ws = world_state_of(world);
-    ivp_no_reloc_span_t spans[2];
-    size_t span_count = world_collect_no_reloc_spans(world, ws, spans);
-    return ivp_world_arena_matches(world->arena, &snap->image, spans, span_count);
+    world_no_reloc_list_t nrl;
+    world_no_reloc_init(&nrl);
+#if IVP_ENABLE_SOFTBODY
+    if (world->no_reloc_scratch && world->no_reloc_scratch_cap > nrl.cap) {
+        nrl.spans = world->no_reloc_scratch;
+        nrl.cap = world->no_reloc_scratch_cap;
+    }
+#endif
+    /* Allocation-free guarantee (docs/WORLD_API.md): never heap-allocates here. */
+    if (!world_collect_no_reloc_spans(world, ws, &nrl, false)) {
+        return false;
+    }
+    return ivp_world_arena_matches(world->arena, &snap->image, nrl.spans, nrl.count);
 }
 
 ivp_result_t ivp_world_restore(ivp_world_t *world,
@@ -2711,6 +3021,19 @@ ivp_result_t ivp_world_restore(ivp_world_t *world,
         world->retained_shapes[i] = snap->shapes[i];
     }
     world->retained_count = snap->shape_count;
+
+#if IVP_ENABLE_SOFTBODY
+    for (size_t i = 0; i < snap->soft_mesh_count; ++i) {
+        ivp_soft_mesh_retain(snap->soft_meshes[i]);
+    }
+    for (size_t i = 0; i < world->retained_soft_mesh_count; ++i) {
+        ivp_soft_mesh_release(world->retained_soft_meshes[i]);
+    }
+    for (size_t i = 0; i < snap->soft_mesh_count; ++i) {
+        world->retained_soft_meshes[i] = snap->soft_meshes[i];
+    }
+    world->retained_soft_mesh_count = snap->soft_mesh_count;
+#endif
 
     ivp_world_snapshot_t *old_last = world->last_snap;
     world->last_snap = world->prepared;
@@ -2744,6 +3067,15 @@ void ivp_world_snapshot_release(ivp_world_snapshot_t *snap)
             ivp_free(ivp_default_allocator(), snap->shapes,
                      snap->shape_count * sizeof(*snap->shapes));
         }
+#if IVP_ENABLE_SOFTBODY
+        if (snap->soft_meshes) {
+            for (size_t i = 0; i < snap->soft_mesh_count; ++i) {
+                ivp_soft_mesh_release(snap->soft_meshes[i]);
+            }
+            ivp_free(ivp_default_allocator(), snap->soft_meshes,
+                     snap->soft_mesh_count * sizeof(*snap->soft_meshes));
+        }
+#endif
         world_aligned64_free(snap, sizeof(*snap));
     }
 }
@@ -2763,8 +3095,491 @@ void ivp_world_snapshot_get_stats(const ivp_world_snapshot_t *snap,
     out->snapshot_own_bytes = sizeof(struct ivp_world_snapshot) +
                               snap->image.page_count * sizeof(ivp_cow_page_t *) +
                               snap->shape_count * sizeof(ivp_shape_t *) +
+#if IVP_ENABLE_SOFTBODY
+                              snap->soft_mesh_count * sizeof(ivp_soft_mesh_t *) +
+#endif
                               unique_pages * ivp_cow_page_bytes(0u) + snap->image.unique_bytes;
-    out->retained_shapes = snap->shape_count;
+    out->retained_shapes = snap->shape_count
+#if IVP_ENABLE_SOFTBODY
+                           + snap->soft_mesh_count
+#endif
+                           ;
     out->psi_count = snap->psi_count;
     out->time = snap->time;
 }
+
+#if IVP_ENABLE_SOFTBODY
+/* ── Zero-raw-pointer Soft Bodies on ivp_world_t ────────────────────────── */
+
+static void world_free_soft_anchor_slot(world_state_t *ws, uint32_t a)
+{
+    world_soft_anchor_slot_t *as = &ws->soft_anchors[a];
+    as->alive = 0u;
+    as->rigid_body = ivp_body_invalid();
+    as->gen++;
+    if (as->gen == 0u) as->gen = 1u;
+    as->next_free = ws->soft_anchor_free_head;
+    ws->soft_anchor_free_head = a;
+    if (ws->soft_anchor_count > 0u) ws->soft_anchor_count--;
+}
+
+static void world_on_soft_event(ivp_environment_t *env, const ivp_soft_event_t *sev)
+{
+    (void)env;
+    ivp_world_t *world = (ivp_world_t *)ivp_world_arena_tls_world();
+    if (!world || !sev) return;
+    world_state_t *ws = world_state_of(world);
+    if (!ws || !ws->softs) return;
+
+    /* Always recycle broken anchor slots with gen++ even when listen_events is false! */
+    ivp_soft_anchor_h_t broken_anc_h = ivp_soft_anchor_invalid();
+    if (sev->kind == IVP_SOFT_EV_ANCHOR_BROKEN) {
+        for (uint32_t a = 0u; a < ws->soft_anchor_cap; ++a) {
+            if (ws->soft_anchors[a].alive &&
+                ws->soft_anchors[a].env_handle.slot == sev->anchor_handle.slot &&
+                ws->soft_anchors[a].env_handle.generation == sev->anchor_handle.generation) {
+                broken_anc_h.slot = a;
+                broken_anc_h.gen = ws->soft_anchors[a].gen;
+                world_free_soft_anchor_slot(ws, a);
+                break;
+            }
+        }
+    }
+
+    /* Map internal softbody handle to world soft_h_t */
+    uint32_t w_slot = UINT32_MAX;
+    for (uint32_t i = 0u; i < ws->soft_cap; ++i) {
+        if (ws->softs[i].alive &&
+            ws->softs[i].env_handle.slot == sev->soft_handle.slot &&
+            ws->softs[i].env_handle.generation == sev->soft_handle.generation) {
+            w_slot = i;
+            break;
+        }
+    }
+    if (w_slot == UINT32_MAX || !ws->softs[w_slot].listen_events) return;
+
+    ivp_world_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.soft.slot = w_slot;
+    ev.soft.gen = ws->softs[w_slot].gen;
+    ev.body_b = ivp_body_invalid();
+    ev.soft_anchor = broken_anc_h;
+    ev.client_id_a = ws->soft_client_ids[w_slot];
+    ev.flags = IVP_WORLD_EVENT_FLAG_LISTEN_A;
+    ev.soft_element_index = sev->element_index;
+    ev.contact_point_ws = sev->point_ws;
+    ev.contact_normal_ws = sev->normal_ws;
+    ev.speed_or_force = sev->stress_or_force;
+
+    if (sev->kind == IVP_SOFT_EV_TORN) {
+        ev.kind = IVP_WORLD_EVENT_SOFT_TORN;
+        world_push_event(ws, &ev);
+    } else if (sev->kind == IVP_SOFT_EV_ANCHOR_BROKEN) {
+        ev.kind = IVP_WORLD_EVENT_SOFT_ANCHOR_BROKEN;
+        if (sev->rigid_obj) {
+            uint32_t bslot = 0u;
+            if (world_slot_from_obj(ws, sev->rigid_obj, &bslot)) {
+                ev.body_b.slot = bslot;
+                ev.body_b.gen = ws->bodies[bslot].gen;
+                ev.client_id_b = ws->body_client_ids[bslot];
+            }
+        }
+        world_push_event(ws, &ev);
+    }
+}
+
+static bool world_grow_softs(world_state_t *ws, uint32_t new_cap)
+{
+    const ivp_allocator_t *ra = ivp_world_global_allocator();
+    world_soft_slot_t *next_slots = (world_soft_slot_t *)ivp_alloc(
+        ra, (size_t)new_cap * sizeof(*next_slots));
+    if (!next_slots) return false;
+    uint64_t *next_cids = (uint64_t *)ivp_alloc(
+        ra, (size_t)new_cap * sizeof(*next_cids));
+    if (!next_cids) {
+        ivp_free(ra, next_slots, (size_t)new_cap * sizeof(*next_slots));
+        return false;
+    }
+    memset(next_slots, 0, (size_t)new_cap * sizeof(*next_slots));
+    memset(next_cids, 0, (size_t)new_cap * sizeof(*next_cids));
+    if (ws->softs && ws->soft_cap > 0u) {
+        memcpy(next_slots, ws->softs, (size_t)ws->soft_cap * sizeof(*next_slots));
+        memcpy(next_cids, ws->soft_client_ids, (size_t)ws->soft_cap * sizeof(*next_cids));
+        ivp_free(ra, ws->softs, (size_t)ws->soft_cap * sizeof(*ws->softs));
+        ivp_free(ra, ws->soft_client_ids, (size_t)ws->soft_cap * sizeof(*ws->soft_client_ids));
+    }
+    for (uint32_t i = ws->soft_cap; i < new_cap; ++i) {
+        next_slots[i].gen = 1u;
+        next_slots[i].next_free = (i + 1u < new_cap) ? (i + 1u) : ws->soft_free_head;
+    }
+    ws->soft_free_head = ws->soft_cap;
+    ws->softs = next_slots;
+    ws->soft_client_ids = next_cids;
+    ws->soft_cap = new_cap;
+    return true;
+}
+
+static bool world_grow_soft_anchors(world_state_t *ws, uint32_t new_cap)
+{
+    const ivp_allocator_t *ra = ivp_world_global_allocator();
+    world_soft_anchor_slot_t *next_slots = (world_soft_anchor_slot_t *)ivp_alloc(
+        ra, (size_t)new_cap * sizeof(*next_slots));
+    if (!next_slots) return false;
+    memset(next_slots, 0, (size_t)new_cap * sizeof(*next_slots));
+    if (ws->soft_anchors && ws->soft_anchor_cap > 0u) {
+        memcpy(next_slots, ws->soft_anchors, (size_t)ws->soft_anchor_cap * sizeof(*next_slots));
+        ivp_free(ra, ws->soft_anchors, (size_t)ws->soft_anchor_cap * sizeof(*ws->soft_anchors));
+    }
+    for (uint32_t i = ws->soft_anchor_cap; i < new_cap; ++i) {
+        next_slots[i].gen = 1u;
+        next_slots[i].next_free = (i + 1u < new_cap) ? (i + 1u) : ws->soft_anchor_free_head;
+    }
+    ws->soft_anchor_free_head = ws->soft_anchor_cap;
+    ws->soft_anchors = next_slots;
+    ws->soft_anchor_cap = new_cap;
+    return true;
+}
+
+static world_soft_slot_t *world_get_soft_slot(const world_state_t *ws, ivp_soft_h_t h)
+{
+    if (!ws || !ws->softs || !ivp_soft_h_is_valid(h) || h.slot >= ws->soft_cap) return NULL;
+    world_soft_slot_t *s = &ws->softs[h.slot];
+    if (!s->alive || s->gen != h.gen) return NULL;
+    return s;
+}
+
+void ivp_world_soft_desc_init(ivp_world_soft_desc_t *desc)
+{
+    if (!desc) return;
+    memset(desc, 0, sizeof(*desc));
+    ivp_transform_identity(&desc->world_from_mesh);
+    ivp_soft_material_init(&desc->material);
+    desc->layer_mask = 0xFFFFFFFFu;
+    desc->substeps_per_psi = IVP_SOFT_DEFAULT_SUBSTEPS;
+    desc->self_collision = true;
+    desc->two_way_rigid = true;
+    desc->listen_events = true;
+}
+
+ivp_soft_h_t ivp_world_create_softbody(ivp_world_t *world,
+                                       const ivp_world_soft_desc_t *desc,
+                                       ivp_result_t *result)
+{
+    if (!world || !desc || !desc->mesh) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return ivp_soft_invalid();
+    }
+    if (!world_pin_soft_mesh(world, desc->mesh)) {
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return ivp_soft_invalid();
+    }
+
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+
+    if (ws->soft_free_head == UINT32_MAX) {
+        uint32_t next_cap = ws->soft_cap ? ws->soft_cap * 2u : 8u;
+        if (!world_grow_softs(ws, next_cap)) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return ivp_soft_invalid();
+        }
+    }
+
+    ivp_softbody_desc_t sdesc;
+    ivp_softbody_desc_init(&sdesc);
+    sdesc.mesh = desc->mesh;
+    sdesc.world_from_mesh = desc->world_from_mesh;
+    sdesc.material = desc->material;
+    sdesc.collision_group = desc->collision_group;
+    sdesc.layer_mask = desc->layer_mask;
+    sdesc.substeps_per_psi = desc->substeps_per_psi;
+    sdesc.self_collision = desc->self_collision;
+    sdesc.two_way_rigid = desc->two_way_rigid;
+
+    ivp_soft_system_set_external_mesh_pinning(ws->env, true);
+    ivp_softbody_handle_t env_h = ivp_softbody_handle_invalid();
+    ivp_result_t res = ivp_softbody_create(ws->env, &sdesc, &env_h);
+    if (res != IVP_OK) {
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, res);
+        return ivp_soft_invalid();
+    }
+    ivp_soft_system_set_event_sink(ws->env, world_on_soft_event);
+    if (!world_reserve_no_reloc_scratch(world, (size_t)ws->soft_count + 16u)) {
+        (void)ivp_softbody_destroy(ws->env, env_h);
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return ivp_soft_invalid();
+    }
+
+    uint32_t slot = ws->soft_free_head;
+    ws->soft_free_head = ws->softs[slot].next_free;
+    world_soft_slot_t *ss = &ws->softs[slot];
+    ss->env_handle = env_h;
+    ss->mesh = desc->mesh;
+    ss->alive = 1u;
+    ss->listen_events = desc->listen_events ? 1u : 0u;
+    ws->soft_client_ids[slot] = desc->client_id;
+    ws->soft_count++;
+
+    ivp_soft_h_t out;
+    out.slot = slot;
+    out.gen = ss->gen;
+    ivp_world_arena_tls_leave(scope);
+    ivp_result_set(result, IVP_OK);
+    return out;
+}
+
+ivp_result_t ivp_world_destroy_softbody(ivp_world_t *world, ivp_soft_h_t soft)
+{
+    if (!world) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_soft_slot_t *ss = world_get_soft_slot(ws, soft);
+    if (!ss) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_NOT_FOUND;
+    }
+
+    (void)ivp_softbody_destroy(ws->env, ss->env_handle);
+    for (uint32_t a = 0u; a < ws->soft_anchor_cap; ++a) {
+        if (ws->soft_anchors[a].alive &&
+            ws->soft_anchors[a].soft_slot == soft.slot &&
+            ws->soft_anchors[a].soft_gen == soft.gen) {
+            world_free_soft_anchor_slot(ws, a);
+        }
+    }
+
+    ss->alive = 0u;
+    ss->mesh = NULL;
+    ss->gen++;
+    if (ss->gen == 0u) ss->gen = 1u;
+    ss->next_free = ws->soft_free_head;
+    ws->soft_free_head = soft.slot;
+    ws->soft_client_ids[soft.slot] = 0u;
+    if (ws->soft_count > 0u) ws->soft_count--;
+
+    ivp_world_arena_tls_leave(scope);
+    return IVP_OK;
+}
+
+bool ivp_world_softbody_is_alive(const ivp_world_t *world, ivp_soft_h_t soft)
+{
+    if (!world) return false;
+    return world_get_soft_slot(world_state_of(world), soft) != NULL;
+}
+
+size_t ivp_world_softbody_count(const ivp_world_t *world)
+{
+    return world ? (size_t)world_state_of(world)->soft_count : 0u;
+}
+
+ivp_soft_anchor_h_t ivp_world_attach_soft_node(ivp_world_t *world,
+                                               ivp_soft_h_t soft,
+                                               uint32_t node_index,
+                                               ivp_body_h_t rigid_body,
+                                               const ivp_vec3r_t *anchor_ws,
+                                               ivp_real_t compliance,
+                                               ivp_real_t break_force,
+                                               ivp_result_t *result)
+{
+    if (!world) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return ivp_soft_anchor_invalid();
+    }
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_soft_slot_t *ss = world_get_soft_slot(ws, soft);
+    if (!ss) {
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, IVP_NOT_FOUND);
+        return ivp_soft_anchor_invalid();
+    }
+
+    ivp_object_t *rigid_obj = NULL;
+    if (ivp_body_h_is_valid(rigid_body)) {
+        world_body_slot_t *bs = world_get_body_slot(ws, rigid_body);
+        if (!bs) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_NOT_FOUND);
+            return ivp_soft_anchor_invalid();
+        }
+        rigid_obj = bs->obj;
+    }
+
+    if (ws->soft_anchor_free_head == UINT32_MAX) {
+        uint32_t next_cap = ws->soft_anchor_cap ? ws->soft_anchor_cap * 2u : 16u;
+        if (!world_grow_soft_anchors(ws, next_cap)) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return ivp_soft_anchor_invalid();
+        }
+    }
+
+    ivp_soft_anchor_handle_t env_anc = ivp_soft_anchor_handle_invalid();
+    ivp_result_t res = ivp_softbody_attach_node_to_object(
+        ws->env, ss->env_handle, node_index, rigid_obj, anchor_ws,
+        compliance, break_force, &env_anc);
+    if (res != IVP_OK) {
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, res);
+        return ivp_soft_anchor_invalid();
+    }
+
+    uint32_t slot = ws->soft_anchor_free_head;
+    ws->soft_anchor_free_head = ws->soft_anchors[slot].next_free;
+    world_soft_anchor_slot_t *as = &ws->soft_anchors[slot];
+    as->env_handle = env_anc;
+    as->soft_slot = soft.slot;
+    as->soft_gen = soft.gen;
+    as->rigid_body = rigid_body;
+    as->alive = 1u;
+    ws->soft_anchor_count++;
+
+    ivp_soft_anchor_h_t out;
+    out.slot = slot;
+    out.gen = as->gen;
+    ivp_world_arena_tls_leave(scope);
+    ivp_result_set(result, IVP_OK);
+    return out;
+}
+
+ivp_result_t ivp_world_detach_soft_anchor(ivp_world_t *world,
+                                          ivp_soft_anchor_h_t anchor)
+{
+    if (!world) return IVP_ERR_INVALID_ARG;
+    if (!ivp_soft_anchor_h_is_valid(anchor)) return IVP_NOT_FOUND;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    if (!ws->soft_anchors || anchor.slot >= ws->soft_anchor_cap) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_NOT_FOUND;
+    }
+    world_soft_anchor_slot_t *as = &ws->soft_anchors[anchor.slot];
+    if (!as->alive || as->gen != anchor.gen) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_NOT_FOUND;
+    }
+    (void)ivp_softbody_detach_anchor(ws->env, as->env_handle);
+    world_free_soft_anchor_slot(ws, anchor.slot);
+    ivp_world_arena_tls_leave(scope);
+    return IVP_OK;
+}
+
+bool ivp_world_soft_anchor_is_alive(const ivp_world_t *world,
+                                    ivp_soft_anchor_h_t anchor)
+{
+    if (!world || !ivp_soft_anchor_h_is_valid(anchor)) return false;
+    const world_state_t *ws = world_state_of(world);
+    if (!ws->soft_anchors || anchor.slot >= ws->soft_anchor_cap) return false;
+    const world_soft_anchor_slot_t *as = &ws->soft_anchors[anchor.slot];
+    if (!as->alive || as->gen != anchor.gen) return false;
+    return ivp_softbody_anchor_is_alive(ws->env, as->env_handle);
+}
+
+ivp_result_t ivp_world_softbody_set_wind(ivp_world_t *world,
+                                         ivp_soft_h_t soft,
+                                         const ivp_vec3r_t *wind_velocity_ws,
+                                         ivp_real_t drag_coeff,
+                                         ivp_real_t lift_coeff)
+{
+    if (!world || !wind_velocity_ws) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_soft_slot_t *ss = world_get_soft_slot(ws, soft);
+    ivp_result_t res = ss ? ivp_softbody_set_wind(ws->env, ss->env_handle,
+                                                  wind_velocity_ws, drag_coeff, lift_coeff)
+                          : IVP_NOT_FOUND;
+    ivp_world_arena_tls_leave(scope);
+    return res;
+}
+
+void ivp_world_softbody_apply_explosion(ivp_world_t *world,
+                                        const ivp_vec3r_t *center_ws,
+                                        ivp_real_t radius,
+                                        ivp_real_t peak_pressure_pa)
+{
+    if (!world) return;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    ivp_softbody_apply_explosion(world_state_of(world)->env, center_ws, radius, peak_pressure_pa);
+    ivp_world_arena_tls_leave(scope);
+}
+
+ivp_result_t ivp_world_softbody_add_node_impulse(ivp_world_t *world,
+                                                 ivp_soft_h_t soft,
+                                                 uint32_t node_index,
+                                                 const ivp_vec3r_t *impulse_ws)
+{
+    if (!world || !impulse_ws) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_soft_slot_t *ss = world_get_soft_slot(ws, soft);
+    ivp_result_t res = ss ? ivp_softbody_add_node_impulse(ws->env, ss->env_handle,
+                                                          node_index, impulse_ws)
+                          : IVP_NOT_FOUND;
+    ivp_world_arena_tls_leave(scope);
+    return res;
+}
+
+ivp_result_t ivp_world_softbody_get_stats(const ivp_world_t *world,
+                                          ivp_soft_h_t soft,
+                                          ivp_softbody_stats_t *out_stats)
+{
+    if (!world || !out_stats) return IVP_ERR_INVALID_ARG;
+    const world_state_t *ws = world_state_of(world);
+    const world_soft_slot_t *ss = world_get_soft_slot(ws, soft);
+    if (!ss) return IVP_NOT_FOUND;
+    return ivp_softbody_get_stats(ws->env, ss->env_handle, out_stats);
+}
+
+ivp_result_t ivp_world_softbody_get_render_view_at(ivp_world_t *world,
+                                                   ivp_soft_h_t soft,
+                                                   ivp_time_t at_time,
+                                                   ivp_softbody_render_view_t *out_view)
+{
+    if (!world || !out_view) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_soft_slot_t *ss = world_get_soft_slot(ws, soft);
+    ivp_result_t res = ss ? ivp_softbody_get_render_view_at(ws->env, ss->env_handle,
+                                                            at_time, out_view)
+                          : IVP_NOT_FOUND;
+    ivp_world_arena_tls_leave(scope);
+    return res;
+}
+
+bool ivp_world_softbody_raycast_at(ivp_world_t *world,
+                                   ivp_time_t at_time,
+                                   const ivp_vec3r_t *start_ws,
+                                   const ivp_vec3r_t *dir_unit_ws,
+                                   ivp_real_t max_length,
+                                   uint32_t layer_mask,
+                                   ivp_soft_h_t *out_soft,
+                                   ivp_soft_ray_hit_t *out_hit)
+{
+    if (out_soft) *out_soft = ivp_soft_invalid();
+    if (!world) return false;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    ivp_soft_ray_hit_t hit;
+    bool ok = ivp_softbody_raycast_at(ws->env, at_time, start_ws, dir_unit_ws,
+                                      max_length, layer_mask, &hit);
+    if (ok) {
+        if (out_hit) *out_hit = hit;
+        if (out_soft) {
+            for (uint32_t i = 0u; i < ws->soft_cap; ++i) {
+                if (ws->softs[i].alive &&
+                    ws->softs[i].env_handle.slot == hit.handle.slot &&
+                    ws->softs[i].env_handle.generation == hit.handle.generation) {
+                    out_soft->slot = i;
+                    out_soft->gen = ws->softs[i].gen;
+                    break;
+                }
+            }
+        }
+    }
+    ivp_world_arena_tls_leave(scope);
+    return ok;
+}
+#endif
