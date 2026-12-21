@@ -278,6 +278,7 @@ set(IVP_COLLISION_SOURCES
         src/collision/ivp_range_manager.c
         src/collision/ivp_collision_filter.c
         src/collision/ivp_radar.c
+        src/collision/ivp_spatial_query.c
 )
 
 set(IVP_DYNAMICS_SOURCES

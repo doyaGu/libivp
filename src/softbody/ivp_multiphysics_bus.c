@@ -18,6 +18,7 @@
  *      friction cones.
  */
 #include "softbody/ivp_soft_internal.h"
+#include "collision/ivp_spatial_query_internal.h"
 #include "dynamics/ivp_env_pipeline.h"
 #include "solver/ivp_friction_internal.h"
 #include <ivp/geometry/ivp_compact_ledge_geom.h>
@@ -1049,6 +1050,40 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
     mp_object_transform(obj, proxy, true, prev_rot, prev_pos);
     const mp_contact_frame_t cf = { obj, proxy, rot, pos, prev_rot, prev_pos, inv_h };
 
+    /* Exact analytic Capsule / rounded-Cylinder narrowphase for softbody nodes */
+    float ar_f = 0.0f, ahh_f = 0.0f, acr_f = 0.0f;
+    const ivp_analytic_primitive_t akind = ivp_surman_get_analytic(obj->surman, &ar_f, &ahh_f, &acr_f);
+    if (akind == IVP_ANALYTIC_CAPSULE || akind == IVP_ANALYTIC_CYLINDER) {
+        const double extra_base = (akind == IVP_ANALYTIC_CAPSULE) ? (double)ar_f : (double)acr_f;
+        const double extra_user = (double)obj->extra_radius > extra_base
+                                      ? ((double)obj->extra_radius - extra_base)
+                                      : 0.0;
+        const double r_outer = (double)ar_f + extra_user;
+        const double hh_outer = (double)ahh_f + (akind == IVP_ANALYTIC_CYLINDER ? extra_user : 0.0);
+        const double cr_outer = (akind == IVP_ANALYTIC_CYLINDER) ? ((double)acr_f + extra_user) : 0.0;
+        const double thick = (double)sb->material.thickness;
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+            const double p_ws[3] = {
+                (double)sb->nodes.pos_x[i],
+                (double)sb->nodes.pos_y[i],
+                (double)sb->nodes.pos_z[i]
+            };
+            double p_os[3];
+            mp_ws_to_os(rot, pos, p_ws, p_os);
+            double n_os[3], surf_os[3], pen = 0.0;
+            if (ivp_sq_analytic_point_contact_os(akind, r_outer, hh_outer, cr_outer,
+                                                 p_os, thick, surf_os, n_os, &pen) &&
+                pen > 0.0) {
+                double n_ws[3], surf_ws[3];
+                mp_mat3_mul_vec(rot, n_os, n_ws);
+                mp_os_to_ws(rot, pos, surf_os, surf_ws);
+                mp_resolve_node_contact(env, sb, i, &cf, surf_ws, n_ws, pen);
+                if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+            }
+        }
+        return;
+    }
+
     /* Query candidate terminal ledges via ledgetree */
     const double sb_center_ws[3] = {
         0.5 * ((double)sb->fat_aabb_min.k[0] + (double)sb->fat_aabb_max.k[0]),
@@ -1060,14 +1095,14 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
         0.5 * ((double)sb->fat_aabb_max.k[1] - (double)sb->fat_aabb_min.k[1]),
         0.5 * ((double)sb->fat_aabb_max.k[2] - (double)sb->fat_aabb_min.k[2])
     };
-    const double query_radius = sqrt(mp_dot3(sb_he, sb_he)) + (double)sb->material.thickness + 0.05;
+    const double query_radius = sqrt(mp_dot3(sb_he, sb_he)) + (double)sb->material.thickness + (double)obj->extra_radius + 0.05;
     double center_os[3];
     mp_ws_to_os(rot, pos, sb_center_ws, center_os);
 
     mp_ledge_list_t ledges;
     mp_collect_terminal_ledges(obj->surman, center_os, query_radius, &ledges);
 
-    const double thick = (double)sb->material.thickness;
+    const double thick = (double)sb->material.thickness + (double)obj->extra_radius;
     for (uint32_t li = 0u; li < ledges.count; ++li) {
         const ivp_compact_ledge_t *ledge = ledges.ledges[li];
         mp_convex_plane_t planes[MP_BUS_MAX_LEDGE_FACES];

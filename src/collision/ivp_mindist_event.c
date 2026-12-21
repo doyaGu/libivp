@@ -11,6 +11,7 @@
 #include <math.h>
 #include "collision/ivp_lvec.h"
 #include "collision/ivp_cls_internal.h"
+#include "collision/ivp_spatial_query_internal.h"
 #include "dynamics/ivp_env_internal.h"
 #include "dynamics/ivp_env_hot.h"
 #include "collision/ivp_matrix_cache.h"
@@ -954,10 +955,72 @@ static const mim_fn_t mim_function_table[IVP_ST_MAX_LEGAL][IVP_ST_MAX_LEGAL] = {
     /* BALL     */ { next_event_B_POLY, next_event_B_POLY, next_event_B_POLY, next_event_BB },
 };
 
+typedef struct analytic_s3d {
+    solver3d_t                base;
+    const ivp_object_t       *obj0;
+    const ivp_compact_edge_t *edge0;
+    const ivp_object_t       *obj1;
+    const ivp_compact_edge_t *edge1;
+} analytic_s3d_t;
+
+static D sv_analytic_coll(solver3d_t *s, const ivp_transform_r_t *A, const ivp_transform_r_t *B)
+{
+    const analytic_s3d_t *as = (const analytic_s3d_t *)s;
+    double dist = 0.0, p0[3], p1[3], n[3];
+    if (!ivp_sq_analytic_pair_distance(as->obj0, as->edge0, A,
+                                       as->obj1, as->edge1, B,
+                                       &dist, p0, p1, n)) {
+        return (D)1.0e12;
+    }
+    return (D)dist;
+}
+
+static void next_event_analytic(ivp_mindist_event_solver_t *mim)
+{
+    ivp_mindist_t *md = mim->mindist;
+    ivp_md_synapse_t *syn0 = ivp_mindist_get_sorted_synapse(md, 0);
+    ivp_md_synapse_t *syn1 = ivp_mindist_get_sorted_synapse(md, 1);
+    mim->event_type_out = IVP_COLL_NONE;
+    if (mim->max_coll_speed <= P_DOUBLE_EPS) return;
+
+    ivp_cache_obj_t *c0 = ivp_object_get_cache_object(syn0->l_obj);
+    ivp_cache_obj_t *c1 = ivp_object_get_cache_object(syn1->l_obj);
+    matrix_cache_t mc0, mc1;
+    mc_init(&mc0, c0);
+    mc_init(&mc1, c1);
+
+    analytic_s3d_t as;
+    memset(&as, 0, sizeof(as));
+    s3d_init(&as.base, sv_analytic_coll);
+    s3d_set_max_deviation(&as.base, mim->max_coll_speed);
+    as.obj0 = syn0->l_obj;
+    as.edge0 = syn0->edge;
+    as.obj1 = syn1->l_obj;
+    as.edge1 = syn1->edge;
+
+    const D coll_dist = ivp_mindist_collision_distance(md);
+    const D real_dist = (D)ivp_env_get_mindist_settings(md->env)->real_coll_dist;
+    if (s3d_find_first_t_for_value_coll(&as.base, coll_dist, real_dist,
+                                        mim->t_now, mim->t_max,
+                                        &mc0, &mc1, NULL, &mim->event_time_out)) {
+        mim->event_type_out = IVP_COLL_PP_COLL;
+    }
+
+    ivp_cache_obj_remove_reference(c0);
+    ivp_cache_obj_remove_reference(c1);
+}
+
 void ivp_mindist_event_solver_calc_time_of_next_event(ivp_mindist_event_solver_t *mim)
 {
-    int s0 = (int)ivp_md_synapse_get_status(ivp_mindist_get_sorted_synapse(mim->mindist, 0));
-    int s1 = (int)ivp_md_synapse_get_status(ivp_mindist_get_sorted_synapse(mim->mindist, 1));
+    ivp_md_synapse_t *syn0 = ivp_mindist_get_sorted_synapse(mim->mindist, 0);
+    ivp_md_synapse_t *syn1 = ivp_mindist_get_sorted_synapse(mim->mindist, 1);
+    if (ivp_surman_is_analytic(syn0->l_obj->surman) ||
+        ivp_surman_is_analytic(syn1->l_obj->surman)) {
+        next_event_analytic(mim);
+        return;
+    }
+    int s0 = (int)ivp_md_synapse_get_status(syn0);
+    int s1 = (int)ivp_md_synapse_get_status(syn1);
     IVP_ASSERT(s0 >= IVP_ST_POINT && s0 < IVP_ST_MAX_LEGAL);   /* ivp_mindist_event.cxx:1345 */
     IVP_ASSERT(s1 >= IVP_ST_POINT && s1 < IVP_ST_MAX_LEGAL);
     if (s0 < 0 || s0 >= IVP_ST_MAX_LEGAL || s1 < 0 || s1 >= IVP_ST_MAX_LEGAL) {

@@ -15,6 +15,7 @@
 #include <math.h>
 #include "collision/ivp_lvec.h"
 #include "collision/ivp_mindist_debug.h"
+#include "collision/ivp_spatial_query_internal.h"
 #include "dynamics/ivp_env_internal.h"
 #include "dynamics/ivp_env_hot.h"
 
@@ -1585,10 +1586,83 @@ static const mms_fn_t mms_function_table[IVP_ST_MAX_LEGAL][IVP_ST_MAX_LEGAL] = {
     /* BALL     */ { minimize_B_POLY, minimize_B_POLY, minimize_B_POLY, minimize_BB },
 };
 
+static ivp_mrc_type_t mms_recalc_analytic(mms_t *m)
+{
+    ivp_mindist_t *md = m->mindist;
+    ivp_md_synapse_t *syn0 = ivp_mindist_get_sorted_synapse(md, 0);
+    ivp_md_synapse_t *syn1 = ivp_mindist_get_sorted_synapse(md, 1);
+
+    /* Keep canonical order: BALL always in syn0; otherwise place analytic
+     * primitive in syn0 and general polygon/trimesh partner in syn1. */
+    if (syn0->l_obj->type != IVP_OBJECT_BALL &&
+        !ivp_surman_is_analytic(syn0->l_obj->surman) &&
+        ivp_surman_is_analytic(syn1->l_obj->surman)) {
+        mms_swap_synapses(m);
+        syn0 = ivp_mindist_get_sorted_synapse(md, 0);
+        syn1 = ivp_mindist_get_sorted_synapse(md, 1);
+    }
+
+    ivp_cache_obj_t *c0 = ivp_object_get_cache_object(syn0->l_obj);
+    ivp_cache_obj_t *c1 = ivp_object_get_cache_object(syn1->l_obj);
+
+    double signed_dist = 0.0, p0_ws[3], p1_ws[3], n_1to0_ws[3];
+    const bool ok = ivp_sq_analytic_pair_distance(
+        syn0->l_obj, syn0->edge, &c0->m_world_f_object,
+        syn1->l_obj, syn1->edge, &c1->m_world_f_object,
+        &signed_dist, p0_ws, p1_ws, n_1to0_ws);
+
+    if (ok) {
+        md->len_numerator = (float)signed_dist;
+        lvf_set3(&md->contact_plane,
+                 (float)n_1to0_ws[0], (float)n_1to0_ws[1], (float)n_1to0_ws[2]);
+        set_diff_center(md, c0, c1);
+
+        if (syn0->l_obj->type != IVP_OBJECT_BALL && syn0->edge) {
+            ivp_vec3r_t pw0 = ivp_vec3r((ivp_real_t)p0_ws[0], (ivp_real_t)p0_ws[1], (ivp_real_t)p0_ws[2]);
+            ivp_vec3r_t po0;
+            co_pos_to_object(c0, &pw0, &po0);
+            const double p0_os[3] = { (double)po0.k[0], (double)po0.k[1], (double)po0.k[2] };
+            const ivp_compact_edge_t *e0_new =
+                ivp_sq_find_nearest_ledge_vertex_edge(edge_ledge(syn0->edge), p0_os);
+            if (e0_new) ivp_md_synapse_update(syn0, e0_new, IVP_ST_POINT);
+        }
+
+        if (syn1->l_obj->type != IVP_OBJECT_BALL && syn1->edge) {
+            ivp_vec3r_t pw1 = ivp_vec3r((ivp_real_t)p1_ws[0], (ivp_real_t)p1_ws[1], (ivp_real_t)p1_ws[2]);
+            ivp_vec3r_t po1;
+            co_pos_to_object(c1, &pw1, &po1);
+            const double p1_os[3] = { (double)po1.k[0], (double)po1.k[1], (double)po1.k[2] };
+            if (ivp_surman_is_analytic(syn1->l_obj->surman)) {
+                const ivp_compact_edge_t *e1_new =
+                    ivp_sq_find_nearest_ledge_vertex_edge(edge_ledge(syn1->edge), p1_os);
+                if (e1_new) ivp_md_synapse_update(syn1, e1_new, IVP_ST_POINT);
+            } else {
+                ivp_vec3r_t nw1 = ivp_vec3r((ivp_real_t)n_1to0_ws[0], (ivp_real_t)n_1to0_ws[1], (ivp_real_t)n_1to0_ws[2]);
+                ivp_vec3r_t no1;
+                co_vec_to_object(c1, &nw1, &no1);
+                const double n1_os[3] = { (double)no1.k[0], (double)no1.k[1], (double)no1.k[2] };
+                const ivp_compact_edge_t *e1_new =
+                    ivp_sq_find_nearest_ledge_tri_edge(edge_ledge(syn1->edge), p1_os, n1_os);
+                if (e1_new) ivp_md_synapse_update(syn1, e1_new, IVP_ST_TRIANGLE);
+            }
+        }
+    }
+
+    ivp_cache_obj_remove_reference(c0);
+    ivp_cache_obj_remove_reference(c1);
+    return ok ? IVP_MRC_OK : IVP_MRC_ILLEGAL;
+}
+
 static ivp_mrc_type_t mms_recalc_mindist_sub(mms_t *m)
 {
-    int s0 = (int)ivp_md_synapse_get_status(ivp_mindist_get_sorted_synapse(m->mindist, 0));
-    int s1 = (int)ivp_md_synapse_get_status(ivp_mindist_get_sorted_synapse(m->mindist, 1));
+    ivp_md_synapse_t *syn0 = ivp_mindist_get_sorted_synapse(m->mindist, 0);
+    ivp_md_synapse_t *syn1 = ivp_mindist_get_sorted_synapse(m->mindist, 1);
+    if (ivp_surman_is_analytic(syn0->l_obj->surman) ||
+        ivp_surman_is_analytic(syn1->l_obj->surman)) {
+        return mms_recalc_analytic(m);
+    }
+    int s0 = (int)ivp_md_synapse_get_status(syn0);
+    int s1 = (int)ivp_md_synapse_get_status(syn1);
     IVP_ASSERT(s0 >= IVP_ST_POINT && s0 < IVP_ST_MAX_LEGAL);   /* ivp_mindist_minimize.hxx:146 */
     IVP_ASSERT(s1 >= IVP_ST_POINT && s1 < IVP_ST_MAX_LEGAL);
     if (s0 < 0 || s0 >= IVP_ST_MAX_LEGAL || s1 < 0 || s1 >= IVP_ST_MAX_LEGAL) return IVP_MRC_ILLEGAL;

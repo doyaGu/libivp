@@ -16,9 +16,11 @@
 #include <ivp/diagnostics/ivp_debug_manager.h>
 #include <ivp/diagnostics/ivp_statistic_manager.h>
 #include <ivp/geometry/ivp_compact_edge.h>
+#include <ivp/geometry/ivp_edge_weld.h>
 #include <ivp/geometry/ivp_surman.h>
 #include "collision/ivp_cls_internal.h"
 #include "collision/ivp_recheck_diagnostics.h"
+#include "collision/ivp_spatial_query_internal.h"
 #include "dynamics/ivp_env_internal.h"
 #include "dynamics/ivp_env_hot.h"
 #include "dynamics/ivp_core_hot.h"
@@ -884,6 +886,230 @@ static void p_calc_friction_ss_KK(ivp_contact_pt_t *cp, const ivp_compact_edge_t
     }
 }
 
+/* Clamp ghost internal-edge normals on welded surfaces (zero overhead when
+ * neither object carries an ivp_edge_weld_t).  surf_normal points from obj0
+ * toward obj1: outward(obj0) == +surf_normal, outward(obj1) == -surf_normal. */
+static void cp_apply_edge_weld_for_syn(const ivp_fr_synapse_t *syn,
+                                       const ivp_cache_ledge_point_t *cache,
+                                       const ivp_edge_weld_t *weld,
+                                       float sign_to_outward,
+                                       ivp_impact_solver_lt_t *info)
+{
+    if (!weld || !syn->edge || !cache->clp_cache_object) return;
+    const ivp_transform_r_t *m = &cache->clp_cache_object->m_world_f_object;
+
+    /* Outward contact normal in object space: R^T * (sign * surf_normal) */
+    const double wx = (double)info->surf_normal.k[0] * (double)sign_to_outward;
+    const double wy = (double)info->surf_normal.k[1] * (double)sign_to_outward;
+    const double wz = (double)info->surf_normal.k[2] * (double)sign_to_outward;
+    const float n_os[3] = {
+        (float)(LVM_E(m, 0, 0) * wx + LVM_E(m, 1, 0) * wy + LVM_E(m, 2, 0) * wz),
+        (float)(LVM_E(m, 0, 1) * wx + LVM_E(m, 1, 1) * wy + LVM_E(m, 2, 1) * wz),
+        (float)(LVM_E(m, 0, 2) * wx + LVM_E(m, 1, 2) * wy + LVM_E(m, 2, 2) * wz)
+    };
+
+    float clamped_os[3] = { n_os[0], n_os[1], n_os[2] };
+    bool changed = false;
+    if (syn->status == IVP_ST_EDGE) {
+        changed = ivp_edge_weld_clamp_edge_normal(weld, syn->edge, n_os, clamped_os);
+    } else if (syn->status == IVP_ST_POINT) {
+        changed = ivp_edge_weld_clamp_vertex_normal(weld, syn->edge, n_os, clamped_os);
+    } else if (syn->status == IVP_ST_TRIANGLE) {
+        const double px = (double)info->contact_point_ws.k[0] - (double)m->pos.k[0];
+        const double py = (double)info->contact_point_ws.k[1] - (double)m->pos.k[1];
+        const double pz = (double)info->contact_point_ws.k[2] - (double)m->pos.k[2];
+        const float pt_os[3] = {
+            (float)(LVM_E(m, 0, 0) * px + LVM_E(m, 1, 0) * py + LVM_E(m, 2, 0) * pz),
+            (float)(LVM_E(m, 0, 1) * px + LVM_E(m, 1, 1) * py + LVM_E(m, 2, 1) * pz),
+            (float)(LVM_E(m, 0, 2) * px + LVM_E(m, 1, 2) * py + LVM_E(m, 2, 2) * pz)
+        };
+        changed = ivp_edge_weld_clamp_face_normal(weld, syn->edge, pt_os, n_os, clamped_os);
+    }
+    if (!changed) return;
+
+    /* Transform clamped outward normal back to world space and restore surf_normal sign */
+    const double ox = (double)clamped_os[0];
+    const double oy = (double)clamped_os[1];
+    const double oz = (double)clamped_os[2];
+    const double nwx = (LVM_E(m, 0, 0) * ox + LVM_E(m, 0, 1) * oy + LVM_E(m, 0, 2) * oz) * (double)sign_to_outward;
+    const double nwy = (LVM_E(m, 1, 0) * ox + LVM_E(m, 1, 1) * oy + LVM_E(m, 1, 2) * oz) * (double)sign_to_outward;
+    const double nwz = (LVM_E(m, 2, 0) * ox + LVM_E(m, 2, 1) * oy + LVM_E(m, 2, 2) * oz) * (double)sign_to_outward;
+    lvf_set3(&info->surf_normal, (float)nwx, (float)nwy, (float)nwz);
+    (void)lvf_normize(&info->surf_normal);
+
+    /* Keep span_friction_v[0] strictly orthogonal to the clamped normal */
+    const float proj = (float)lvf_dot(&info->span_friction_v[0], &info->surf_normal);
+    info->span_friction_v[0].k[0] -= proj * info->surf_normal.k[0];
+    info->span_friction_v[0].k[1] -= proj * info->surf_normal.k[1];
+    info->span_friction_v[0].k[2] -= proj * info->surf_normal.k[2];
+    if (lvf_quad_length(&info->span_friction_v[0]) < 1.0e-6f) {
+        ivp_vec3f_t ref;
+        if (info->surf_normal.k[0] * info->surf_normal.k[0] < 0.9f) {
+            lvf_set3(&ref, 1.0f, 0.0f, 0.0f);
+        } else {
+            lvf_set3(&ref, 0.0f, 0.0f, 1.0f);
+        }
+        lvf_cross_and_normize(&info->span_friction_v[0], &info->surf_normal, &ref);
+    }
+}
+
+/* Exact analytic contact point recalculation for Capsule / Cylinder bodies
+ * (zero overhead when neither synapse carries an analytic primitive).
+ * Preserves multi-point support manifolds on upright cylinder endcaps and
+ * horizontal cylinder/capsule barrels while eliminating polygonal facet bounce. */
+static void cp_recalc_analytic(ivp_contact_pt_t *cp,
+                               const ivp_fr_synapse_t *syn0,
+                               const ivp_fr_synapse_t *syn1,
+                               ivp_cache_ledge_point_t *m_cache_0,
+                               ivp_cache_ledge_point_t *m_cache_1,
+                               ivp_impact_solver_lt_t *info)
+{
+    const ivp_transform_r_t *m0 = &m_cache_0->clp_cache_object->m_world_f_object;
+    const ivp_transform_r_t *m1 = &m_cache_1->clp_cache_object->m_world_f_object;
+
+    double signed_dist = 0.0, p0_ws[3], p1_ws[3], n_1to0_ws[3];
+    if (!ivp_sq_analytic_pair_distance(syn0->l_obj, syn0->edge, m0,
+                                       syn1->l_obj, syn1->edge, m1,
+                                       &signed_dist, p0_ws, p1_ws, n_1to0_ws)) {
+        info->friction_is_broken = true;
+        cp->last_gap_len = ivp_env_get_mindist_settings(syn0->l_obj->owner)->keeper_dist;
+        info->contact_point_ws = m0->pos;
+        lvf_set3(&info->surf_normal, 1.0f, 0.0f, 0.0f);
+        lvf_set3(&info->span_friction_v[0], 0.0f, 1.0f, 0.0f);
+        return;
+    }
+
+    /* surf_normal points from obj0 toward obj1 (opposite of n_1to0_ws). */
+    const double n01[3] = { -n_1to0_ws[0], -n_1to0_ws[1], -n_1to0_ws[2] };
+    double contact_ws[3] = { p0_ws[0], p0_ws[1], p0_ws[2] };
+    double gap = signed_dist;
+
+    const float keeper = ivp_env_get_mindist_settings(syn0->l_obj->owner)->keeper_dist;
+    if (gap > (double)keeper * 1.5) {
+        info->friction_is_broken = true;
+    }
+
+    /* Refine contact point on an analytic Capsule/Cylinder syn0 against a flat
+     * or general polygon syn1 so flat endcaps & horizontal barrels keep
+     * multi-point stability with zero 24-gon radial ripple. */
+    float ar_f = 0.0f, ahh_f = 0.0f, acr_f = 0.0f;
+    const ivp_analytic_primitive_t ak0 =
+        ivp_surman_get_analytic(syn0->l_obj->surman, &ar_f, &ahh_f, &acr_f);
+    if (ak0 != IVP_ANALYTIC_NONE && syn0->edge &&
+        syn1->l_obj->type != IVP_OBJECT_BALL &&
+        !ivp_surman_is_analytic(syn1->l_obj->surman)) {
+        const double extra_base = (ak0 == IVP_ANALYTIC_CAPSULE) ? (double)ar_f : (double)acr_f;
+        const double extra_user = (double)syn0->l_obj->extra_radius > extra_base
+                                      ? ((double)syn0->l_obj->extra_radius - extra_base)
+                                      : 0.0;
+        const double R = (double)ar_f + extra_user;
+        const double H = (double)ahh_f + (ak0 == IVP_ANALYTIC_CYLINDER ? extra_user : 0.0);
+        double rc = (ak0 == IVP_ANALYTIC_CYLINDER) ? ((double)acr_f + extra_user) : 0.0;
+        const double min_dim = R < H ? R : H;
+        if (rc > 0.49 * min_dim) rc = 0.49 * min_dim;
+
+        /* Outward normal of syn0 in syn0 object space: R0^T * n01 */
+        const double n0_os[3] = {
+            LVM_E(m0, 0, 0) * n01[0] + LVM_E(m0, 1, 0) * n01[1] + LVM_E(m0, 2, 0) * n01[2],
+            LVM_E(m0, 0, 1) * n01[0] + LVM_E(m0, 1, 1) * n01[1] + LVM_E(m0, 2, 1) * n01[2],
+            LVM_E(m0, 0, 2) * n01[0] + LVM_E(m0, 1, 2) * n01[1] + LVM_E(m0, 2, 2) * n01[2]
+        };
+        const ivp_vec3f_t v_os = clp_f(syn0->edge, m_cache_0);
+        double q0_os[3];
+        bool use_q0 = false;
+
+        if (ak0 == IVP_ANALYTIC_CYLINDER) {
+            const double r_flat = R - rc;
+            const double h_core = H - rc;
+            if (fabs(n0_os[1]) >= 0.90) {
+                /* Upright cylinder standing on flat circular endcap */
+                const double cap_sign = n0_os[1] >= 0.0 ? 1.0 : -1.0;
+                if ((double)v_os.k[1] * cap_sign < 0.0) {
+                    info->friction_is_broken = true;
+                } else {
+                    const double rv = sqrt((double)v_os.k[0] * (double)v_os.k[0] +
+                                           (double)v_os.k[2] * (double)v_os.k[2]);
+                    const double sx = rv > 1.0e-9 ? ((double)v_os.k[0] / rv) : 0.0;
+                    const double sz = rv > 1.0e-9 ? ((double)v_os.k[2] / rv) : 0.0;
+                    q0_os[0] = sx * r_flat;
+                    q0_os[1] = cap_sign * H;
+                    q0_os[2] = sz * r_flat;
+                    use_q0 = true;
+                }
+            } else {
+                /* Rolling or tilted cylinder on curved barrel: snap radial radius to
+                 * exact mathematical R along n0_os (zero 24-gon facet bounce!), and
+                 * break stale rim contacts once the vertex rotates away. */
+                const double rn = sqrt(n0_os[0] * n0_os[0] + n0_os[2] * n0_os[2]);
+                const double rv = sqrt((double)v_os.k[0] * (double)v_os.k[0] +
+                                       (double)v_os.k[2] * (double)v_os.k[2]);
+                if (rn > 1.0e-9 && rv > 1.0e-9) {
+                    const double nrx = n0_os[0] / rn, nrz = n0_os[2] / rn;
+                    const double vrx = (double)v_os.k[0] / rv, vrz = (double)v_os.k[2] / rv;
+                    if (nrx * vrx + nrz * vrz < 0.85) {
+                        info->friction_is_broken = true;
+                    } else if (fabs(n0_os[1]) < 0.15) {
+                        /* Horizontal rolling barrel: keep vertex axial end for lateral stability */
+                        const double y_end = (double)v_os.k[1] >= 0.0 ? h_core : -h_core;
+                        q0_os[0] = r_flat * nrx + rc * n0_os[0];
+                        q0_os[1] = y_end + rc * n0_os[1];
+                        q0_os[2] = r_flat * nrz + rc * n0_os[2];
+                        use_q0 = true;
+                    }
+                }
+            }
+        } else if (ak0 == IVP_ANALYTIC_CAPSULE && fabs(n0_os[1]) < 0.15 && H > 1.0e-4) {
+            /* Horizontal capsule barrel: keep spine endpoint for two-end stability */
+            const double y_end = (double)v_os.k[1] >= 0.0 ? H : -H;
+            q0_os[0] = R * n0_os[0];
+            q0_os[1] = y_end + R * n0_os[1];
+            q0_os[2] = R * n0_os[2];
+            use_q0 = true;
+        }
+
+        if (use_q0) {
+            contact_ws[0] = (double)m0->pos.k[0] +
+                            LVM_E(m0, 0, 0) * q0_os[0] + LVM_E(m0, 0, 1) * q0_os[1] + LVM_E(m0, 0, 2) * q0_os[2];
+            contact_ws[1] = (double)m0->pos.k[1] +
+                            LVM_E(m0, 1, 0) * q0_os[0] + LVM_E(m0, 1, 1) * q0_os[1] + LVM_E(m0, 1, 2) * q0_os[2];
+            contact_ws[2] = (double)m0->pos.k[2] +
+                            LVM_E(m0, 2, 0) * q0_os[0] + LVM_E(m0, 2, 1) * q0_os[1] + LVM_E(m0, 2, 2) * q0_os[2];
+            gap = (p1_ws[0] - contact_ws[0]) * n01[0] +
+                  (p1_ws[1] - contact_ws[1]) * n01[1] +
+                  (p1_ws[2] - contact_ws[2]) * n01[2];
+            if (cp->cp_status == IVP_CPBS_NEEDS_RECHECK && syn1->status == IVP_ST_TRIANGLE && syn1->edge) {
+                ivp_vec3r_t cw = ivp_vec3r((ivp_real_t)contact_ws[0], (ivp_real_t)contact_ws[1], (ivp_real_t)contact_ws[2]);
+                ivp_vec3r_t c_fos;
+                co_pos_to_object(m_cache_1->clp_cache_object, &cw, &c_fos);
+                qr_result_t qr;
+                cls_calc_unscaled_qr_vals_F_space(m_cache_1->compact_ledge, syn1->edge, &c_fos, &qr);
+                if (qr_is_outside(&qr)) {
+                    info->friction_is_broken = true;
+                }
+            }
+        }
+    }
+
+    if (cp->cp_status == IVP_CPBS_NEEDS_RECHECK) {
+        cp->cp_status = IVP_CPBS_NORMAL;
+    }
+
+    info->contact_point_ws = ivp_vec3r((ivp_real_t)contact_ws[0],
+                                       (ivp_real_t)contact_ws[1],
+                                       (ivp_real_t)contact_ws[2]);
+    lvf_set3(&info->surf_normal, (float)n01[0], (float)n01[1], (float)n01[2]);
+    (void)lvf_normize(&info->surf_normal);
+    cp->last_gap_len = (float)gap;
+
+    ivp_vec3f_t ref;
+    if (info->surf_normal.k[0] * info->surf_normal.k[0] < 0.9f) {
+        lvf_set3(&ref, 1.0f, 0.0f, 0.0f);
+    } else {
+        lvf_set3(&ref, 0.0f, 0.0f, 1.0f);
+    }
+    lvf_cross_and_normize(&info->span_friction_v[0], &info->surf_normal, &ref);
+}
+
 /* IVP_Contact_Point::recalc_friction_s_vals */
 void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
 {
@@ -922,46 +1148,59 @@ void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
                                              ivp_env_get_current_time(env));
 #endif
 
-        ivp_vec3r_t point0_position_ws;
-        switch (stat0) {
-        case IVP_ST_BALL:
-        case IVP_ST_POINT:
-            if (stat0 == IVP_ST_BALL) {
-                point0_position_ws = m_cache_0.clp_cache_object->m_world_f_object.pos;
-                cp->cp_status = IVP_CPBS_NEEDS_RECHECK;
-            } else {
-                cls_give_world_coords_AT(e0, &m_cache_0, &point0_position_ws);
-            }
-            switch (stat1) {
-            case IVP_ST_BALL: {
-                ivp_vec3r_t tp2 = m_cache_1.clp_cache_object->m_world_f_object.pos;
-                p_calc_friction_s_PP(cp, &point0_position_ws, &tp2, info);
+        const bool analytic_pair =
+            ivp_surman_is_analytic(syn0->l_obj->surman) ||
+            ivp_surman_is_analytic(syn1->l_obj->surman);
+        if (analytic_pair) {
+            cp_recalc_analytic(cp, syn0, syn1, &m_cache_0, &m_cache_1, info);
+        } else {
+            ivp_vec3r_t point0_position_ws;
+            switch (stat0) {
+            case IVP_ST_BALL:
+            case IVP_ST_POINT:
+                if (stat0 == IVP_ST_BALL) {
+                    point0_position_ws = m_cache_0.clp_cache_object->m_world_f_object.pos;
+                    cp->cp_status = IVP_CPBS_NEEDS_RECHECK;
+                } else {
+                    cls_give_world_coords_AT(e0, &m_cache_0, &point0_position_ws);
+                }
+                switch (stat1) {
+                case IVP_ST_BALL: {
+                    ivp_vec3r_t tp2 = m_cache_1.clp_cache_object->m_world_f_object.pos;
+                    p_calc_friction_s_PP(cp, &point0_position_ws, &tp2, info);
+                    break;
+                }
+                case IVP_ST_POINT: {
+                    ivp_vec3r_t tp2;
+                    cls_give_world_coords_AT(e1, &m_cache_1, &tp2);
+                    p_calc_friction_s_PP(cp, &point0_position_ws, &tp2, info);
+                    break;
+                }
+                case IVP_ST_EDGE:
+                    p_calc_friction_s_PK(cp, &point0_position_ws, e1, &m_cache_1, info);
+                    break;
+                case IVP_ST_TRIANGLE:
+                    p_calc_friction_qr_PF(cp, &point0_position_ws, e1, &m_cache_1, info);
+                    break;
+                default:
+                    IVP_CORE(); /* ivp_mindist_friction.cxx:427, every build */
+                }
                 break;
-            }
-            case IVP_ST_POINT: {
-                ivp_vec3r_t tp2;
-                cls_give_world_coords_AT(e1, &m_cache_1, &tp2);
-                p_calc_friction_s_PP(cp, &point0_position_ws, &tp2, info);
-                break;
-            }
             case IVP_ST_EDGE:
-                p_calc_friction_s_PK(cp, &point0_position_ws, e1, &m_cache_1, info);
-                break;
-            case IVP_ST_TRIANGLE:
-                p_calc_friction_qr_PF(cp, &point0_position_ws, e1, &m_cache_1, info);
+                IVP_ASSERT(stat1 == IVP_ST_EDGE);
+                p_calc_friction_ss_KK(cp, e0, e1, &m_cache_0, &m_cache_1, info);
                 break;
             default:
-                IVP_CORE(); /* ivp_mindist_friction.cxx:427, every build */
+                IVP_CORE(); /* ivp_mindist_friction.cxx:438, every build */
             }
-            break;
-        case IVP_ST_EDGE:
-            IVP_ASSERT(stat1 == IVP_ST_EDGE);
-            p_calc_friction_ss_KK(cp, e0, e1, &m_cache_0, &m_cache_1, info);
-            break;
-        default:
-            IVP_CORE(); /* ivp_mindist_friction.cxx:438, every build */
         }
-        { /* reduce len of friction contact by extra radius */
+        if (!info->friction_is_broken) {
+            const ivp_edge_weld_t *weld0 = ivp_surman_get_edge_weld(syn0->l_obj->surman);
+            const ivp_edge_weld_t *weld1 = ivp_surman_get_edge_weld(syn1->l_obj->surman);
+            if (weld0) cp_apply_edge_weld_for_syn(syn0, &m_cache_0, weld0,  1.0f, info);
+            if (weld1) cp_apply_edge_weld_for_syn(syn1, &m_cache_1, weld1, -1.0f, info);
+        }
+        if (!analytic_pair) { /* reduce len of friction contact by extra radius */
             float first_radius = syn0->l_obj->extra_radius;
             lvp_add_multiple_f(&info->contact_point_ws, &info->surf_normal, (D)first_radius);
             cp->last_gap_len -= first_radius + syn1->l_obj->extra_radius;
