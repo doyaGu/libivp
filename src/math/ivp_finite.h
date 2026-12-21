@@ -12,4 +12,9 @@ static inline bool ivp_is_finite_double(double value)
     return islessequal(fabs(value), DBL_MAX);
 }
 
+static inline bool ivp_is_finite_float(float value)
+{
+    return islessequal(fabsf(value), FLT_MAX);
+}
+
 #endif

@@ -4,8 +4,12 @@
 #include <ivp/base/ivp_allocator.h>
 #include <ivp/geometry/ivp_compact_edge.h>
 #include <ivp/geometry/ivp_compact_ledge.h>
+#include <ivp/geometry/ivp_compact_ledge_geom.h>
 #include <ivp/base/ivp_assert.h>
 #include <ivp/base/ivp_message.h>
+#include "geometry/ivp_compact_surface_internal.h"
+#include "math/ivp_finite.h"
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -181,4 +185,188 @@ bool ivp_compact_surface_byte_swap_all(ivp_compact_surface_t *s, bool data_is_fo
     IVP_IF(1) { ivp_message("Found %d unique points\n", n_unique); }
     if (pts.pts) ivp_free(pts.alloc, pts.pts, (size_t)pts.cap * sizeof(*pts.pts));
     return !pts.fail;
+}
+
+/* ── Canonical little-endian codec & untrusted validator (.ivpasset) ────── */
+
+#define CS_ASSET_MAX_SURFACE_BYTES (16u * 1024u * 1024u)
+
+static bool cs_validate_raw_le_ledge(const uint8_t *raw, size_t surf_bytes, size_t loff)
+{
+    if ((loff & 15u) != 0u ||
+        loff < sizeof(ivp_compact_surface_t) ||
+        !ivp_span_in_bounds(loff, sizeof(ivp_compact_ledge_t), surf_bytes)) {
+        return false;
+    }
+    const int32_t c_point_off = ivp_le_load_i32(raw + loff + offsetof(ivp_compact_ledge_t, c_point_offset));
+    const uint16_t n_tri_u = ivp_le_load_u16(raw + loff + offsetof(ivp_compact_ledge_t, n_triangles));
+    if (n_tri_u == 0u || n_tri_u > (1u << 12)) return false;
+
+    const size_t tris_bytes = (size_t)n_tri_u * sizeof(ivp_compact_triangle_t);
+    size_t ledge_total = 0u;
+    if (ivp_add_overflow_size(sizeof(ivp_compact_ledge_t), tris_bytes, &ledge_total) ||
+        !ivp_span_in_bounds(loff, ledge_total, surf_bytes)) {
+        return false;
+    }
+
+    const int64_t pts_off_s = (int64_t)loff + (int64_t)c_point_off;
+    if (pts_off_s < (int64_t)sizeof(ivp_compact_surface_t) ||
+        pts_off_s >= (int64_t)surf_bytes ||
+        ((size_t)pts_off_s & 15u) != 0u) {
+        return false;
+    }
+    const size_t pts_off = (size_t)pts_off_s;
+    const size_t max_pts = (surf_bytes - pts_off) / sizeof(ivp_compact_poly_point_t);
+
+    const size_t tri_base = loff + sizeof(ivp_compact_ledge_t);
+    for (uint32_t t = 0u; t < (uint32_t)n_tri_u; ++t) {
+        const size_t toff = tri_base + (size_t)t * sizeof(ivp_compact_triangle_t);
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            const size_t eoff = toff + offsetof(ivp_compact_triangle_t, edges) +
+                                (size_t)e * sizeof(ivp_compact_edge_t);
+            const uint32_t packed = ivp_le_load_u32(raw + eoff);
+            const uint32_t pidx = packed & 0xFFFFu;
+            if ((size_t)pidx >= max_pts) return false;
+        }
+    }
+    return true;
+}
+
+static bool cs_validate_raw_le_node(const uint8_t *raw,
+                                    size_t surf_bytes,
+                                    size_t noff,
+                                    int depth,
+                                    int *nodes_left)
+{
+    if (depth > 256 || --(*nodes_left) < 0) return false;
+    if (noff < sizeof(ivp_compact_surface_t) ||
+        !ivp_span_in_bounds(noff, sizeof(ivp_compact_ledgetree_node_t), surf_bytes)) {
+        return false;
+    }
+    const int32_t right_off = ivp_le_load_i32(raw + noff + offsetof(ivp_compact_ledgetree_node_t, offset_right_node));
+    const int32_t ledge_off = ivp_le_load_i32(raw + noff + offsetof(ivp_compact_ledgetree_node_t, offset_compact_ledge));
+
+    if (ledge_off != 0) {
+        const int64_t abs_ledge = (int64_t)noff + (int64_t)ledge_off;
+        if (abs_ledge < (int64_t)sizeof(ivp_compact_surface_t) ||
+            abs_ledge >= (int64_t)surf_bytes) {
+            return false;
+        }
+        if (!cs_validate_raw_le_ledge(raw, surf_bytes, (size_t)abs_ledge)) return false;
+    }
+    if (right_off != 0) {
+        if (right_off <= (int32_t)sizeof(ivp_compact_ledgetree_node_t)) return false;
+        const size_t left_abs = noff + sizeof(ivp_compact_ledgetree_node_t);
+        const int64_t right_abs = (int64_t)noff + (int64_t)right_off;
+        if (right_abs < (int64_t)sizeof(ivp_compact_surface_t) ||
+            right_abs >= (int64_t)surf_bytes) {
+            return false;
+        }
+        if (!cs_validate_raw_le_node(raw, surf_bytes, left_abs, depth + 1, nodes_left)) return false;
+        if (!cs_validate_raw_le_node(raw, surf_bytes, (size_t)right_abs, depth + 1, nodes_left)) return false;
+    } else if (ledge_off == 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool cs_validate_raw_le_before_swap(const uint8_t *raw, size_t surf_bytes)
+{
+    if (!raw || surf_bytes < sizeof(ivp_compact_surface_t) + sizeof(ivp_compact_ledgetree_node_t) ||
+        surf_bytes > CS_ASSET_MAX_SURFACE_BYTES || (surf_bytes & 3u) != 0u) {
+        return false;
+    }
+    const uint32_t size_and_dev = ivp_le_load_u32(raw + offsetof(ivp_compact_surface_t, size_and_deviation));
+    const int32_t declared = ((int32_t)size_and_dev) >> 8;
+    if (declared <= 0 || (size_t)declared != surf_bytes) return false;
+    const int32_t root_off = ivp_le_load_i32(raw + offsetof(ivp_compact_surface_t, offset_ledgetree_root));
+    if (root_off < (int32_t)sizeof(ivp_compact_surface_t) ||
+        !ivp_span_in_bounds((size_t)root_off, sizeof(ivp_compact_ledgetree_node_t), surf_bytes)) {
+        return false;
+    }
+    int nodes_left = (int)(surf_bytes / sizeof(ivp_compact_ledgetree_node_t));
+    return cs_validate_raw_le_node(raw, surf_bytes, (size_t)root_off, 0, &nodes_left);
+}
+
+static bool cs_check_node_extras(const ivp_compact_ledgetree_node_t *n, int depth)
+{
+    if (depth > 256) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!ivp_is_finite_double((double)n->center[i])) return false;
+    }
+    if (!ivp_ledgetree_is_terminal(n)) {
+        const ivp_compact_ledge_t *hull = ivp_ledgetree_get_compact_hull(n);
+        if (hull) {
+            const ivp_compact_ledgetree_node_t *back =
+                (const ivp_compact_ledgetree_node_t *)((const char *)hull + hull->node_or_client);
+            if (back != n) return false;
+        }
+        if (!cs_check_node_extras(ivp_ledgetree_left_son(n), depth + 1)) return false;
+        if (!cs_check_node_extras(ivp_ledgetree_right_son(n), depth + 1)) return false;
+    }
+    return true;
+}
+
+bool ivp_compact_surface_write_le(const ivp_compact_surface_t *surf,
+                                  size_t surf_bytes,
+                                  ivp_le_writer_t *w)
+{
+    if (!surf || !w ||
+        surf_bytes < sizeof(ivp_compact_surface_t) ||
+        surf_bytes > CS_ASSET_MAX_SURFACE_BYTES ||
+        (surf_bytes & 3u) != 0u) {
+        return false;
+    }
+    if (!w->measure_only && ivp_host_is_big_endian()) {
+        const ivp_allocator_t *alloc = ivp_default_allocator();
+        ivp_compact_surface_t *tmp =
+            (ivp_compact_surface_t *)ivp_alloc_aligned(alloc, surf_bytes, 16u);
+        if (!tmp) return false;
+        memcpy(tmp, surf, surf_bytes);
+        const bool swapped = ivp_compact_surface_byte_swap_all(tmp, false);
+        if (swapped) ivp_le_write_bytes(w, tmp, surf_bytes);
+        ivp_free_aligned(alloc, tmp);
+        return swapped && !w->failed;
+    }
+    ivp_le_write_bytes(w, surf, surf_bytes);
+    return !w->failed;
+}
+
+ivp_compact_surface_t *ivp_compact_surface_read_le(const uint8_t *raw_le,
+                                                   size_t surf_bytes,
+                                                   const ivp_allocator_t *alloc)
+{
+    if (!raw_le ||
+        surf_bytes < sizeof(ivp_compact_surface_t) + sizeof(ivp_compact_ledgetree_node_t) ||
+        surf_bytes > CS_ASSET_MAX_SURFACE_BYTES ||
+        (surf_bytes & 3u) != 0u) {
+        return NULL;
+    }
+    if (!alloc) alloc = ivp_default_allocator();
+
+    /* On big-endian hosts, validate every raw little-endian offset BEFORE
+     * copying and following pointers inside ivp_compact_surface_byte_swap_all. */
+    if (ivp_host_is_big_endian()) {
+        if (!cs_validate_raw_le_before_swap(raw_le, surf_bytes)) return NULL;
+    }
+
+    ivp_compact_surface_t *surf =
+        (ivp_compact_surface_t *)ivp_alloc_aligned(alloc, surf_bytes, 16u);
+    if (!surf) return NULL;
+    memcpy(surf, raw_le, surf_bytes);
+
+    if (ivp_host_is_big_endian()) {
+        if (!ivp_compact_surface_byte_swap_all(surf, true)) {
+            ivp_compact_surface_free(alloc, surf);
+            return NULL;
+        }
+    }
+
+    if (ivp_surface_get_byte_size(surf) != (int)surf_bytes ||
+        !ivp_compact_surface_check(surf, surf_bytes) ||
+        !cs_check_node_extras(ivp_surface_get_ledgetree_root(surf), 0)) {
+        ivp_compact_surface_free(alloc, surf);
+        return NULL;
+    }
+    return surf;
 }

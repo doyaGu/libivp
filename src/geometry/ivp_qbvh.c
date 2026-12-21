@@ -20,7 +20,9 @@
 #include <ivp/geometry/ivp_compact_ledge_geom.h>
 #include <ivp/base/ivp_assert.h>
 
+#include "base/ivp_le_stream.h"
 #include "base/ivp_simd_internal.h"
+#include "geometry/ivp_qbvh_internal.h"
 
 #include <float.h>
 #include <limits.h>
@@ -986,4 +988,331 @@ void ivp_qbvh_query_ledges_within_radius(
 
     ivp_surman_polygon_surface_ledges_within_radius(
         qbvh->surface, visitor_position_os, radius, root_ledge, add_fn, ctx);
+}
+
+/* ── Canonical little-endian serialization (.ivpasset zero-build load) ─── */
+
+size_t ivp_qbvh_serialized_bytes(const ivp_qbvh_t *qbvh)
+{
+    if (!qbvh) return 0u;
+    return 20u + (size_t)qbvh->node_count * 128u + (size_t)qbvh->subtree_count * 8u;
+}
+
+bool ivp_qbvh_write_le(const ivp_qbvh_t *qbvh, uint8_t *out, size_t cap)
+{
+    if (!qbvh || !out) return false;
+    const size_t need = ivp_qbvh_serialized_bytes(qbvh);
+    if (cap < need) return false;
+
+    ivp_le_writer_t w = { out, cap, 0u, false, false };
+    ivp_le_write_u32(&w, qbvh->node_count);
+    ivp_le_write_u32(&w, qbvh->subtree_count);
+    ivp_le_write_i32(&w, qbvh->root_index);
+    ivp_le_write_u32(&w, qbvh->max_stack);
+    ivp_le_write_u32(&w, qbvh->use_fallback ? 1u : 0u);
+
+    for (uint32_t i = 0u; i < qbvh->node_count; ++i) {
+        const ivp_qbvh_node_t *n = &qbvh->nodes[i];
+        for (int k = 0; k < 4; ++k) ivp_le_write_f32(&w, n->min_x[k]);
+        for (int k = 0; k < 4; ++k) ivp_le_write_f32(&w, n->max_x[k]);
+        for (int k = 0; k < 4; ++k) ivp_le_write_f32(&w, n->min_y[k]);
+        for (int k = 0; k < 4; ++k) ivp_le_write_f32(&w, n->max_y[k]);
+        for (int k = 0; k < 4; ++k) ivp_le_write_f32(&w, n->min_z[k]);
+        for (int k = 0; k < 4; ++k) ivp_le_write_f32(&w, n->max_z[k]);
+        for (int k = 0; k < 4; ++k) ivp_le_write_i32(&w, n->child[k]);
+        ivp_le_write_i32(&w, n->self_off);
+        ivp_le_write_i32(&w, n->mid_off[0]);
+        ivp_le_write_i32(&w, n->mid_off[1]);
+        ivp_le_write_bytes(&w, n->lane_meta, 4u);
+    }
+
+    for (uint32_t i = 0u; i < qbvh->subtree_count; ++i) {
+        ivp_le_write_i32(&w, qbvh->subtrees[i].ledgetree_off);
+        ivp_le_write_i32(&w, qbvh->subtrees[i].qbvh_index);
+    }
+    return !w.failed && w.pos == need;
+}
+
+static bool qbvh_valid_lt_off(int32_t off, size_t surface_bytes)
+{
+    if (off < (int32_t)sizeof(ivp_compact_surface_t)) return false;
+    return ivp_span_in_bounds((size_t)off, sizeof(ivp_compact_ledgetree_node_t), surface_bytes);
+}
+
+/* Linear-time DFS cycle & worst-case traversal stack depth validator so
+ * untrusted QBVH trees can never loop or overflow qbvh_traverse_from's stack. */
+static bool qbvh_validate_dag_and_stack(const ivp_qbvh_node_t *nodes,
+                                        uint32_t node_count,
+                                        int32_t start_idx,
+                                        uint8_t *visit_state,
+                                        uint16_t *stack_need)
+{
+    if (start_idx < 0 || (uint32_t)start_idx >= node_count) return false;
+
+    typedef struct dfs_frame {
+        uint32_t idx;
+        int      lane;
+        uint32_t pushed_above;
+        uint16_t worst;
+        bool     inited;
+    } dfs_frame_t;
+
+    dfs_frame_t stk[QBVH_STACK_CAP + 2u];
+    uint32_t sp = 0u;
+
+    if (visit_state[start_idx] == 2u) return stack_need[start_idx] <= QBVH_STACK_CAP;
+
+    visit_state[start_idx] = 1u;
+    stk[sp++] = (dfs_frame_t){ (uint32_t)start_idx, 0, 0u, 1u, false };
+
+    while (sp > 0u) {
+        dfs_frame_t *fr = &stk[sp - 1u];
+        const ivp_qbvh_node_t *n = &nodes[fr->idx];
+
+        if ((n->lane_meta[0] & QBVH_FLAG_ALL_LEAVES) != 0u) {
+            visit_state[fr->idx] = 2u;
+            stack_need[fr->idx] = 1u;
+            sp--;
+            continue;
+        }
+
+        /* Count total non-empty lanes on first entry to compute worst-case siblings
+         * pushed alongside each child in qbvh_traverse_from (pushed k=3..0). */
+        if (!fr->inited) {
+            fr->inited = true;
+            uint32_t valid_cnt = 0u;
+            for (int k = 0; k < 4; ++k) {
+                if (n->child[k] != QBVH_CHILD_EMPTY) valid_cnt++;
+            }
+            fr->pushed_above = valid_cnt;
+            fr->worst = (uint16_t)(valid_cnt > 0u ? valid_cnt : 1u);
+        }
+
+        bool descended = false;
+        while (fr->lane < 4) {
+            const int k = fr->lane++;
+            const int32_t c = n->child[k];
+            if (c == QBVH_CHILD_EMPTY) continue;
+            if (fr->pushed_above > 0u) fr->pushed_above--;
+            const uint32_t siblings_below = fr->pushed_above;
+
+            if (c < 0) {
+                const uint32_t need = siblings_below + 1u;
+                if (need > QBVH_STACK_CAP) return false;
+                if (need > fr->worst) fr->worst = (uint16_t)need;
+                continue;
+            }
+            const uint32_t ci = (uint32_t)c;
+            if (visit_state[ci] == 1u) return false; /* cycle! */
+            if (visit_state[ci] == 0u) {
+                if (sp >= QBVH_STACK_CAP) return false; /* depth overflow! */
+                visit_state[ci] = 1u;
+                /* Re-evaluate lane k after child finishes */
+                fr->lane = k;
+                fr->pushed_above = siblings_below + 1u;
+                stk[sp++] = (dfs_frame_t){ ci, 0, 0u, 1u, false };
+                descended = true;
+                break;
+            }
+            const uint32_t need = siblings_below + (uint32_t)stack_need[ci];
+            if (need > QBVH_STACK_CAP) return false;
+            if (need > fr->worst) fr->worst = (uint16_t)need;
+        }
+        if (!descended) {
+            visit_state[fr->idx] = 2u;
+            stack_need[fr->idx] = fr->worst;
+            sp--;
+        }
+    }
+    return stack_need[start_idx] <= QBVH_STACK_CAP;
+}
+
+ivp_qbvh_t *ivp_qbvh_read_le(const ivp_compact_surface_t *surface,
+                             const uint8_t *in,
+                             size_t size,
+                             const ivp_allocator_t *allocator)
+{
+    if (!surface || !in || size < 20u) return NULL;
+    const int surf_bytes_i = ivp_surface_get_byte_size(surface);
+    if (surf_bytes_i < (int)sizeof(ivp_compact_surface_t)) return NULL;
+    const size_t surf_bytes = (size_t)surf_bytes_i;
+
+    ivp_le_reader_t r = { in, size, 0u, false };
+    const uint32_t node_count = ivp_le_read_u32(&r);
+    const uint32_t subtree_count = ivp_le_read_u32(&r);
+    const int32_t root_index = ivp_le_read_i32(&r);
+    const uint32_t max_stack = ivp_le_read_u32(&r);
+    const uint32_t use_fallback_u = ivp_le_read_u32(&r);
+
+    if (r.failed || use_fallback_u > 1u || node_count > (1u << 22) ||
+        subtree_count > (1u << 22) || max_stack > QBVH_STACK_CAP) {
+        return NULL;
+    }
+    if (root_index != -1 && (root_index < 0 || (uint32_t)root_index >= node_count)) {
+        return NULL;
+    }
+    size_t nodes_stream = 0u, subtrees_stream = 0u, expected = 0u;
+    if (ivp_mul_overflow_size((size_t)node_count, 128u, &nodes_stream) ||
+        ivp_mul_overflow_size((size_t)subtree_count, 8u, &subtrees_stream) ||
+        ivp_add_overflow_size(20u, nodes_stream, &expected) ||
+        ivp_add_overflow_size(expected, subtrees_stream, &expected) ||
+        size != expected) {
+        return NULL;
+    }
+
+    const ivp_allocator_t *alloc = allocator ? allocator : ivp_default_allocator();
+    ivp_qbvh_node_t *nodes = NULL;
+    size_t nodes_bytes = 0u;
+    if (ivp_mul_overflow_size((size_t)node_count, sizeof(ivp_qbvh_node_t), &nodes_bytes)) {
+        return NULL;
+    }
+    if (node_count > 0u) {
+        nodes = (ivp_qbvh_node_t *)ivp_alloc_aligned(alloc, nodes_bytes, 64u);
+        if (!nodes) return NULL;
+        for (uint32_t i = 0u; i < node_count; ++i) {
+            ivp_qbvh_node_t *n = &nodes[i];
+            for (int k = 0; k < 4; ++k) n->min_x[k] = ivp_le_read_f32(&r);
+            for (int k = 0; k < 4; ++k) n->max_x[k] = ivp_le_read_f32(&r);
+            for (int k = 0; k < 4; ++k) n->min_y[k] = ivp_le_read_f32(&r);
+            for (int k = 0; k < 4; ++k) n->max_y[k] = ivp_le_read_f32(&r);
+            for (int k = 0; k < 4; ++k) n->min_z[k] = ivp_le_read_f32(&r);
+            for (int k = 0; k < 4; ++k) n->max_z[k] = ivp_le_read_f32(&r);
+            for (int k = 0; k < 4; ++k) n->child[k] = ivp_le_read_i32(&r);
+            n->self_off = ivp_le_read_i32(&r);
+            n->mid_off[0] = ivp_le_read_i32(&r);
+            n->mid_off[1] = ivp_le_read_i32(&r);
+            ivp_le_read_bytes(&r, n->lane_meta, 4u);
+
+            bool ok = !r.failed;
+            if (n->self_off != 0 && !qbvh_valid_lt_off(n->self_off, surf_bytes)) ok = false;
+            if ((n->mid_off[0] != 0 && !qbvh_valid_lt_off(n->mid_off[0], surf_bytes)) ||
+                (n->mid_off[1] != 0 && !qbvh_valid_lt_off(n->mid_off[1], surf_bytes))) {
+                ok = false;
+            }
+            const uint8_t flags = n->lane_meta[0];
+            if ((flags & (uint8_t)~(QBVH_MID_MASK | QBVH_FLAG_HAS_MID | QBVH_FLAG_ALL_LEAVES)) != 0u) {
+                ok = false;
+            }
+            const bool has_mid = (flags & QBVH_FLAG_HAS_MID) != 0u;
+            const bool all_leaves = (flags & QBVH_FLAG_ALL_LEAVES) != 0u;
+
+            for (int k = 0; ok && k < 4; ++k) {
+                if (k > 0 && (n->lane_meta[k] & (uint8_t)~QBVH_MID_MASK) != 0u) {
+                    ok = false;
+                    break;
+                }
+                if (!isfinite(n->min_x[k]) || !isfinite(n->max_x[k]) ||
+                    !isfinite(n->min_y[k]) || !isfinite(n->max_y[k]) ||
+                    !isfinite(n->min_z[k]) || !isfinite(n->max_z[k])) {
+                    ok = false;
+                    break;
+                }
+                const uint8_t mid_id = n->lane_meta[k] & QBVH_MID_MASK;
+                if (mid_id == 2u) { /* only 0, 1, or QBVH_MID_NONE(3) are valid */
+                    ok = false;
+                    break;
+                }
+                const int32_t c = n->child[k];
+                if (c == QBVH_CHILD_EMPTY) continue;
+                if (n->min_x[k] > n->max_x[k] || n->min_y[k] > n->max_y[k] || n->min_z[k] > n->max_z[k]) {
+                    ok = false;
+                    break;
+                }
+                if (has_mid && mid_id < 2u && n->mid_off[mid_id] == 0) {
+                    ok = false;
+                    break;
+                }
+                if (c >= 0) {
+                    if (all_leaves || (uint32_t)c >= node_count) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    if (c == INT32_MIN || !qbvh_valid_lt_off(-c, surf_bytes)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ok) {
+                ivp_free_aligned(alloc, nodes);
+                return NULL;
+            }
+        }
+    }
+
+    ivp_qbvh_subtree_t *subtrees = NULL;
+    size_t subtrees_bytes = 0u;
+    if (ivp_mul_overflow_size((size_t)subtree_count, sizeof(ivp_qbvh_subtree_t), &subtrees_bytes)) {
+        if (nodes) ivp_free_aligned(alloc, nodes);
+        return NULL;
+    }
+    if (subtree_count > 0u) {
+        subtrees = (ivp_qbvh_subtree_t *)ivp_alloc(alloc, subtrees_bytes);
+        if (!subtrees) {
+            if (nodes) ivp_free_aligned(alloc, nodes);
+            return NULL;
+        }
+        for (uint32_t i = 0u; i < subtree_count; ++i) {
+            subtrees[i].ledgetree_off = ivp_le_read_i32(&r);
+            subtrees[i].qbvh_index = ivp_le_read_i32(&r);
+            if (r.failed ||
+                !qbvh_valid_lt_off(subtrees[i].ledgetree_off, surf_bytes) ||
+                subtrees[i].qbvh_index < 0 ||
+                (uint32_t)subtrees[i].qbvh_index >= node_count ||
+                (i > 0u && subtrees[i].ledgetree_off < subtrees[i - 1u].ledgetree_off)) {
+                ivp_free(alloc, subtrees, subtrees_bytes);
+                if (nodes) ivp_free_aligned(alloc, nodes);
+                return NULL;
+            }
+        }
+    }
+
+    /* Verify graph acyclicity and bounded traversal stack depth for root & all subtrees */
+    if (node_count > 0u && (root_index >= 0 || subtree_count > 0u)) {
+        uint8_t *vstate = (uint8_t *)ivp_alloc(alloc, (size_t)node_count * sizeof(uint8_t));
+        uint16_t *sneed = (uint16_t *)ivp_alloc(alloc, (size_t)node_count * sizeof(uint16_t));
+        if (!vstate || !sneed) {
+            if (vstate) ivp_free(alloc, vstate, (size_t)node_count * sizeof(uint8_t));
+            if (sneed) ivp_free(alloc, sneed, (size_t)node_count * sizeof(uint16_t));
+            if (subtrees) ivp_free(alloc, subtrees, subtrees_bytes);
+            if (nodes) ivp_free_aligned(alloc, nodes);
+            return NULL;
+        }
+        memset(vstate, 0, (size_t)node_count * sizeof(uint8_t));
+        memset(sneed, 0, (size_t)node_count * sizeof(uint16_t));
+        bool topo_ok = true;
+        if (root_index >= 0) {
+            topo_ok = qbvh_validate_dag_and_stack(nodes, node_count, root_index, vstate, sneed);
+        }
+        for (uint32_t i = 0u; topo_ok && i < subtree_count; ++i) {
+            topo_ok = qbvh_validate_dag_and_stack(
+                nodes, node_count, subtrees[i].qbvh_index, vstate, sneed);
+        }
+        ivp_free(alloc, vstate, (size_t)node_count * sizeof(uint8_t));
+        ivp_free(alloc, sneed, (size_t)node_count * sizeof(uint16_t));
+        if (!topo_ok) {
+            if (subtrees) ivp_free(alloc, subtrees, subtrees_bytes);
+            if (nodes) ivp_free_aligned(alloc, nodes);
+            return NULL;
+        }
+    }
+
+    ivp_qbvh_t *qbvh = (ivp_qbvh_t *)ivp_alloc(alloc, sizeof(*qbvh));
+    if (!qbvh) {
+        if (subtrees) ivp_free(alloc, subtrees, subtrees_bytes);
+        if (nodes) ivp_free_aligned(alloc, nodes);
+        return NULL;
+    }
+    qbvh->surface = surface;
+    qbvh->nodes = nodes;
+    qbvh->subtrees = subtrees;
+    qbvh->node_count = node_count;
+    qbvh->subtree_count = subtree_count;
+    qbvh->root_index = root_index;
+    qbvh->max_stack = max_stack;
+    qbvh->use_fallback = (use_fallback_u != 0u);
+    qbvh->nodes_bytes = nodes_bytes;
+    qbvh->subtrees_bytes = subtrees_bytes;
+    return qbvh;
 }
