@@ -58,6 +58,9 @@
 #if IVP_ENABLE_CHECKPOINTS
 #include <ivp/base/ivp_memory_region.h>
 #endif
+#if IVP_ENABLE_SOFTBODY
+#include "softbody/ivp_soft_internal.h"
+#endif
 #include "controllers/ivp_controller_system.h"
 #include "events/ivp_event_system.h"
 #include "math/ivp_x87.h"
@@ -1392,6 +1395,9 @@ bool ivp_env_sim_ctrl_is_parallel_safe(ivp_sim_ctrl_t *c)
 #else
     if (!c) return false;
     if (c->vt == &gravity_vt) return true;
+#if IVP_ENABLE_SOFTBODY
+    if (ivp_mp_bus_ctrl_is_parallel_safe(c)) return true;
+#endif
     if (c->vt != &slot_vt) return false;
 
     ivp_controller_slot_t *slot = (ivp_controller_slot_t *)c;
@@ -2281,7 +2287,13 @@ static void env_simulate_psi(ivp_environment_t *env)
     env_emit_phase(env, IVP_PSI_PHASE_PRE_CONTROLLERS, dt);
     env_emit_phase(env, IVP_PSI_PHASE_CONTROLLERS, dt);
     ivp_pvec_remove_all(&pl->touched_cores);
+#if IVP_ENABLE_SOFTBODY
+    if (pl->soft_system) ivp_soft_system_pre_psi(env);
+#endif
     ivp_sim_units_mgr_simulate_sim_units_psi(&pl->sim_units_manager, &pl->touched_cores);
+#if IVP_ENABLE_SOFTBODY
+    if (pl->soft_system) ivp_soft_system_post_sim_units(env);
+#endif
     env_emit_phase(env, IVP_PSI_PHASE_INTEGRATE, dt);
     ivp_pvec_remove_all(&pl->active_hulls);
     ivp_env_pcount(env, IVP_PE_PSI_INTEGRATORS);
@@ -2498,6 +2510,9 @@ void ivp_environment_reset_time(ivp_environment_t *env)
     ivp_time_t old = pl->time_of_last_psi;
     ivp_time_manager_reset_time(&pl->time_manager, old);
     ivp_sim_units_mgr_reset_time(&pl->sim_units_manager, old);
+#if IVP_ENABLE_SOFTBODY
+    if (pl->soft_system) ivp_soft_system_reset_time(env, old);
+#endif
     {   /* IVP_Controller::reset_time of libivp controller slots (once each) */
         ivp_controller_system_t *cs = env_controller_system(env);
         for (int i = 0; i < ivp_controller_system_count(cs); i++) {
@@ -2866,6 +2881,9 @@ void ivp_environment_destroy(ivp_environment_t *env)
         }
     }
     if (pl && env->object_system) {
+#if IVP_ENABLE_SOFTBODY
+        if (pl->soft_system) ivp_soft_system_destroy(env);
+#endif
         /* ~IVP_Environment: the static object first (delete_silently), then
          * P_DELETE(cluster_manager) deletes the objects in cluster order: the
          * root cluster deletes its first object (the newest one) until it is
@@ -3102,6 +3120,9 @@ static void env_delete_object_now(ivp_environment_t *env, ivp_object_t *obj, boo
         ivp_object_revive_nearest_objects_grow_fs(obj);
     }
     /* ~IVP_Real_Object */
+#if IVP_ENABLE_SOFTBODY
+    if (env->pl->soft_system) ivp_soft_system_on_object_deleted(env, obj);
+#endif
     env_remove_controllers_of_object(env, obj);
     /* clear_internal_references: anchors of actuators that stay registered
      * (more than 64 controllers of the object) leave the object */

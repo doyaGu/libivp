@@ -11,6 +11,9 @@
 #include <ivp/base/ivp_assert.h>
 
 #include "dynamics/ivp_env_internal.h"
+#if IVP_ENABLE_SOFTBODY
+#include "softbody/ivp_soft_internal.h"
+#endif
 
 #include <stdint.h>
 #include <string.h>
@@ -271,8 +274,53 @@ ivp_result_t ivp_rewind_seek(ivp_rewind_t *rewind, uint64_t psi)
         if (rewind->keyframes[i].psi <= psi) keyframe = &rewind->keyframes[i];
     }
 
+#if IVP_ENABLE_SOFTBODY
+    /* Collect live soft-body mesh pointers prior to bitwise region restore so
+     * reference counts stay exact if soft bodies were created or destroyed
+     * between keyframes. */
+    const ivp_allocator_t *storage_alloc = &rewind->storage;
+    const size_t pre_count = ivp_soft_system_collect_live_meshes(rewind->env, NULL, 0u);
+    ivp_soft_mesh_t *pre_stack[32];
+    ivp_soft_mesh_t **pre_meshes = pre_stack;
+    if (pre_count > 32u) {
+        pre_meshes = (ivp_soft_mesh_t **)ivp_alloc(
+            storage_alloc, pre_count * sizeof(*pre_meshes));
+        if (!pre_meshes) return IVP_ERR_OUT_OF_MEMORY;
+    }
+    if (pre_count > 0u) {
+        (void)ivp_soft_system_collect_live_meshes(rewind->env, pre_meshes, pre_count);
+    }
+#endif
+
     ivp_result_t restored =
         ivp_memory_region_restore(rewind->region, keyframe->checkpoint);
+#if IVP_ENABLE_SOFTBODY
+    if (restored == IVP_OK) {
+        const size_t post_count = ivp_soft_system_collect_live_meshes(rewind->env, NULL, 0u);
+        ivp_soft_mesh_t *post_stack[32];
+        ivp_soft_mesh_t **post_meshes = post_stack;
+        if (post_count > 32u) {
+            post_meshes = (ivp_soft_mesh_t **)ivp_alloc(
+                storage_alloc, post_count * sizeof(*post_meshes));
+        }
+        if (post_count > 0u && post_meshes) {
+            const size_t got = ivp_soft_system_collect_live_meshes(
+                rewind->env, post_meshes, post_count);
+            for (size_t i = 0u; i < got; ++i) {
+                (void)ivp_soft_mesh_retain(post_meshes[i]);
+            }
+        }
+        if (post_meshes && post_meshes != post_stack) {
+            ivp_free(storage_alloc, post_meshes, post_count * sizeof(*post_meshes));
+        }
+        for (size_t i = 0u; i < pre_count; ++i) {
+            ivp_soft_mesh_release(pre_meshes[i]);
+        }
+    }
+    if (pre_meshes && pre_meshes != pre_stack) {
+        ivp_free(storage_alloc, pre_meshes, pre_count * sizeof(*pre_meshes));
+    }
+#endif
     if (restored != IVP_OK) return restored;
     rewind->psi = keyframe->psi;
     return rewind_replay(rewind, psi) ? IVP_OK : IVP_ERR_OUT_OF_MEMORY;

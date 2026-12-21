@@ -151,6 +151,11 @@ typedef struct ivp_env_pipeline {
     ivp_draw_vector_debug_t *draw_vectors;
 
     bool                     discovery_all_anchors; /* see ivp_environment_discovery_reports_all_anchors */
+#if IVP_ENABLE_SOFTBODY
+    /* Lazy native soft-body & priority-460 multiphysics coupling manager
+     * (remains NULL until the first ivp_softbody_create call). */
+    struct ivp_soft_system  *soft_system;
+#endif
 } ivp_env_pipeline_t;
 
 /* object pipeline (ivp_object_pipeline.c) */

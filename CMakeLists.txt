@@ -38,6 +38,9 @@ option(IVP_COMPACT_WORLD_PAGES "Encode sparse changes to immutable world pages" 
 option(IVP_ENABLE_CHECKPOINTS
        "Memory regions with in-place checkpoints and rewinding (ivp_memory_region.h, ivp_rewind.h)"
        OFF)
+option(IVP_ENABLE_SOFTBODY
+       "Build native soft-body, cloth shell, and Cosserat rod subsystem"
+       ON)
 # Migrate existing caches without silently changing their Qhull backend.
 if (DEFINED IVP_QHULL_MODE)
     if (NOT DEFINED IVP_REENTRANT_QHULL)
@@ -367,6 +370,17 @@ set(IVP_SOLVER_SOURCES
         src/solver/ivp_impact_core.c
 )
 
+set(IVP_SOFTBODY_SOURCES)
+if (IVP_ENABLE_SOFTBODY)
+    set(IVP_SOFTBODY_SOURCES
+            src/softbody/ivp_soft_mesh.c
+            src/softbody/ivp_deform_qbvh.c
+            src/softbody/ivp_soft_neohookean.c
+            src/softbody/ivp_multiphysics_bus.c
+            src/softbody/ivp_soft_system.c
+    )
+endif ()
+
 # ── Third-party: external Qhull dependency and private adapter seam ───────
 include(cmake/IVPQhull.cmake)
 ivp_add_qhull_backend()
@@ -383,6 +397,7 @@ add_library(ivp STATIC
         ${IVP_CONTROLLER_SOURCES}
         ${IVP_EVENT_SOURCES}
         ${IVP_SOLVER_SOURCES}
+        ${IVP_SOFTBODY_SOURCES}
         ${IVP_UTILITY_SOURCES}
         ${IVP_DIAGNOSTICS_SOURCES}
 )
@@ -411,7 +426,8 @@ target_compile_definitions(ivp PUBLIC
         IVP_REFERENCE_NATIVE=$<BOOL:${IVP_REFERENCE_NATIVE}>
         IVP_STABLE_INTERNAL_STATE=$<BOOL:${IVP_STABLE_INTERNAL_STATE}>
         IVP_EDIT_LOCALITY=$<BOOL:${IVP_EDIT_LOCALITY}>
-        IVP_ENABLE_CHECKPOINTS=$<BOOL:${IVP_ENABLE_CHECKPOINTS}>)
+        IVP_ENABLE_CHECKPOINTS=$<BOOL:${IVP_ENABLE_CHECKPOINTS}>
+        IVP_ENABLE_SOFTBODY=$<BOOL:${IVP_ENABLE_SOFTBODY}>)
 if (IVP_REAL_DOUBLE)
     # ivp_real_t is part of the public ABI: consumers must see the same type
     target_compile_definitions(ivp PUBLIC IVP_REAL_DOUBLE)
