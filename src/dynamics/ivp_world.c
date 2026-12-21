@@ -6,6 +6,7 @@
 
 #include <ivp/base/ivp_allocator.h>
 #include <ivp/base/ivp_assert.h>
+#include <ivp/collision/ivp_spatial_query.h>
 #include <ivp/containers/ivp_set.h>
 #include <ivp/controllers/ivp_actuator_spring.h>
 #include <ivp/controllers/ivp_constraint.h>
@@ -15,12 +16,13 @@
 #include <ivp/dynamics/ivp_phantom.h>
 #include <ivp/events/ivp_listener_collision.h>
 #include <ivp/events/ivp_listener_object.h>
-#include <ivp/geometry/ivp_qbvh.h>
 #include <ivp/math/ivp_transform.h>
 
 #include "base/ivp_arena_internal.h"
 #include "dynamics/ivp_env_pipeline.h"
 #include "dynamics/ivp_world_arena.h"
+#include "dynamics/ivp_world_shape_internal.h"
+#include "math/ivp_finite.h"
 #if IVP_ENABLE_SOFTBODY
 #include "softbody/ivp_soft_internal.h"
 #endif
@@ -31,169 +33,6 @@
 #include <string.h>
 
 #define WORLD_EVENT_RING_CAP 256u
-
-/* ── Portable 64-byte aligned host allocation (for refcounted structs) ──── */
-
-static void *world_aligned64_alloc(size_t size)
-{
-    const ivp_allocator_t *host = ivp_default_allocator();
-    const size_t align = 64u;
-    const size_t total = size + align + sizeof(void *);
-    unsigned char *raw = (unsigned char *)ivp_alloc(host, total);
-    if (!raw) return NULL;
-    uintptr_t addr = (uintptr_t)(raw + sizeof(void *));
-    uintptr_t aligned = (addr + (align - 1u)) & ~(align - 1u);
-    void **back = (void **)(aligned - sizeof(void *));
-    *back = raw;
-    memset((void *)aligned, 0, size);
-    return (void *)aligned;
-}
-
-static void world_aligned64_free(void *ptr, size_t size)
-{
-    if (!ptr) return;
-    const ivp_allocator_t *host = ivp_default_allocator();
-    const size_t align = 64u;
-    const size_t total = size + align + sizeof(void *);
-    void **back = (void **)((uintptr_t)ptr - sizeof(void *));
-    ivp_free(host, *back, total);
-}
-
-/* ── Immutable refcounted shape ─────────────────────────────────────────── */
-
-struct ivp_shape {
-    _Alignas(64) atomic_uint_fast32_t refcount;
-    ivp_shape_kind_t       kind;
-    ivp_real_t             ball_radius;
-    bool                   owns_surface;
-    ivp_compact_surface_t *surface;
-    ivp_qbvh_t            *qbvh;
-    ivp_surman_ball_t      ball_surman;
-    ivp_surman_polygon_t   poly_surman;
-};
-
-ivp_shape_t *ivp_shape_create_ball(ivp_real_t radius, ivp_result_t *result)
-{
-    if (!(radius > IVP_REAL(0.0))) {
-        ivp_result_set(result, IVP_ERR_INVALID_ARG);
-        return NULL;
-    }
-    ivp_shape_t *shape = (ivp_shape_t *)world_aligned64_alloc(sizeof(*shape));
-    if (!shape) {
-        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
-        return NULL;
-    }
-    atomic_init(&shape->refcount, 1u);
-    shape->kind = IVP_SHAPE_BALL;
-    shape->ball_radius = radius;
-    ivp_surman_ball_init(&shape->ball_surman, (float)radius);
-    ivp_result_set(result, IVP_OK);
-    return shape;
-}
-
-ivp_shape_t *ivp_shape_create_polygon_ex(ivp_compact_surface_t *surface,
-                                         bool take_ownership,
-                                         bool build_qbvh,
-                                         ivp_result_t *result)
-{
-    if (!surface) {
-        ivp_result_set(result, IVP_ERR_INVALID_ARG);
-        return NULL;
-    }
-    ivp_shape_t *shape = (ivp_shape_t *)world_aligned64_alloc(sizeof(*shape));
-    if (!shape) {
-        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
-        return NULL;
-    }
-    atomic_init(&shape->refcount, 1u);
-    shape->kind = IVP_SHAPE_POLYGON;
-    shape->surface = surface;
-    shape->owns_surface = take_ownership;
-    ivp_surman_polygon_init(&shape->poly_surman, surface);
-
-    if (build_qbvh && !ivp_surface_get_single_convex(surface)) {
-        shape->qbvh = ivp_qbvh_build(surface, ivp_default_allocator());
-        if (shape->qbvh) {
-            ivp_surman_polygon_set_qbvh(&shape->poly_surman, shape->qbvh);
-        }
-    }
-
-    ivp_result_set(result, IVP_OK);
-    return shape;
-}
-
-ivp_shape_t *ivp_shape_create_polygon(ivp_compact_surface_t *surface,
-                                      bool take_ownership,
-                                      ivp_result_t *result)
-{
-    return ivp_shape_create_polygon_ex(surface, take_ownership, true, result);
-}
-
-ivp_shape_t *ivp_shape_retain(ivp_shape_t *shape)
-{
-    if (!shape) return NULL;
-    atomic_fetch_add_explicit(&shape->refcount, 1u, memory_order_relaxed);
-    return shape;
-}
-
-void ivp_shape_release(ivp_shape_t *shape)
-{
-    if (!shape) return;
-    if (atomic_fetch_sub_explicit(&shape->refcount, 1u, memory_order_acq_rel) == 1u) {
-        if (shape->qbvh) {
-            ivp_surman_polygon_set_qbvh(&shape->poly_surman, NULL);
-            ivp_qbvh_destroy(shape->qbvh, ivp_default_allocator());
-        }
-        if (shape->owns_surface && shape->surface) {
-            ivp_compact_surface_free(ivp_default_allocator(), shape->surface);
-        }
-        world_aligned64_free(shape, sizeof(*shape));
-    }
-}
-
-ivp_shape_kind_t ivp_shape_kind(const ivp_shape_t *shape)
-{
-    return shape ? shape->kind : IVP_SHAPE_BALL;
-}
-
-ivp_real_t ivp_shape_ball_radius(const ivp_shape_t *shape)
-{
-    return (shape && shape->kind == IVP_SHAPE_BALL) ? shape->ball_radius : IVP_REAL(0.0);
-}
-
-const ivp_surman_t *ivp_shape_surman(const ivp_shape_t *shape)
-{
-    if (!shape) return NULL;
-    return shape->kind == IVP_SHAPE_BALL
-               ? &shape->ball_surman.base
-               : &shape->poly_surman.base;
-}
-
-const ivp_compact_surface_t *ivp_shape_compact_surface(const ivp_shape_t *shape)
-{
-    if (!shape || shape->kind != IVP_SHAPE_POLYGON) return NULL;
-    return shape->surface;
-}
-
-size_t ivp_shape_surface_bytes(const ivp_shape_t *shape)
-{
-    if (!shape || shape->kind != IVP_SHAPE_POLYGON || !shape->surface) return 0u;
-    int sz = ivp_surface_get_byte_size(shape->surface);
-    return sz > 0 ? (size_t)sz : 0u;
-}
-
-size_t ivp_shape_memory_bytes(const ivp_shape_t *shape)
-{
-    if (!shape) return 0u;
-    size_t total = sizeof(*shape);
-    if (shape->qbvh) {
-        total += ivp_qbvh_memory_bytes(shape->qbvh);
-    }
-    if (shape->owns_surface) {
-        total += ivp_shape_surface_bytes(shape);
-    }
-    return total;
-}
 
 /* ── Arena-resident mutable world state ─────────────────────────────────── */
 
@@ -1383,7 +1222,7 @@ ivp_body_h_t ivp_world_create_body(ivp_world_t *world,
     tmpl.speed_damp_factor = desc->speed_damp_factor;
     tmpl.rot_speed_damp_factor = desc->rot_speed_damp_factor;
     tmpl.material = desc->material;
-    tmpl.extra_radius = desc->extra_radius;
+    tmpl.extra_radius = desc->extra_radius + desc->shape->convex_radius;
     tmpl.physical_unmoveable = desc->unmovable;
     tmpl.pinned = desc->pinned;
     tmpl.enable_piling_optimization = desc->enable_piling_optimization;
@@ -2813,7 +2652,7 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
     }
 
     ivp_world_snapshot_t *snap =
-        (ivp_world_snapshot_t *)world_aligned64_alloc(sizeof(*snap));
+        (ivp_world_snapshot_t *)ivp_world_aligned64_alloc(sizeof(*snap));
     if (!snap) {
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
         return NULL;
@@ -2827,7 +2666,7 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
         ivp_shape_t **tmp = (ivp_shape_t **)ivp_alloc(
             host, (size_t)ws->body_count * sizeof(*tmp));
         if (!tmp) {
-            world_aligned64_free(snap, sizeof(*snap));
+            ivp_world_aligned64_free(snap, sizeof(*snap));
             ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
             return NULL;
         }
@@ -2851,7 +2690,7 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
                 host, unique_shapes * sizeof(*snap->shapes));
             if (!snap->shapes) {
                 ivp_free(host, tmp, (size_t)ws->body_count * sizeof(*tmp));
-                world_aligned64_free(snap, sizeof(*snap));
+                ivp_world_aligned64_free(snap, sizeof(*snap));
                 ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
                 return NULL;
             }
@@ -3076,7 +2915,7 @@ void ivp_world_snapshot_release(ivp_world_snapshot_t *snap)
                      snap->soft_mesh_count * sizeof(*snap->soft_meshes));
         }
 #endif
-        world_aligned64_free(snap, sizeof(*snap));
+        ivp_world_aligned64_free(snap, sizeof(*snap));
     }
 }
 
@@ -3583,3 +3422,258 @@ bool ivp_world_softbody_raycast_at(ivp_world_t *world,
     return ok;
 }
 #endif
+
+/* ── World-level AT-synchronized spatial queries (generational handles) ─── */
+
+static void world_translate_spatial_filter(const world_state_t *ws,
+                                           const ivp_world_spatial_filter_t *wf,
+                                           ivp_spatial_filter_t *out)
+{
+    ivp_spatial_filter_init(out);
+    if (!wf) return;
+    out->flags = wf->flags;
+    out->layer_mask = wf->layer_mask;
+    out->collision_group = wf->collision_group;
+    if (ivp_body_h_is_valid(wf->ignore_body)) {
+        const world_body_slot_t *bs = world_get_body_slot(ws, wf->ignore_body);
+        if (bs) out->ignore_object = bs->obj;
+    }
+#if IVP_ENABLE_SOFTBODY
+    if (ivp_soft_h_is_valid(wf->ignore_soft)) {
+        const world_soft_slot_t *ss = world_get_soft_slot(ws, wf->ignore_soft);
+        if (ss) out->ignore_softbody = ss->env_handle;
+    }
+#endif
+}
+
+static void world_resolve_rigid_handle(const world_state_t *ws,
+                                       const ivp_object_t *obj,
+                                       ivp_body_h_t *out_body,
+                                       uint64_t *out_cid)
+{
+    *out_body = ivp_body_invalid();
+    *out_cid = 0u;
+    uint32_t slot = 0u;
+    if (world_slot_from_obj(ws, obj, &slot)) {
+        out_body->slot = slot;
+        out_body->gen = ws->bodies[slot].gen;
+        *out_cid = ws->body_client_ids[slot];
+    }
+}
+
+#if IVP_ENABLE_SOFTBODY
+static void world_resolve_soft_handle(const world_state_t *ws,
+                                      ivp_softbody_handle_t env_h,
+                                      ivp_soft_h_t *out_soft,
+                                      uint64_t *out_cid)
+{
+    *out_soft = ivp_soft_invalid();
+    *out_cid = 0u;
+    if (!ws || !ws->softs || !ivp_softbody_handle_is_valid(env_h)) return;
+    for (uint32_t i = 0u; i < ws->soft_cap; ++i) {
+        if (ws->softs[i].alive &&
+            ws->softs[i].env_handle.slot == env_h.slot &&
+            ws->softs[i].env_handle.generation == env_h.generation) {
+            out_soft->slot = i;
+            out_soft->gen = ws->softs[i].gen;
+            *out_cid = ws->soft_client_ids[i];
+            return;
+        }
+    }
+}
+#endif
+
+static void world_resolve_hit_target(const world_state_t *ws,
+                                     ivp_spatial_hit_target_t target,
+                                     const ivp_object_t *rigid_object,
+#if IVP_ENABLE_SOFTBODY
+                                     ivp_softbody_handle_t soft_handle,
+                                     ivp_soft_h_t *out_soft,
+#endif
+                                     ivp_body_h_t *out_body,
+                                     uint64_t *out_cid)
+{
+    *out_body = ivp_body_invalid();
+#if IVP_ENABLE_SOFTBODY
+    *out_soft = ivp_soft_invalid();
+#endif
+    *out_cid = 0u;
+    if (target == IVP_SPATIAL_HIT_RIGID && rigid_object) {
+        world_resolve_rigid_handle(ws, rigid_object, out_body, out_cid);
+    }
+#if IVP_ENABLE_SOFTBODY
+    else if (target == IVP_SPATIAL_HIT_SOFTBODY) {
+        world_resolve_soft_handle(ws, soft_handle, out_soft, out_cid);
+    }
+#endif
+}
+
+static void *world_scratch_acquire(void *stack_buf,
+                                   size_t stack_cap,
+                                   size_t count,
+                                   size_t elem_size,
+                                   bool *out_heap)
+{
+    *out_heap = false;
+    if (count <= stack_cap) return stack_buf;
+    if (elem_size == 0u || count > SIZE_MAX / elem_size) return NULL;
+    void *ptr = ivp_alloc(ivp_default_allocator(), count * elem_size);
+    if (ptr) *out_heap = true;
+    return ptr;
+}
+
+static void world_scratch_release(void *ptr, size_t count, size_t elem_size, bool heap)
+{
+    if (heap && ptr) {
+        ivp_free(ivp_default_allocator(), ptr, count * elem_size);
+    }
+}
+
+static void world_convert_shapecast_hit(const world_state_t *ws,
+                                        const ivp_shapecast_hit_t *in,
+                                        ivp_world_shapecast_hit_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->target = in->target;
+    out->toi = in->toi;
+    out->distance = in->distance;
+    out->hit_point_ws = in->hit_point_ws;
+    out->hit_normal_ws = in->hit_normal_ws;
+    out->initially_overlapping = in->initially_overlapping;
+    out->penetration_depth = in->penetration_depth;
+    out->element_index = in->element_index;
+    world_resolve_hit_target(ws, in->target, in->rigid_object,
+#if IVP_ENABLE_SOFTBODY
+                             in->soft_handle, &out->soft,
+#endif
+                             &out->body, &out->client_id);
+}
+
+bool ivp_world_raycast_at(const ivp_world_t *world,
+                          ivp_time_t at_time,
+                          const ivp_vec3r_t *start_ws,
+                          const ivp_vec3r_t *dir_unit_ws,
+                          ivp_real_t max_distance,
+                          const ivp_world_spatial_filter_t *filter,
+                          ivp_world_shapecast_hit_t *out_hit)
+{
+    if (!world || !start_ws || !dir_unit_ws) return false;
+    const world_state_t *ws = world_state_of(world);
+    ivp_spatial_filter_t ef;
+    world_translate_spatial_filter(ws, filter, &ef);
+    ivp_shapecast_hit_t hit;
+    bool ok = ivp_environment_raycast_at(ws->env, at_time, start_ws, dir_unit_ws,
+                                         max_distance, &ef, &hit);
+    if (ok && out_hit) {
+        world_convert_shapecast_hit(ws, &hit, out_hit);
+    }
+    return ok;
+}
+
+bool ivp_world_shapecast_at(const ivp_world_t *world,
+                            ivp_time_t at_time,
+                            const ivp_query_shape_t *shape,
+                            const ivp_transform_r_t *start_pose_ws,
+                            const ivp_vec3r_t *dir_unit_ws,
+                            ivp_real_t max_distance,
+                            const ivp_world_spatial_filter_t *filter,
+                            ivp_world_shapecast_hit_t *out_hit)
+{
+    if (!world || !shape || !start_pose_ws || !dir_unit_ws) return false;
+    const world_state_t *ws = world_state_of(world);
+    ivp_spatial_filter_t ef;
+    world_translate_spatial_filter(ws, filter, &ef);
+    ivp_shapecast_hit_t hit;
+    bool ok = ivp_environment_shapecast_at(ws->env, at_time, shape, start_pose_ws,
+                                           dir_unit_ws, max_distance, &ef, &hit);
+    if (ok && out_hit) {
+        world_convert_shapecast_hit(ws, &hit, out_hit);
+    }
+    return ok;
+}
+
+size_t ivp_world_collide_shape_at(const ivp_world_t *world,
+                                  ivp_time_t at_time,
+                                  const ivp_query_shape_t *shape,
+                                  const ivp_transform_r_t *pose_ws,
+                                  const ivp_world_spatial_filter_t *filter,
+                                  ivp_world_collide_shape_hit_t *out_hits,
+                                  size_t max_hits)
+{
+    if (!world || !shape || !pose_ws) return 0u;
+    const world_state_t *ws = world_state_of(world);
+    ivp_spatial_filter_t ef;
+    world_translate_spatial_filter(ws, filter, &ef);
+
+    if (!out_hits || max_hits == 0u) {
+        return ivp_environment_collide_shape_at(ws->env, at_time, shape, pose_ws, &ef, NULL, 0u);
+    }
+
+    ivp_collide_shape_hit_t stack_buf[64];
+    bool heap_alloc = false;
+    ivp_collide_shape_hit_t *tmp = (ivp_collide_shape_hit_t *)world_scratch_acquire(
+        stack_buf, 64u, max_hits, sizeof(*tmp), &heap_alloc);
+    if (!tmp) return 0u;
+
+    const size_t total = ivp_environment_collide_shape_at(
+        ws->env, at_time, shape, pose_ws, &ef, tmp, max_hits);
+    const size_t count = total < max_hits ? total : max_hits;
+    for (size_t i = 0u; i < count; ++i) {
+        memset(&out_hits[i], 0, sizeof(out_hits[i]));
+        out_hits[i].target = tmp[i].target;
+        out_hits[i].penetration_depth = tmp[i].penetration_depth;
+        out_hits[i].point_on_query_ws = tmp[i].point_on_query_ws;
+        out_hits[i].point_on_target_ws = tmp[i].point_on_target_ws;
+        out_hits[i].normal_ws = tmp[i].normal_ws;
+        out_hits[i].element_index = tmp[i].element_index;
+        world_resolve_hit_target(ws, tmp[i].target, tmp[i].rigid_object,
+#if IVP_ENABLE_SOFTBODY
+                                 tmp[i].soft_handle, &out_hits[i].soft,
+#endif
+                                 &out_hits[i].body, &out_hits[i].client_id);
+    }
+
+    world_scratch_release(tmp, max_hits, sizeof(*tmp), heap_alloc);
+    return total;
+}
+
+size_t ivp_world_overlap_aabb_at(const ivp_world_t *world,
+                                 ivp_time_t at_time,
+                                 const ivp_vec3r_t *aabb_min_ws,
+                                 const ivp_vec3r_t *aabb_max_ws,
+                                 const ivp_world_spatial_filter_t *filter,
+                                 ivp_world_overlap_entry_t *out_entries,
+                                 size_t max_entries)
+{
+    if (!world || !aabb_min_ws || !aabb_max_ws) return 0u;
+    const world_state_t *ws = world_state_of(world);
+    ivp_spatial_filter_t ef;
+    world_translate_spatial_filter(ws, filter, &ef);
+
+    if (!out_entries || max_entries == 0u) {
+        return ivp_environment_overlap_aabb_at(ws->env, at_time, aabb_min_ws, aabb_max_ws,
+                                             &ef, NULL, 0u);
+    }
+
+    ivp_overlap_entry_t stack_buf[64];
+    bool heap_alloc = false;
+    ivp_overlap_entry_t *tmp = (ivp_overlap_entry_t *)world_scratch_acquire(
+        stack_buf, 64u, max_entries, sizeof(*tmp), &heap_alloc);
+    if (!tmp) return 0u;
+
+    const size_t total = ivp_environment_overlap_aabb_at(
+        ws->env, at_time, aabb_min_ws, aabb_max_ws, &ef, tmp, max_entries);
+    const size_t count = total < max_entries ? total : max_entries;
+    for (size_t i = 0u; i < count; ++i) {
+        memset(&out_entries[i], 0, sizeof(out_entries[i]));
+        out_entries[i].target = tmp[i].target;
+        world_resolve_hit_target(ws, tmp[i].target, tmp[i].rigid_object,
+#if IVP_ENABLE_SOFTBODY
+                                 tmp[i].soft_handle, &out_entries[i].soft,
+#endif
+                                 &out_entries[i].body, &out_entries[i].client_id);
+    }
+
+    world_scratch_release(tmp, max_entries, sizeof(*tmp), heap_alloc);
+    return total;
+}

@@ -298,6 +298,7 @@ set(IVP_DYNAMICS_SOURCES
         src/dynamics/ivp_cluster.c
         src/dynamics/ivp_world_scheduler.c
         src/dynamics/ivp_world_arena.c
+        src/dynamics/ivp_world_shape.c
         src/dynamics/ivp_world.c
 )
 if (IVP_ENABLE_CHECKPOINTS)

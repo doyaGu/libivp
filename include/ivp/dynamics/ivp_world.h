@@ -24,14 +24,20 @@
 #ifndef IVP_WORLD_H
 #define IVP_WORLD_H
 
+#ifndef IVP_ENABLE_SOFTBODY
+#define IVP_ENABLE_SOFTBODY 1
+#endif
+
 #include <ivp/base/ivp_result.h>
 #include <ivp/base/ivp_time.h>
 #include <ivp/base/ivp_types.h>
+#include <ivp/collision/ivp_spatial_query.h>
 #include <ivp/controllers/ivp_constraint_types.h>
 #include <ivp/dynamics/ivp_anomaly_manager.h>
 #include <ivp/dynamics/ivp_core.h>
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/geometry/ivp_compact_surface.h>
+#include <ivp/geometry/ivp_edge_weld.h>
 #include <ivp/geometry/ivp_surman.h>
 #include <ivp/math/ivp_quat.h>
 #include <ivp/math/ivp_transform.h>
@@ -41,9 +47,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifndef IVP_ENABLE_SOFTBODY
-#define IVP_ENABLE_SOFTBODY 1
-#endif
 #if IVP_ENABLE_SOFTBODY
 #include <ivp/softbody/ivp_softbody.h>
 #endif
@@ -182,8 +185,11 @@ static inline bool ivp_soft_anchor_h_eq(ivp_soft_anchor_h_t a, ivp_soft_anchor_h
 /* ── Immutable refcounted shapes (shared across threads & snapshots) ────── */
 
 typedef enum ivp_shape_kind {
-    IVP_SHAPE_BALL    = 1,
-    IVP_SHAPE_POLYGON = 2
+    IVP_SHAPE_BALL     = 1,
+    IVP_SHAPE_POLYGON  = 2,
+    IVP_SHAPE_CAPSULE  = 3,
+    IVP_SHAPE_CYLINDER = 4,
+    IVP_SHAPE_TRIMESH  = 5
 } ivp_shape_kind_t;
 
 /* Create an immutable ball shape with radius > 0 (refcount starts at 1). */
@@ -205,15 +211,60 @@ ivp_shape_t *ivp_shape_create_polygon_ex(ivp_compact_surface_t *surface,
                                          bool build_qbvh,
                                          ivp_result_t *result);
 
+/* Variant supporting Minkowski spherical rounding (convex_radius >= 0) and
+ * optional pre-baked internal-edge Voronoi welding for ghost-free sliding. */
+ivp_shape_t *ivp_shape_create_polygon_rounded(ivp_compact_surface_t *surface,
+                                              ivp_real_t convex_radius,
+                                              bool take_ownership,
+                                              bool build_qbvh,
+                                              bool weld_internal_edges,
+                                              ivp_result_t *result);
+
+/* Create an immutable analytic Capsule along local Y ([-half_height, +half_height]
+ * expanded spherically by radius > 0) with exact analytic mass inertia. */
+ivp_shape_t *ivp_shape_create_capsule(ivp_real_t radius,
+                                      ivp_real_t half_height,
+                                      ivp_result_t *result);
+
+/* Create an immutable analytic Cylinder along local Y (radius > 0, half_height > 0)
+ * with smooth rim rounding convex_radius >= 0 and exact analytic inertia. */
+ivp_shape_t *ivp_shape_create_cylinder(ivp_real_t radius,
+                                       ivp_real_t half_height,
+                                       ivp_real_t convex_radius,
+                                       ivp_result_t *result);
+
+/* Create an immutable static triangle mesh from CCW vertices [vertex_count*3]
+ * and triangle indices [tri_count*3], with automatic 4-way QBVH and optional
+ * pre-baked internal-edge Voronoi welding. */
+ivp_shape_t *ivp_shape_create_trimesh(const ivp_real_t *vertices,
+                                      uint32_t vertex_count,
+                                      const uint32_t *tri_indices,
+                                      uint32_t tri_count,
+                                      bool weld_internal_edges,
+                                      ivp_result_t *result);
+
 ivp_shape_t *ivp_shape_retain(ivp_shape_t *shape);
 void         ivp_shape_release(ivp_shape_t *shape);
 
 ivp_shape_kind_t             ivp_shape_kind(const ivp_shape_t *shape);
 ivp_real_t                   ivp_shape_ball_radius(const ivp_shape_t *shape);
+ivp_real_t                   ivp_shape_capsule_radius(const ivp_shape_t *shape);
+ivp_real_t                   ivp_shape_capsule_half_height(const ivp_shape_t *shape);
+ivp_real_t                   ivp_shape_cylinder_radius(const ivp_shape_t *shape);
+ivp_real_t                   ivp_shape_cylinder_half_height(const ivp_shape_t *shape);
+ivp_real_t                   ivp_shape_convex_radius(const ivp_shape_t *shape);
+bool                         ivp_shape_has_edge_welding(const ivp_shape_t *shape);
+const ivp_edge_weld_t       *ivp_shape_edge_weld(const ivp_shape_t *shape);
 const ivp_surman_t          *ivp_shape_surman(const ivp_shape_t *shape);
 const ivp_compact_surface_t *ivp_shape_compact_surface(const ivp_shape_t *shape);
 size_t                       ivp_shape_surface_bytes(const ivp_shape_t *shape);
 size_t                       ivp_shape_memory_bytes(const ivp_shape_t *shape);
+
+/* Convert a single-convex ivp_shape_t (Ball, Capsule, Cylinder, or single-convex
+ * Polygon) into a stack ivp_query_shape_t for shapecast/collide_shape queries.
+ * Returns false for compound polygons or trimeshes. */
+bool ivp_query_shape_from_shape(const ivp_shape_t *shape,
+                                ivp_query_shape_t *out_query);
 
 /* ── World configuration & lifecycle ────────────────────────────────────── */
 
@@ -743,6 +794,102 @@ bool                ivp_world_softbody_raycast_at(ivp_world_t *world,
                                                   ivp_soft_h_t *out_soft,
                                                   ivp_soft_ray_hit_t *out_hit);
 #endif
+
+/* ── AT-synchronized spatial queries (zero raw pointers) ────────────────── */
+
+typedef struct ivp_world_spatial_filter {
+    uint32_t     flags;           /* ivp_spatial_query_flags_t bitmask */
+    uint32_t     layer_mask;      /* 0xFFFFFFFF = all layers */
+    int          collision_group; /* non-zero skips same group */
+    ivp_body_h_t ignore_body;     /* optional rigid body to skip */
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_h_t ignore_soft;     /* optional soft body to skip */
+#endif
+} ivp_world_spatial_filter_t;
+
+static inline void ivp_world_spatial_filter_init(ivp_world_spatial_filter_t *f)
+{
+    if (!f) return;
+    f->flags = IVP_SPATIAL_DEFAULT_ALL;
+    f->layer_mask = 0xFFFFFFFFu;
+    f->collision_group = 0;
+    f->ignore_body = ivp_body_invalid();
+#if IVP_ENABLE_SOFTBODY
+    f->ignore_soft = ivp_soft_invalid();
+#endif
+}
+
+typedef struct ivp_world_shapecast_hit {
+    ivp_spatial_hit_target_t target;
+    ivp_real_t               toi;
+    ivp_real_t               distance;
+    ivp_vec3r_t              hit_point_ws;
+    ivp_vec3r_t              hit_normal_ws;
+    bool                     initially_overlapping;
+    ivp_real_t               penetration_depth;
+    ivp_body_h_t             body;
+    uint64_t                 client_id;
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_h_t             soft;
+#endif
+    uint32_t                 element_index;
+} ivp_world_shapecast_hit_t;
+
+typedef struct ivp_world_collide_shape_hit {
+    ivp_spatial_hit_target_t target;
+    ivp_real_t               penetration_depth;
+    ivp_vec3r_t              point_on_query_ws;
+    ivp_vec3r_t              point_on_target_ws;
+    ivp_vec3r_t              normal_ws;
+    ivp_body_h_t             body;
+    uint64_t                 client_id;
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_h_t             soft;
+#endif
+    uint32_t                 element_index;
+} ivp_world_collide_shape_hit_t;
+
+typedef struct ivp_world_overlap_entry {
+    ivp_spatial_hit_target_t target;
+    ivp_body_h_t             body;
+    uint64_t                 client_id;
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_h_t             soft;
+#endif
+} ivp_world_overlap_entry_t;
+
+bool ivp_world_raycast_at(const ivp_world_t *world,
+                          ivp_time_t at_time,
+                          const ivp_vec3r_t *start_ws,
+                          const ivp_vec3r_t *dir_unit_ws,
+                          ivp_real_t max_distance,
+                          const ivp_world_spatial_filter_t *filter,
+                          ivp_world_shapecast_hit_t *out_hit);
+
+bool ivp_world_shapecast_at(const ivp_world_t *world,
+                            ivp_time_t at_time,
+                            const ivp_query_shape_t *shape,
+                            const ivp_transform_r_t *start_pose_ws,
+                            const ivp_vec3r_t *dir_unit_ws,
+                            ivp_real_t max_distance,
+                            const ivp_world_spatial_filter_t *filter,
+                            ivp_world_shapecast_hit_t *out_hit);
+
+size_t ivp_world_collide_shape_at(const ivp_world_t *world,
+                                  ivp_time_t at_time,
+                                  const ivp_query_shape_t *shape,
+                                  const ivp_transform_r_t *pose_ws,
+                                  const ivp_world_spatial_filter_t *filter,
+                                  ivp_world_collide_shape_hit_t *out_hits,
+                                  size_t max_hits);
+
+size_t ivp_world_overlap_aabb_at(const ivp_world_t *world,
+                                 ivp_time_t at_time,
+                                 const ivp_vec3r_t *aabb_min_ws,
+                                 const ivp_vec3r_t *aabb_max_ws,
+                                 const ivp_world_spatial_filter_t *filter,
+                                 ivp_world_overlap_entry_t *out_entries,
+                                 size_t max_entries);
 
 #ifdef __cplusplus
 }
