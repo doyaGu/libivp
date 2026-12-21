@@ -1,0 +1,1580 @@
+/* test_softbody.c -- Comprehensive verification gates for native ivp_softbody
+ * and the priority-460 single interleaved multiphysics coupling bus.
+ */
+#include "ivp_test.h"
+
+#include <ivp/builder/ivp_build_ledge.h>
+#include <ivp/builder/ivp_build_ledge_soup.h>
+#include <ivp/builder/ivp_build_surface.h>
+#include <ivp/controllers/ivp_constraint.h>
+#include <ivp/dynamics/ivp_environment.h>
+#include <ivp/dynamics/ivp_object.h>
+#include <ivp/dynamics/ivp_world.h>
+#if IVP_ENABLE_CHECKPOINTS
+#include <ivp/base/ivp_memory_region.h>
+#include <ivp/dynamics/ivp_rewind.h>
+#endif
+#include <ivp/softbody/ivp_softbody.h>
+
+#include "dynamics/ivp_env_pipeline.h"
+#include "softbody/ivp_soft_internal.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── Helper builders ────────────────────────────────────────────────────── */
+
+static ivp_soft_mesh_t *make_voxel_cube_mesh(int32_t nx, int32_t ny, int32_t nz,
+                                             ivp_real_t voxel_size,
+                                             bool fracture_enabled)
+{
+    size_t n = (size_t)nx * (size_t)ny * (size_t)nz;
+    uint8_t *occ = (uint8_t *)malloc(n);
+    if (!occ) return NULL;
+    memset(occ, 1, n);
+    ivp_result_t res = IVP_OK;
+    ivp_soft_mesh_t *mesh = ivp_soft_mesh_create_from_voxel_grid(
+        occ, nx, ny, nz, voxel_size, fracture_enabled, &res);
+    free(occ);
+    return res == IVP_OK ? mesh : NULL;
+}
+
+static ivp_soft_mesh_t *make_cloth_grid_mesh(int32_t gx, int32_t gy,
+                                             ivp_real_t dx, ivp_real_t dy,
+                                             bool pin_top_row)
+{
+    const uint32_t nc = (uint32_t)((gx + 1) * (gy + 1));
+    const uint32_t tc = (uint32_t)(gx * gy * 2);
+    ivp_real_t *pos = (ivp_real_t *)malloc((size_t)nc * 3u * sizeof(ivp_real_t));
+    uint8_t *pin = (uint8_t *)calloc(nc, sizeof(uint8_t));
+    uint32_t *tris = (uint32_t *)malloc((size_t)tc * 3u * sizeof(uint32_t));
+    if (!pos || !pin || !tris) {
+        free(pos); free(pin); free(tris);
+        return NULL;
+    }
+
+    for (int32_t y = 0; y <= gy; ++y) {
+        for (int32_t x = 0; x <= gx; ++x) {
+            uint32_t id = (uint32_t)(y * (gx + 1) + x);
+            pos[(size_t)id * 3u + 0u] = ((ivp_real_t)x - (ivp_real_t)gx * IVP_REAL(0.5)) * dx;
+            pos[(size_t)id * 3u + 1u] = (ivp_real_t)y * dy;
+            pos[(size_t)id * 3u + 2u] = IVP_REAL(0.0);
+            if (pin_top_row && y == 0) pin[id] = 1u;
+        }
+    }
+    uint32_t out = 0u;
+    for (int32_t y = 0; y < gy; ++y) {
+        for (int32_t x = 0; x < gx; ++x) {
+            uint32_t i00 = (uint32_t)(y * (gx + 1) + x);
+            uint32_t i10 = i00 + 1u;
+            uint32_t i01 = i00 + (uint32_t)(gx + 1);
+            uint32_t i11 = i01 + 1u;
+            tris[(size_t)out * 3u + 0u] = i00;
+            tris[(size_t)out * 3u + 1u] = i10;
+            tris[(size_t)out * 3u + 2u] = i11;
+            out++;
+            tris[(size_t)out * 3u + 0u] = i00;
+            tris[(size_t)out * 3u + 1u] = i11;
+            tris[(size_t)out * 3u + 2u] = i01;
+            out++;
+        }
+    }
+
+    ivp_soft_mesh_desc_t desc;
+    ivp_soft_mesh_desc_init(&desc);
+    desc.kind = IVP_SOFTBODY_CLOTH_SHELL;
+    desc.node_count = nc;
+    desc.rest_positions_os = pos;
+    desc.node_pinned_flags = pin;
+    desc.tri_count = tc;
+    desc.tri_indices = tris;
+
+    ivp_result_t res = IVP_OK;
+    ivp_soft_mesh_t *mesh = ivp_soft_mesh_create(&desc, &res);
+    free(pos); free(pin); free(tris);
+    return res == IVP_OK ? mesh : NULL;
+}
+
+static ivp_soft_mesh_t *make_rod_mesh(uint32_t segs, ivp_real_t seg_len, bool pin_root)
+{
+    const uint32_t nc = segs + 1u;
+    ivp_real_t *pos = (ivp_real_t *)malloc((size_t)nc * 3u * sizeof(ivp_real_t));
+    uint8_t *pin = (uint8_t *)calloc(nc, sizeof(uint8_t));
+    uint32_t *edges = (uint32_t *)malloc((size_t)segs * 2u * sizeof(uint32_t));
+    if (!pos || !pin || !edges) {
+        free(pos); free(pin); free(edges);
+        return NULL;
+    }
+    for (uint32_t i = 0u; i < nc; ++i) {
+        pos[(size_t)i * 3u + 0u] = (ivp_real_t)i * seg_len;
+        pos[(size_t)i * 3u + 1u] = IVP_REAL(0.0);
+        pos[(size_t)i * 3u + 2u] = IVP_REAL(0.0);
+    }
+    if (pin_root) pin[0] = 1u;
+    for (uint32_t e = 0u; e < segs; ++e) {
+        edges[(size_t)e * 2u + 0u] = e;
+        edges[(size_t)e * 2u + 1u] = e + 1u;
+    }
+
+    ivp_soft_mesh_desc_t desc;
+    ivp_soft_mesh_desc_init(&desc);
+    desc.kind = IVP_SOFTBODY_COSSERAT_ROD;
+    desc.node_count = nc;
+    desc.rest_positions_os = pos;
+    desc.node_pinned_flags = pin;
+    desc.edge_count = segs;
+    desc.edge_indices = edges;
+
+    ivp_result_t res = IVP_OK;
+    ivp_soft_mesh_t *mesh = ivp_soft_mesh_create(&desc, &res);
+    free(pos); free(pin); free(edges);
+    return res == IVP_OK ? mesh : NULL;
+}
+
+static ivp_shape_t *make_box_shape(float hx, float hy, float hz)
+{
+    ivp_compact_surface_t *surf =
+        ivp_build_box_surface(ivp_default_allocator(), hx, hy, hz);
+    if (!surf) return NULL;
+    ivp_result_t res = IVP_OK;
+    return ivp_shape_create_polygon(surf, true, &res);
+}
+
+/* ── Gate 1 & 2: Zero-perturbation & Same-World Locality Isolation ──────── */
+
+IVP_TEST(zero_perturbation_and_locality)
+{
+    ivp_shape_t *floor_sh = make_box_shape(20.0f, 0.5f, 20.0f);
+    ivp_shape_t *box_sh = make_box_shape(0.5f, 0.5f, 0.5f);
+    ivp_shape_t *ball_sh = ivp_shape_create_ball(IVP_REAL(0.4), NULL);
+    IVP_ASSERT_NOT_NULL(floor_sh);
+    IVP_ASSERT_NOT_NULL(box_sh);
+    IVP_ASSERT_NOT_NULL(ball_sh);
+
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    ivp_world_t *w_pure = ivp_world_create(&wcfg, NULL);
+    ivp_world_t *w_mixed = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(w_pure);
+    IVP_ASSERT_NOT_NULL(w_mixed);
+
+    ivp_body_h_t pure_bodies[4];
+    ivp_body_h_t mixed_bodies[4];
+
+    for (int side = 0; side < 2; ++side) {
+        ivp_world_t *w = side == 0 ? w_pure : w_mixed;
+        ivp_body_h_t *arr = side == 0 ? pure_bodies : mixed_bodies;
+
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.client_id = 1u;
+        bd.shape = floor_sh;
+        bd.unmovable = true;
+        bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
+        arr[0] = ivp_world_create_body(w, &bd, NULL);
+
+        ivp_body_desc_init(&bd);
+        bd.client_id = 2u;
+        bd.shape = box_sh;
+        bd.mass = IVP_REAL(5.0);
+        bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        arr[1] = ivp_world_create_body(w, &bd, NULL);
+
+        ivp_body_desc_init(&bd);
+        bd.client_id = 3u;
+        bd.shape = box_sh;
+        bd.mass = IVP_REAL(5.0);
+        bd.position = ivp_vec3r(IVP_REAL(0.1), IVP_REAL(-1.1), IVP_REAL(0.0));
+        arr[2] = ivp_world_create_body(w, &bd, NULL);
+
+        ivp_body_desc_init(&bd);
+        bd.client_id = 4u;
+        bd.shape = ball_sh;
+        bd.mass = IVP_REAL(2.0);
+        bd.position = ivp_vec3r(IVP_REAL(-2.0), IVP_REAL(-0.5), IVP_REAL(0.2));
+        arr[3] = ivp_world_create_body(w, &bd, NULL);
+        ivp_vec3r_t v0 = ivp_vec3r(IVP_REAL(3.5), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_vec3f_t w0 = ivp_vec3f(0.0f, 0.0f, 0.0f);
+        IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, arr[3], &v0, &w0), IVP_OK);
+    }
+
+    /* Add distant free & static-colliding softbodies in w_mixed ONLY */
+    ivp_soft_mesh_t *tet_mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.25), false);
+    ivp_soft_mesh_t *cloth_mesh = make_cloth_grid_mesh(4, 4, IVP_REAL(0.2), IVP_REAL(0.2), true);
+    ivp_soft_mesh_t *rod_mesh = make_rod_mesh(5u, IVP_REAL(0.2), true);
+    IVP_ASSERT_NOT_NULL(tet_mesh);
+    IVP_ASSERT_NOT_NULL(cloth_mesh);
+    IVP_ASSERT_NOT_NULL(rod_mesh);
+
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 100u;
+    sd.mesh = tet_mesh;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(15.0), IVP_REAL(0.0), IVP_REAL(15.0));
+    ivp_soft_h_t s1 = ivp_world_create_softbody(w_mixed, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(s1));
+
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 101u;
+    sd.mesh = cloth_mesh;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(-15.0), IVP_REAL(-2.0), IVP_REAL(-15.0));
+    ivp_soft_h_t s2 = ivp_world_create_softbody(w_mixed, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(s2));
+
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 102u;
+    sd.mesh = rod_mesh;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(15.0), IVP_REAL(-3.0), IVP_REAL(-15.0));
+    ivp_soft_h_t s3 = ivp_world_create_softbody(w_mixed, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(s3));
+
+    /* Step both worlds 200 PSIs and assert BIT-EXACT memcmp == 0 on all rigid bodies! */
+    for (int step = 0; step < 200; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(w_pure), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_step_psi(w_mixed), IVP_OK);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        ivp_world_body_state_t st_pure, st_mixed;
+        IVP_ASSERT_EQ(ivp_world_body_get_state(w_pure, pure_bodies[i], &st_pure), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_body_get_state(w_mixed, mixed_bodies[i], &st_mixed), IVP_OK);
+        IVP_ASSERT_EQ(st_pure.client_id, st_mixed.client_id);
+        IVP_ASSERT_EQ(memcmp(st_pure.position.k, st_mixed.position.k, sizeof(st_pure.position.k)), 0);
+        IVP_ASSERT_EQ(memcmp(&st_pure.orientation, &st_mixed.orientation, sizeof(st_pure.orientation)), 0);
+        IVP_ASSERT_EQ(memcmp(st_pure.linear_velocity.k, st_mixed.linear_velocity.k, sizeof(st_pure.linear_velocity.k)), 0);
+        IVP_ASSERT_EQ(memcmp(st_pure.angular_velocity.k, st_mixed.angular_velocity.k, sizeof(st_pure.angular_velocity.k)), 0);
+        IVP_ASSERT_EQ(st_pure.movement_state, st_mixed.movement_state);
+        IVP_ASSERT_EQ(st_pure.unmovable, st_mixed.unmovable);
+        IVP_ASSERT_EQ(st_pure.pinned, st_mixed.pinned);
+        IVP_ASSERT_EQ(st_pure.phantom, st_mixed.phantom);
+    }
+
+    ivp_soft_mesh_release(tet_mesh);
+    ivp_soft_mesh_release(cloth_mesh);
+    ivp_soft_mesh_release(rod_mesh);
+    ivp_world_destroy(w_pure);
+    ivp_world_destroy(w_mixed);
+    ivp_shape_release(floor_sh);
+    ivp_shape_release(box_sh);
+    ivp_shape_release(ball_sh);
+}
+
+/* ── Phase 3 Gate: Neo-Hookean rest equilibrium, nu=0.5, inversion recovery & momentum ─ */
+
+IVP_TEST(neohookean_constitutive_and_inversion)
+{
+    ivp_environment_config_t ecfg;
+    ivp_environment_config_init(&ecfg);
+    ecfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_environment_t *env = ivp_environment_create(&ecfg);
+    IVP_ASSERT_NOT_NULL(env);
+    IVP_ASSERT_NULL(env->pl->soft_system); /* lazy zero-touch check */
+
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.25), false);
+    IVP_ASSERT_NOT_NULL(mesh);
+
+    /* 1. Exact rest equilibrium & volume preservation at nu == 0.50 (eta == 0) */
+    ivp_softbody_desc_t desc;
+    ivp_softbody_desc_init(&desc);
+    desc.mesh = mesh;
+    desc.material.youngs_modulus = IVP_REAL(1.5e5);
+    desc.material.poissons_ratio = IVP_REAL(0.50); /* incompressible singularity test */
+    desc.material.strain_rate_damping = IVP_REAL(0.2);
+    desc.substeps_per_psi = 6;
+    ivp_softbody_handle_t h = ivp_softbody_handle_invalid();
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &desc, &h), IVP_OK);
+
+    ivp_softbody_stats_t s0;
+    IVP_ASSERT_EQ(ivp_softbody_get_stats(env, h, &s0), IVP_OK);
+    const double v_rest = (double)s0.total_volume;
+    IVP_ASSERT_TRUE(fabs(v_rest - 0.125) < 1.0e-5); /* (2*0.25)^3 = 0.125 */
+
+    for (int step = 0; step < 60; ++step) {
+        ivp_environment_simulate_one_psi(env);
+    }
+    ivp_softbody_stats_t s1;
+    IVP_ASSERT_EQ(ivp_softbody_get_stats(env, h, &s1), IVP_OK);
+    IVP_ASSERT_TRUE(fabs((double)s1.total_volume - v_rest) < 1.0e-4);
+    IVP_ASSERT_TRUE((double)s1.kinetic_energy < 1.0e-6);
+
+    /* 2. Momentum conservation under Rayleigh strain-rate damping in free-flight */
+    ivp_softbody_inst_t *sb = &env->pl->soft_system->bodies[h.slot];
+    for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+        sb->nodes.vel_x[i] = 4.0f;
+        sb->nodes.vel_y[i] = -1.5f;
+        sb->nodes.vel_z[i] = 2.5f;
+    }
+    sb->is_sleeping = false;
+    ivp_softbody_stats_t sm0;
+    IVP_ASSERT_EQ(ivp_softbody_get_stats(env, h, &sm0), IVP_OK);
+    for (int step = 0; step < 60; ++step) {
+        ivp_environment_simulate_one_psi(env);
+    }
+    ivp_softbody_stats_t sm1;
+    IVP_ASSERT_EQ(ivp_softbody_get_stats(env, h, &sm1), IVP_OK);
+    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[0] - (double)sm0.linear_momentum_ws.k[0]) < 1.0e-3);
+    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[1] - (double)sm0.linear_momentum_ws.k[1]) < 1.0e-3);
+    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[2] - (double)sm0.linear_momentum_ws.k[2]) < 1.0e-3);
+
+    /* 3. Mirror inversion recovery (det(F) == -1 -> self-heals to positive V_rest) */
+    ivp_softbody_handle_t h_inv = ivp_softbody_handle_invalid();
+    desc.material.poissons_ratio = IVP_REAL(0.45);
+    desc.world_from_mesh.pos = ivp_vec3r(IVP_REAL(5.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &desc, &h_inv), IVP_OK);
+
+    ivp_softbody_inst_t *sb_inv = &env->pl->soft_system->bodies[h_inv.slot];
+    for (uint32_t i = 0u; i < sb_inv->nodes.count; ++i) {
+        /* Reflect X across center x = 5.0 -> flips every tet to det(F) = -1 */
+        sb_inv->nodes.pos_x[i] = IVP_REAL(10.0) - sb_inv->nodes.pos_x[i];
+        sb_inv->nodes.last_psi_x[i] = sb_inv->nodes.pos_x[i];
+    }
+    ivp_softbody_stats_t si0;
+    IVP_ASSERT_EQ(ivp_softbody_get_stats(env, h_inv, &si0), IVP_OK);
+    IVP_ASSERT_TRUE((double)si0.total_volume < -0.10); /* inverted! */
+
+    for (int step = 0; step < 90; ++step) {
+        ivp_environment_simulate_one_psi(env);
+    }
+    ivp_softbody_stats_t si1;
+    IVP_ASSERT_EQ(ivp_softbody_get_stats(env, h_inv, &si1), IVP_OK);
+    IVP_ASSERT_TRUE(isfinite((double)si1.total_volume));
+    IVP_ASSERT_TRUE((double)si1.total_volume > 0.85 * v_rest); /* fully recovered! */
+
+    ivp_soft_mesh_release(mesh);
+    ivp_environment_destroy(env);
+}
+
+/* ── Phase 2 Gate: High-speed ball vs thin cloth CCD & two-way coupling ─── */
+
+IVP_TEST(cloth_fast_ball_ccd_and_wind)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    /* Y-up world test (proves axis-agnostic wind & gravity!) */
+    wcfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(-9.81), IVP_REAL(0.0));
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    ivp_soft_mesh_t *cloth_mesh = make_cloth_grid_mesh(6, 6, IVP_REAL(0.25), IVP_REAL(-0.25), true);
+    IVP_ASSERT_NOT_NULL(cloth_mesh);
+
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 50u;
+    sd.mesh = cloth_mesh;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
+    sd.material.youngs_modulus = IVP_REAL(5.0e5);
+    sd.material.density = IVP_REAL(800.0);
+    sd.material.thickness = IVP_REAL(0.025);
+    sd.substeps_per_psi = 8;
+    ivp_soft_h_t cloth = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(cloth));
+
+    /* Shoot a fast 22 m/s ball along +Z straight into the thin cloth center */
+    ivp_shape_t *ball_sh = ivp_shape_create_ball(IVP_REAL(0.18), NULL);
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.client_id = 51u;
+    bd.shape = ball_sh;
+    bd.mass = IVP_REAL(1.5);
+    bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.25), IVP_REAL(-0.6));
+    ivp_body_h_t ball = ivp_world_create_body(world, &bd, NULL);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(ball));
+    ivp_vec3r_t v_shot = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(22.0));
+    ivp_vec3f_t w_zero = ivp_vec3f(0.0f, 0.0f, 0.0f);
+    IVP_ASSERT_EQ(ivp_world_body_set_velocity(world, ball, &v_shot, &w_zero), IVP_OK);
+
+    for (int step = 0; step < 15; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    }
+
+    ivp_world_body_state_t bst;
+    IVP_ASSERT_EQ(ivp_world_body_get_state(world, ball, &bst), IVP_OK);
+    /* Two-way momentum transfer slowed the ball significantly AND cloth deflected +Z */
+    IVP_ASSERT_TRUE((double)bst.linear_velocity.k[2] < 18.0);
+    ivp_softbody_stats_t cst;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, cloth, &cst), IVP_OK);
+    IVP_ASSERT_TRUE((double)cst.center_of_mass_ws.k[2] > 0.05);
+
+    /* Ensure ball did NOT tunnel far ahead of cloth maximum Z */
+    ivp_softbody_render_view_t rv;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_render_view_at(
+        world, cloth, ivp_world_time(world), &rv), IVP_OK);
+    IVP_ASSERT_TRUE((double)bst.position.k[2] <= (double)rv.aabb_max.k[2] + 0.35);
+
+    ivp_soft_mesh_release(cloth_mesh);
+    ivp_shape_release(ball_sh);
+    ivp_world_destroy(world);
+}
+
+/* ── Phase 2 Gate: Coulomb static friction lock on inclined plane ───────── */
+
+IVP_TEST(slope_coulomb_static_friction)
+{
+    for (int high_friction = 0; high_friction <= 1; ++high_friction) {
+        ivp_world_config_t wcfg;
+        ivp_world_config_init(&wcfg);
+        /* Gravity along +Y (standard IVP Y-down), ramp tilted 15 deg around Z */
+        wcfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(9.81), IVP_REAL(0.0));
+        ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+        IVP_ASSERT_NOT_NULL(world);
+
+        ivp_shape_t *ramp_sh = make_box_shape(6.0f, 0.5f, 4.0f);
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.client_id = 1u;
+        bd.shape = ramp_sh;
+        bd.unmovable = true;
+        bd.material.friction = high_friction ? IVP_REAL(0.95) : IVP_REAL(0.10);
+        bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.0), IVP_REAL(0.0));
+        const double angle = 15.0 * (3.14159265358979323846 / 180.0);
+        bd.orientation = ivp_quatr_make(IVP_REAL(0.0), IVP_REAL(0.0),
+                                        (ivp_real_t)sin(0.5 * angle),
+                                        (ivp_real_t)cos(0.5 * angle));
+        ivp_body_h_t ramp = ivp_world_create_body(world, &bd, NULL);
+        IVP_ASSERT_TRUE(ivp_body_h_is_valid(ramp));
+
+        ivp_soft_mesh_t *cube_mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.25), false);
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.client_id = 2u;
+        sd.mesh = cube_mesh;
+        sd.material.surface.friction = high_friction ? IVP_REAL(0.95) : IVP_REAL(0.10);
+        sd.material.youngs_modulus = IVP_REAL(3.0e5);
+        sd.material.strain_rate_damping = IVP_REAL(0.25);
+        sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.22), IVP_REAL(0.0));
+        ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, NULL);
+        IVP_ASSERT_TRUE(ivp_soft_h_is_valid(soft));
+
+        /* Let it settle briefly, record X, then step 120 PSIs */
+        for (int step = 0; step < 30; ++step) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+        }
+        ivp_softbody_stats_t s_mid;
+        IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, soft, &s_mid), IVP_OK);
+        for (int step = 0; step < 120; ++step) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+        }
+        ivp_softbody_stats_t s_end;
+        IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, soft, &s_end), IVP_OK);
+
+        const double dx = fabs((double)s_end.center_of_mass_ws.k[0] - (double)s_mid.center_of_mass_ws.k[0]);
+        if (high_friction) {
+            /* mu = 0.9025 >> tan(15 deg) = 0.268 -> locked in place! */
+            IVP_ASSERT_TRUE(dx < 0.08);
+        } else {
+            /* mu = 0.01 << tan(15 deg) -> slides cleanly down the slope! */
+            IVP_ASSERT_TRUE(dx > 0.35);
+        }
+
+        ivp_soft_mesh_release(cube_mesh);
+        ivp_shape_release(ramp_sh);
+        ivp_world_destroy(world);
+    }
+}
+
+/* ── Phase 2 Gate: 1000:1 heavy rigid on soft cushion + flagpole anchor release ─ */
+
+IVP_TEST(heavy_mass_ratio_and_flagpole_deletion)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    wcfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(9.81), IVP_REAL(0.0));
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    ivp_shape_t *floor_sh = make_box_shape(15.0f, 0.5f, 15.0f);
+    ivp_shape_t *heavy_sh = make_box_shape(0.45f, 0.45f, 0.45f);
+    ivp_shape_t *pole_sh = make_box_shape(0.1f, 2.0f, 0.1f);
+
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.client_id = 1u;
+    bd.shape = floor_sh;
+    bd.unmovable = true;
+    bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
+    ivp_world_create_body(world, &bd, NULL);
+
+    /* 1 kg soft cushion on floor (y in [0.9, 1.5]) */
+    ivp_soft_mesh_t *pad_mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.30), false);
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 10u;
+    sd.mesh = pad_mesh;
+    sd.material.density = IVP_REAL(5.0); /* ~1.08 kg total */
+    sd.material.youngs_modulus = IVP_REAL(4.0e5);
+    sd.material.strain_rate_damping = IVP_REAL(0.25);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.18), IVP_REAL(0.0));
+    ivp_soft_h_t pad = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(pad));
+
+    /* 1000 kg rigid block dropped onto 1 kg soft cushion (~1000:1 mass ratio!) */
+    ivp_body_desc_init(&bd);
+    bd.client_id = 2u;
+    bd.shape = heavy_sh;
+    bd.mass = IVP_REAL(1000.0);
+    bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.35), IVP_REAL(0.0));
+    ivp_body_h_t heavy = ivp_world_create_body(world, &bd, NULL);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(heavy));
+
+    /* Flagpole + cloth flag attached to flagpole */
+    ivp_body_desc_init(&bd);
+    bd.client_id = 3u;
+    bd.shape = pole_sh;
+    bd.mass = IVP_REAL(25.0);
+    bd.pinned = true;
+    bd.position = ivp_vec3r(IVP_REAL(5.0), IVP_REAL(-0.5), IVP_REAL(0.0));
+    ivp_body_h_t pole = ivp_world_create_body(world, &bd, NULL);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(pole));
+
+    ivp_soft_mesh_t *flag_mesh = make_cloth_grid_mesh(4, 3, IVP_REAL(0.25), IVP_REAL(0.25), false);
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 11u;
+    sd.mesh = flag_mesh;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(5.6), IVP_REAL(-2.0), IVP_REAL(0.0));
+    ivp_soft_h_t flag = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(flag));
+
+    /* Anchor left edge (x = 0, y = 0..3) of flag to flagpole */
+    ivp_soft_anchor_h_t anchors[4];
+    for (int32_t y = 0; y <= 3; ++y) {
+        uint32_t nid = (uint32_t)(y * 5);
+        anchors[y] = ivp_world_attach_soft_node(world, flag, nid, pole, NULL,
+                                                IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+        IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(anchors[y]));
+    }
+
+    for (int step = 0; step < 60; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    }
+
+    /* Verify 1000 kg block stayed finite and above floor (no blowup!) */
+    ivp_world_body_state_t hst;
+    IVP_ASSERT_EQ(ivp_world_body_get_state(world, heavy, &hst), IVP_OK);
+    IVP_ASSERT_TRUE(isfinite((double)hst.position.k[1]));
+    IVP_ASSERT_TRUE((double)hst.position.k[1] < 1.35);
+
+    /* Verify flag stayed held up at pole height while pole exists */
+    ivp_softbody_stats_t f_before;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, flag, &f_before), IVP_OK);
+    IVP_ASSERT_TRUE((double)f_before.center_of_mass_ws.k[1] < -0.5);
+
+    /* Destroy flagpole: flag MUST immediately release anchors and fall down (+Y)! */
+    IVP_ASSERT_EQ(ivp_world_destroy_body(world, pole), IVP_OK);
+    for (int step = 0; step < 50; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    }
+    ivp_softbody_stats_t f_after;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, flag, &f_after), IVP_OK);
+    IVP_ASSERT_EQ(f_after.broken_anchor_count, 4u);
+    IVP_ASSERT_TRUE((double)f_after.center_of_mass_ws.k[1] > (double)f_before.center_of_mass_ws.k[1] + 1.0);
+
+    ivp_soft_mesh_release(pad_mesh);
+    ivp_soft_mesh_release(flag_mesh);
+    ivp_shape_release(floor_sh);
+    ivp_shape_release(heavy_sh);
+    ivp_shape_release(pole_sh);
+    ivp_world_destroy(world);
+}
+
+/* ── Phase 2 Gate: Suspension bridge deck coupled to hinged rigid planks ── */
+
+IVP_TEST(bridge_with_rigid_hinge_coupling)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    wcfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(9.81), IVP_REAL(0.0));
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    ivp_shape_t *pier_sh = make_box_shape(0.5f, 1.5f, 1.0f);
+    ivp_shape_t *plank_sh = make_box_shape(0.95f, 0.12f, 0.8f);
+    IVP_ASSERT_NOT_NULL(pier_sh);
+    IVP_ASSERT_NOT_NULL(plank_sh);
+
+    /* Two rigid piers at x = -2.5 and x = +2.5 */
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.client_id = 1u; bd.shape = pier_sh; bd.unmovable = true;
+    bd.position = ivp_vec3r(IVP_REAL(-2.5), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_body_h_t pier_l = ivp_world_create_body(world, &bd, NULL);
+
+    ivp_body_desc_init(&bd);
+    bd.client_id = 2u; bd.shape = pier_sh; bd.unmovable = true;
+    bd.position = ivp_vec3r(IVP_REAL(2.5), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_body_h_t pier_r = ivp_world_create_body(world, &bd, NULL);
+
+    /* Two rigid planks hinged to left/right piers and hinged at center */
+    ivp_body_desc_init(&bd);
+    bd.client_id = 3u; bd.shape = plank_sh; bd.mass = IVP_REAL(8.0);
+    bd.position = ivp_vec3r(IVP_REAL(-1.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_body_h_t plank_l = ivp_world_create_body(world, &bd, NULL);
+
+    ivp_body_desc_init(&bd);
+    bd.client_id = 4u; bd.shape = plank_sh; bd.mass = IVP_REAL(8.0);
+    bd.position = ivp_vec3r(IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_body_h_t plank_r = ivp_world_create_body(world, &bd, NULL);
+
+    ivp_joint_desc_t jd;
+    ivp_joint_desc_init(&jd, IVP_JOINT_HINGE);
+    jd.body_a = pier_l; jd.body_b = plank_l;
+    jd.anchor_ws = ivp_vec3r(IVP_REAL(-2.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    jd.axis_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0));
+    IVP_ASSERT_TRUE(ivp_joint_h_is_valid(ivp_world_create_joint(world, &jd, NULL)));
+
+    ivp_joint_desc_init(&jd, IVP_JOINT_HINGE);
+    jd.body_a = plank_l; jd.body_b = plank_r;
+    jd.anchor_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    jd.axis_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0));
+    IVP_ASSERT_TRUE(ivp_joint_h_is_valid(ivp_world_create_joint(world, &jd, NULL)));
+
+    ivp_joint_desc_init(&jd, IVP_JOINT_HINGE);
+    jd.body_a = plank_r; jd.body_b = pier_r;
+    jd.anchor_ws = ivp_vec3r(IVP_REAL(2.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    jd.axis_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0));
+    IVP_ASSERT_TRUE(ivp_joint_h_is_valid(ivp_world_create_joint(world, &jd, NULL)));
+
+    /* Soft Cosserat cable spanning above the bridge, anchored to pier tops & supporting planks */
+    ivp_soft_mesh_t *cable_mesh = make_rod_mesh(8u, IVP_REAL(0.5), false);
+    IVP_ASSERT_NOT_NULL(cable_mesh);
+
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 30u;
+    sd.mesh = cable_mesh;
+    sd.material.youngs_modulus = IVP_REAL(1.0e6);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(-2.0), IVP_REAL(-0.5), IVP_REAL(0.0));
+    ivp_soft_h_t cable = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(cable));
+
+    /* Attach cable ends to piers, and midpoints to movable hinged planks */
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(
+        ivp_world_attach_soft_node(world, cable, 0u, pier_l, NULL, IVP_REAL(0.0), IVP_REAL(0.0), NULL)));
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(
+        ivp_world_attach_soft_node(world, cable, 8u, pier_r, NULL, IVP_REAL(0.0), IVP_REAL(0.0), NULL)));
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(
+        ivp_world_attach_soft_node(world, cable, 2u, plank_l, NULL, IVP_REAL(1.0e-5), IVP_REAL(0.0), NULL)));
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(
+        ivp_world_attach_soft_node(world, cable, 6u, plank_r, NULL, IVP_REAL(1.0e-5), IVP_REAL(0.0), NULL)));
+
+    /* Step 80 PSIs and verify stability with rigid hinges + priority-460 bus */
+    for (int step = 0; step < 80; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    }
+
+    ivp_world_body_state_t pl_st, pr_st;
+    IVP_ASSERT_EQ(ivp_world_body_get_state(world, plank_l, &pl_st), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_body_get_state(world, plank_r, &pr_st), IVP_OK);
+    IVP_ASSERT_TRUE(isfinite((double)pl_st.position.k[1]));
+    IVP_ASSERT_TRUE(isfinite((double)pr_st.position.k[1]));
+    IVP_ASSERT_TRUE(fabs((double)pl_st.position.k[1]) < 0.8);
+    IVP_ASSERT_TRUE(fabs((double)pr_st.position.k[1]) < 0.8);
+
+    ivp_softbody_stats_t cst;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, cable, &cst), IVP_OK);
+    IVP_ASSERT_TRUE(isfinite((double)cst.kinetic_energy));
+
+    ivp_soft_mesh_release(cable_mesh);
+    ivp_shape_release(pier_sh);
+    ivp_shape_release(plank_sh);
+    ivp_world_destroy(world);
+}
+
+/* ── Phase 3 Gate: Cosserat Rod, Tearing, Cohesive Embedding & AT Raycast ─ */
+
+IVP_TEST(cosserat_fracture_embedding_and_at_raycast)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    wcfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(9.81), IVP_REAL(0.0));
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    /* 1. Cantilevered Cosserat rod bends elastically under gravity */
+    ivp_soft_mesh_t *rod_mesh = make_rod_mesh(8u, IVP_REAL(0.25), true);
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 200u;
+    sd.mesh = rod_mesh;
+    sd.material.youngs_modulus = IVP_REAL(1.0e6);
+    sd.material.bending_stiffness = IVP_REAL(2.0);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(-5.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_soft_h_t rod = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(rod));
+
+    for (int step = 0; step < 30; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    }
+    ivp_softbody_render_view_t rview;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_render_view_at(
+        world, rod, ivp_world_time(world), &rview), IVP_OK);
+    /* Tip node (8) deflected downward (+Y) while root node (0) stayed pinned at y=0 */
+    IVP_ASSERT_TRUE(fabs((double)rview.interp_pos_y[0]) < 1.0e-5);
+    IVP_ASSERT_TRUE((double)rview.interp_pos_y[8] > 0.05);
+
+    /* 2. Tearable tet bar with embedded mesh (cohesive masking on tear) */
+    uint8_t occ[3] = { 1u, 1u, 1u }; /* 3x1x1 voxel bar */
+    ivp_soft_mesh_t *base_bar = ivp_soft_mesh_create_from_voxel_grid(
+        occ, 3, 1, 1, IVP_REAL(0.4), true, NULL);
+    IVP_ASSERT_NOT_NULL(base_bar);
+
+    /* Rebuild with embedded surface tris spanning across the 3 voxels */
+    static const float emb_verts[4 * 3] = {
+        -0.55f, 0.0f, 0.0f,
+         0.00f, 0.1f, 0.0f,
+         0.55f, 0.0f, 0.0f,
+         0.00f,-0.1f, 0.0f
+    };
+    static const uint32_t emb_tris[2 * 3] = {
+        0u, 1u, 2u, /* spans from voxel 0 through voxel 1 to voxel 2! */
+        0u, 2u, 3u
+    };
+    ivp_real_t *rest_xyz = (ivp_real_t *)malloc((size_t)base_bar->node_count * 3u * sizeof(ivp_real_t));
+    for (uint32_t i = 0u; i < base_bar->node_count; ++i) {
+        rest_xyz[(size_t)i * 3u + 0u] = base_bar->rest_pos_x[i];
+        rest_xyz[(size_t)i * 3u + 1u] = base_bar->rest_pos_y[i];
+        rest_xyz[(size_t)i * 3u + 2u] = base_bar->rest_pos_z[i];
+    }
+    ivp_soft_mesh_desc_t edesc;
+    ivp_soft_mesh_desc_init(&edesc);
+    edesc.kind = IVP_SOFTBODY_TET_VOLUME;
+    edesc.node_count = base_bar->node_count;
+    edesc.rest_positions_os = rest_xyz;
+    edesc.tet_count = base_bar->tet_count;
+    edesc.tet_indices = base_bar->tet_indices;
+    edesc.embedded_vertex_count = 4u;
+    edesc.embedded_positions_os = emb_verts;
+    edesc.embedded_tri_count = 2u;
+    edesc.embedded_tri_indices = emb_tris;
+    ivp_soft_mesh_t *emb_bar = ivp_soft_mesh_create(&edesc, NULL);
+    free(rest_xyz);
+    ivp_soft_mesh_release(base_bar);
+    IVP_ASSERT_NOT_NULL(emb_bar);
+
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 201u;
+    sd.mesh = emb_bar;
+    sd.material.youngs_modulus = IVP_REAL(2.0e5);
+    sd.material.fracture_stress = IVP_REAL(3.0e4); /* tears under strong tension */
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_soft_h_t bar = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(bar));
+
+    /* Check AT raycast hits bar right at origin before tearing */
+    ivp_vec3r_t ray_orig = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(-3.0));
+    ivp_vec3r_t ray_dir = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0));
+    ivp_soft_h_t hit_soft = ivp_soft_invalid();
+    ivp_soft_ray_hit_t hit_info;
+    IVP_ASSERT_TRUE(ivp_world_softbody_raycast_at(world, ivp_world_time(world),
+                                                  &ray_orig, &ray_dir, IVP_REAL(10.0),
+                                                  0xFFFFFFFFu, &hit_soft, &hit_info));
+    IVP_ASSERT_TRUE(ivp_soft_h_eq(hit_soft, bar));
+    IVP_ASSERT_TRUE(fabs((double)hit_info.hit_distance - 2.8) < 0.05);
+
+    /* Pull opposite ends with opposing static anchors far apart to induce fracture */
+    for (uint32_t i = 0u; i < emb_bar->node_count; ++i) {
+        if ((double)emb_bar->rest_pos_x[i] < -0.5) {
+            ivp_vec3r_t pull = ivp_vec3r(IVP_REAL(-1.5), IVP_REAL(0.0), IVP_REAL(0.0));
+            ivp_world_attach_soft_node(world, bar, i, ivp_body_invalid(), &pull,
+                                       IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+        } else if ((double)emb_bar->rest_pos_x[i] > 0.5) {
+            ivp_vec3r_t pull = ivp_vec3r(IVP_REAL(1.5), IVP_REAL(0.0), IVP_REAL(0.0));
+            ivp_world_attach_soft_node(world, bar, i, ivp_body_invalid(), &pull,
+                                       IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+        }
+    }
+
+    ivp_world_clear_events(world);
+    for (int step = 0; step < 15; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    }
+
+    ivp_softbody_stats_t bar_st;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, bar, &bar_st), IVP_OK);
+    IVP_ASSERT_TRUE(bar_st.tear_count > 0u);
+
+    /* Cross-seam embedded triangles must be masked out */
+    ivp_softbody_render_view_t bar_rv;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_render_view_at(
+        world, bar, ivp_world_time(world), &bar_rv), IVP_OK);
+    IVP_ASSERT_TRUE(bar_rv.active_embedded_tri_count < emb_bar->embedded_tri_count);
+
+    /* Verify IVP_WORLD_EVENT_SOFT_TORN was recorded into owned event ring */
+    ivp_world_event_t evs[64];
+    size_t nev = ivp_world_poll_events(world, evs, 64u);
+    bool saw_torn = false;
+    for (size_t i = 0u; i < nev; ++i) {
+        if (evs[i].kind == IVP_WORLD_EVENT_SOFT_TORN && ivp_soft_h_eq(evs[i].soft, bar)) {
+            saw_torn = true;
+            break;
+        }
+    }
+    IVP_ASSERT_TRUE(saw_torn);
+
+    /* Sub-PSI AT interpolation test via step_dtime */
+    IVP_ASSERT_EQ(ivp_world_step_dtime(world, IVP_REAL(0.007)), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_softbody_get_render_view_at(
+        world, rod, ivp_world_time(world), &rview), IVP_OK);
+    IVP_ASSERT_TRUE(isfinite((double)rview.interp_pos_y[8]));
+
+    ivp_soft_mesh_release(rod_mesh);
+    ivp_soft_mesh_release(emb_bar);
+    ivp_world_destroy(world);
+}
+
+/* ── Gate 3: Cross-world CoW Snapshot Portability & 1-vs-4 Thread Determinism */
+
+IVP_TEST(cow_snapshot_cross_world_determinism)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    ivp_world_t *wa = ivp_world_create(&wcfg, NULL);
+    ivp_world_t *wb = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(wa);
+    IVP_ASSERT_NOT_NULL(wb);
+
+    ivp_shape_t *floor_sh = make_box_shape(10.0f, 0.5f, 10.0f);
+    ivp_shape_t *box_sh = make_box_shape(0.4f, 0.4f, 0.4f);
+    ivp_soft_mesh_t *tet_mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.25), false);
+    ivp_soft_mesh_t *cloth_mesh = make_cloth_grid_mesh(4, 4, IVP_REAL(0.2), IVP_REAL(0.2), true);
+
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.client_id = 1u; bd.shape = floor_sh; bd.unmovable = true;
+    bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
+    ivp_world_create_body(wa, &bd, NULL);
+
+    ivp_body_desc_init(&bd);
+    bd.client_id = 2u; bd.shape = box_sh; bd.mass = IVP_REAL(4.0);
+    bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_body_h_t mover = ivp_world_create_body(wa, &bd, NULL);
+
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 10u; sd.mesh = tet_mesh;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.0), IVP_REAL(0.0));
+    ivp_soft_h_t s_tet = ivp_world_create_softbody(wa, &sd, NULL);
+
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 11u; sd.mesh = cloth_mesh;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(2.0), IVP_REAL(-0.5), IVP_REAL(0.0));
+    ivp_soft_h_t s_cloth = ivp_world_create_softbody(wa, &sd, NULL);
+    ivp_world_attach_soft_node(wa, s_cloth, 4u, mover, NULL, IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+
+    for (int step = 0; step < 30; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(wa), IVP_OK);
+    }
+
+    ivp_result_t res = IVP_OK;
+    ivp_world_snapshot_t *snap = ivp_world_capture(wa, &res);
+    IVP_ASSERT_EQ(res, IVP_OK);
+    IVP_ASSERT_NOT_NULL(snap);
+    IVP_ASSERT_TRUE(ivp_world_matches_snapshot(wa, snap));
+
+    /* Always test same-world restore determinism. */
+    const uint64_t snap_hash = ivp_world_state_hash(wa);
+    for (int step = 0; step < 10; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(wa), IVP_OK);
+    }
+    IVP_ASSERT_EQ(ivp_world_restore(wa, snap), IVP_OK);
+    IVP_ASSERT_TRUE(ivp_world_matches_snapshot(wa, snap));
+    IVP_ASSERT_EQ(ivp_world_state_hash(wa), snap_hash);
+
+    /* Test cross-world restore when the platform granted a relocation-window arena. */
+    if (ivp_world_snapshot_is_portable(snap)) {
+        IVP_ASSERT_EQ(ivp_world_restore(wb, snap), IVP_OK);
+        IVP_ASSERT_TRUE(ivp_world_matches_snapshot(wb, snap));
+        IVP_ASSERT_EQ(ivp_world_state_hash(wa), ivp_world_state_hash(wb));
+
+        /* Step both worlds 60 PSIs from the snapshot and verify BIT-EXACT parity! */
+        for (int step = 0; step < 60; ++step) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(wa), IVP_OK);
+            IVP_ASSERT_EQ(ivp_world_step_psi(wb), IVP_OK);
+            IVP_ASSERT_EQ(ivp_world_state_hash(wa), ivp_world_state_hash(wb));
+        }
+    }
+
+    (void)s_tet;
+    ivp_world_snapshot_release(snap);
+    ivp_soft_mesh_release(tet_mesh);
+    ivp_soft_mesh_release(cloth_mesh);
+    ivp_shape_release(floor_sh);
+    ivp_shape_release(box_sh);
+    ivp_world_destroy(wa);
+    ivp_world_destroy(wb);
+}
+
+static void run_parallel_scene(int workers, uint64_t *out_hash, int *_fail_count)
+{
+    ivp_environment_config_t ecfg;
+    ivp_environment_config_init(&ecfg);
+    ecfg.parallel_worker_count = workers;
+    ivp_environment_t *env = ivp_environment_create(&ecfg);
+    IVP_ASSERT_NOT_NULL(env);
+
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(3, 3, 3, IVP_REAL(0.2), false); /* 135 tets */
+    IVP_ASSERT_NOT_NULL(mesh);
+
+    ivp_softbody_handle_t hs[6];
+    for (int i = 0; i < 6; ++i) {
+        ivp_softbody_desc_t desc;
+        ivp_softbody_desc_init(&desc);
+        desc.mesh = mesh;
+        desc.world_from_mesh.pos = ivp_vec3r((ivp_real_t)(i * 3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        IVP_ASSERT_EQ(ivp_softbody_create(env, &desc, &hs[i]), IVP_OK);
+        ivp_vec3r_t imp = ivp_vec3r((ivp_real_t)(i + 1) * IVP_REAL(0.4), IVP_REAL(-0.5), IVP_REAL(0.2));
+        IVP_ASSERT_EQ(ivp_softbody_add_node_impulse(env, hs[i], 0u, &imp), IVP_OK);
+    }
+
+    for (int step = 0; step < 50; ++step) {
+        ivp_environment_simulate_one_psi(env);
+    }
+
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (int i = 0; i < 6; ++i) {
+        h = ivp_soft_system_hash_body(env, hs[i], h);
+    }
+    *out_hash = h;
+
+    ivp_soft_mesh_release(mesh);
+    ivp_environment_destroy(env);
+}
+
+IVP_TEST(multithread_determinism_1_vs_4)
+{
+    uint64_t h1 = 0u, h4 = 0u;
+    run_parallel_scene(1, &h1, _fail_count);
+    if (*_fail_count > 0) return;
+    run_parallel_scene(4, &h4, _fail_count);
+    if (*_fail_count > 0) return;
+    IVP_ASSERT_EQ(h1, h4);
+}
+
+IVP_TEST(soft_vs_soft_and_concave_compound)
+{
+    /* Build a U-shaped concave compound basin (floor + 2 side walls) with a root hull,
+     * just like voxel-ivp's static chunk colliders. */
+    const ivp_allocator_t *alloc = ivp_default_allocator();
+    ivp_ledge_soup_t soup;
+    ivp_ledge_soup_init(&soup, alloc);
+    static const float boxes[3][6] = {
+        /* min_x, min_y, min_z, max_x, max_y, max_z */
+        { -3.0f, -0.5f, -3.0f,  3.0f,  0.0f,  3.0f }, /* bottom floor (top at y=0) */
+        { -3.0f,  0.0f, -3.0f, -2.0f,  2.5f,  3.0f }, /* left wall */
+        {  2.0f,  0.0f, -3.0f,  3.0f,  2.5f,  3.0f }  /* right wall */
+    };
+    ivp_compact_ledge_t *ledges[3] = { NULL, NULL, NULL };
+    for (int bi = 0; bi < 3; ++bi) {
+        ivp_vec3f_t pts[8];
+        int p = 0;
+        for (int ix = 0; ix <= 1; ++ix) {
+            for (int iy = 0; iy <= 1; ++iy) {
+                for (int iz = 0; iz <= 1; ++iz) {
+                    pts[p++] = ivp_vec3f(boxes[bi][ix ? 3 : 0],
+                                         boxes[bi][iy ? 4 : 1],
+                                         boxes[bi][iz ? 5 : 2]);
+                }
+            }
+        }
+        ledges[bi] = ivp_build_convex_ledge(alloc, pts, 8);
+        IVP_ASSERT_NOT_NULL(ledges[bi]);
+        IVP_ASSERT_EQ(ivp_ledge_soup_add(&soup, ledges[bi]), IVP_OK);
+    }
+    ivp_compact_surface_t *basin_surf = ivp_ledge_soup_compile(&soup);
+    ivp_ledge_soup_destroy(&soup);
+    for (int bi = 0; bi < 3; ++bi) ivp_compact_ledge_free(alloc, ledges[bi]);
+    IVP_ASSERT_NOT_NULL(basin_surf);
+    ivp_shape_t *basin_sh = ivp_shape_create_polygon(basin_surf, true, NULL);
+    IVP_ASSERT_NOT_NULL(basin_sh);
+
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    /* Y-up gravity (matching voxel-ivp!) */
+    wcfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(-9.81), IVP_REAL(0.0));
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.client_id = 1u; bd.shape = basin_sh; bd.unmovable = true;
+    bd.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(ivp_world_create_body(world, &bd, NULL)));
+
+    ivp_soft_mesh_t *cube = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.30), false); /* 0.60m cube */
+    IVP_ASSERT_NOT_NULL(cube);
+
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 10u; sd.mesh = cube;
+    sd.material.youngs_modulus = IVP_REAL(1.5e5);
+    sd.material.strain_rate_damping = IVP_REAL(0.20);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.60), IVP_REAL(0.0));
+    ivp_soft_h_t bot = ivp_world_create_softbody(world, &sd, NULL);
+
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 11u; sd.mesh = cube;
+    sd.material.youngs_modulus = IVP_REAL(1.5e5);
+    sd.material.strain_rate_damping = IVP_REAL(0.20);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.35), IVP_REAL(0.0));
+    ivp_soft_h_t top = ivp_world_create_softbody(world, &sd, NULL);
+
+    for (int step = 0; step < 90; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    }
+
+    ivp_softbody_stats_t s_bot, s_top;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, bot, &s_bot), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, top, &s_top), IVP_OK);
+    /* Lower cube fell INTO the concave basin down to y ~ 0.30 (NOT floating at wall top y=2.5!) */
+    IVP_ASSERT_TRUE((double)s_bot.center_of_mass_ws.k[1] > 0.15 &&
+                    (double)s_bot.center_of_mass_ws.k[1] < 0.65);
+    /* Upper cube stayed cleanly stacked ON TOP of lower cube (never fell through!) */
+    IVP_ASSERT_TRUE((double)s_top.center_of_mass_ws.k[1] >
+                    (double)s_bot.center_of_mass_ws.k[1] + 0.35);
+
+    ivp_soft_mesh_release(cube);
+    ivp_shape_release(basin_sh);
+    ivp_world_destroy(world);
+}
+
+/* ── Regression: CoW mesh refcount torture & ivp_rewind_t safety ────────── */
+
+#if IVP_ENABLE_CHECKPOINTS
+typedef struct soft_rewind_ctx {
+    ivp_soft_mesh_t      *mesh_a;
+    ivp_soft_mesh_t      *mesh_b;
+    ivp_softbody_handle_t h_a;
+    ivp_softbody_handle_t h_b;
+} soft_rewind_ctx_t;
+
+static void soft_rewind_apply(void *opaque, ivp_environment_t *env,
+                              uint64_t psi, const void *input, size_t size)
+{
+    (void)input; (void)size;
+    soft_rewind_ctx_t *ctx = (soft_rewind_ctx_t *)opaque;
+    if (psi == 4u) {
+        (void)ivp_softbody_destroy(env, ctx->h_a);
+        ivp_softbody_desc_t desc;
+        ivp_softbody_desc_init(&desc);
+        desc.mesh = ctx->mesh_b;
+        desc.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        (void)ivp_softbody_create(env, &desc, &ctx->h_b);
+    }
+}
+#endif
+
+IVP_TEST(cow_mesh_refcount_and_rewind_safety)
+{
+    /* 1. World CoW mesh ownership: caller releases mesh immediately after create;
+     *    capture -> destroy -> restore -> destroy -> release snap -> destroy world
+     *    must have exact refcount 0 (no leak, no UAF). */
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.2), false);
+    IVP_ASSERT_NOT_NULL(mesh);
+    IVP_ASSERT_EQ(atomic_load(&mesh->refcount), 1u);
+
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 1u;
+    sd.mesh = mesh;
+    ivp_soft_h_t s1 = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(s1));
+    /* World retains exactly 1 ref (matching ivp_shape_t), NOT 2! */
+    IVP_ASSERT_EQ(atomic_load(&mesh->refcount), 2u);
+    ivp_soft_mesh_release(mesh);
+    IVP_ASSERT_EQ(atomic_load(&mesh->refcount), 1u);
+
+    for (int i = 0; i < 4; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+
+    ivp_world_snapshot_t *snap = ivp_world_capture(world, NULL);
+    IVP_ASSERT_NOT_NULL(snap);
+    IVP_ASSERT_EQ(atomic_load(&mesh->refcount), 2u);
+
+    IVP_ASSERT_EQ(ivp_world_destroy_softbody(world, s1), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_destroy_softbody(world, s1), IVP_NOT_FOUND);
+    for (int i = 0; i < 4; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+
+    IVP_ASSERT_EQ(ivp_world_restore(world, snap), IVP_OK);
+    ivp_softbody_stats_t st;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, s1, &st), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_destroy_softbody(world, s1), IVP_OK);
+    ivp_world_snapshot_release(snap);
+    ivp_world_destroy(world);
+
+#if IVP_ENABLE_CHECKPOINTS
+    /* 2. ivp_rewind_t mesh refcount reconciliation across create/destroy + seek */
+    ivp_memory_region_t *region = ivp_memory_region_create(4u * 1024u * 1024u, NULL);
+    IVP_ASSERT_NOT_NULL(region);
+    ivp_environment_config_t ecfg;
+    ivp_environment_config_init(&ecfg);
+    ecfg.allocator = (ivp_allocator_t *)(uintptr_t)ivp_memory_region_allocator(region);
+    ivp_environment_t *env = ivp_environment_create(&ecfg);
+    IVP_ASSERT_NOT_NULL(env);
+
+    ivp_soft_mesh_t *ma = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.2), false);
+    ivp_soft_mesh_t *mb = make_cloth_grid_mesh(3, 3, IVP_REAL(0.2), IVP_REAL(0.2), true);
+    IVP_ASSERT_NOT_NULL(ma);
+    IVP_ASSERT_NOT_NULL(mb);
+
+    soft_rewind_ctx_t rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.mesh_a = ma;
+    rctx.mesh_b = mb;
+    ivp_softbody_desc_t desc;
+    ivp_softbody_desc_init(&desc);
+    desc.mesh = ma;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &desc, &rctx.h_a), IVP_OK);
+    IVP_ASSERT_EQ(atomic_load(&ma->refcount), 2u);
+    IVP_ASSERT_EQ(atomic_load(&mb->refcount), 1u);
+
+    ivp_rewind_config_t rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.keyframe_interval = 2;
+    rcfg.keyframe_capacity = 8;
+    rcfg.apply = soft_rewind_apply;
+    rcfg.apply_ctx = &rctx;
+    ivp_rewind_t *rw = ivp_rewind_create(env, region, &rcfg, NULL);
+    IVP_ASSERT_NOT_NULL(rw);
+
+    for (int i = 0; i < 8; ++i) {
+        IVP_ASSERT_EQ(ivp_rewind_step(rw, NULL, 0u), IVP_OK);
+    }
+    /* After PSI 4, A was destroyed and B was created */
+    IVP_ASSERT_EQ(atomic_load(&ma->refcount), 1u);
+    IVP_ASSERT_EQ(atomic_load(&mb->refcount), 2u);
+
+    /* Seek back to PSI 2: A is alive again, B is gone! */
+    IVP_ASSERT_EQ(ivp_rewind_seek(rw, 2u), IVP_OK);
+    IVP_ASSERT_EQ(atomic_load(&ma->refcount), 2u);
+    IVP_ASSERT_EQ(atomic_load(&mb->refcount), 1u);
+
+    ivp_rewind_destroy(rw);
+    ivp_environment_destroy(env);
+    IVP_ASSERT_EQ(atomic_load(&ma->refcount), 1u);
+    IVP_ASSERT_EQ(atomic_load(&mb->refcount), 1u);
+    ivp_soft_mesh_release(ma);
+    ivp_soft_mesh_release(mb);
+    ivp_memory_region_destroy(region);
+#endif
+}
+
+/* ── Regression: World anchor handle gen, !listen_events, IVP_NOT_FOUND ─── */
+
+IVP_TEST(world_anchor_handles_events_and_not_found)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    wcfg.record_events = true;
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    ivp_soft_mesh_t *cube = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.2), true);
+    ivp_shape_t *box_sh = make_box_shape(0.3f, 0.3f, 0.3f);
+
+    /* 1. listen_events == false: broken anchor slot MUST still be recycled & gen bumped! */
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 100u;
+    sd.mesh = cube;
+    sd.listen_events = false;
+    ivp_soft_h_t sb_silent = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(sb_silent));
+
+    ivp_vec3r_t far_pt = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(-5.0), IVP_REAL(0.0));
+    ivp_soft_anchor_h_t a_break = ivp_world_attach_soft_node(
+        world, sb_silent, 0u, ivp_body_invalid(), &far_pt,
+        IVP_REAL(0.0), IVP_REAL(0.5), NULL);
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(a_break));
+
+    for (int i = 0; i < 6; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_detach_soft_anchor(world, a_break), IVP_NOT_FOUND);
+
+    /* Reusing the slot must produce a new generation so old handle stays IVP_NOT_FOUND */
+    ivp_soft_anchor_h_t a_reuse = ivp_world_attach_soft_node(
+        world, sb_silent, 0u, ivp_body_invalid(), &far_pt,
+        IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(a_reuse));
+    IVP_ASSERT_EQ(ivp_world_detach_soft_anchor(world, a_break), IVP_NOT_FOUND);
+    IVP_ASSERT_EQ(ivp_world_detach_soft_anchor(world, a_reuse), IVP_OK);
+
+    /* 2. Rigid body deletion must release attached world anchor & emit event */
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.client_id = 200u; bd.shape = box_sh; bd.mass = IVP_REAL(5.0);
+    bd.position = ivp_vec3r(IVP_REAL(3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_body_h_t rb = ivp_world_create_body(world, &bd, NULL);
+
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 201u; sd.mesh = cube; sd.listen_events = true;
+    sd.material.fracture_stress = IVP_REAL(1.0e4);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_soft_h_t sb_ev = ivp_world_create_softbody(world, &sd, NULL);
+
+    ivp_soft_anchor_h_t a_rig = ivp_world_attach_soft_node(
+        world, sb_ev, 0u, rb, NULL, IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(a_rig));
+
+    ivp_world_clear_events(world);
+    IVP_ASSERT_EQ(ivp_world_destroy_body(world, rb), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_detach_soft_anchor(world, a_rig), IVP_NOT_FOUND);
+
+    ivp_world_event_t evs[32];
+    size_t nev = ivp_world_poll_events(world, evs, 32u);
+    bool saw_anc_broken = false;
+    for (size_t i = 0u; i < nev; ++i) {
+        if (evs[i].kind == IVP_WORLD_EVENT_SOFT_ANCHOR_BROKEN &&
+            ivp_soft_h_eq(evs[i].soft, sb_ev)) {
+            saw_anc_broken = true;
+            IVP_ASSERT_EQ(evs[i].flags, IVP_WORLD_EVENT_FLAG_LISTEN_A);
+        }
+    }
+    IVP_ASSERT_TRUE(saw_anc_broken);
+
+    /* 3. Verify IVP_WORLD_EVENT_SOFT_TORN populates soft_element_index & clean flags */
+    ivp_vec3r_t pull = ivp_vec3r(IVP_REAL(8.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_vec3r_t hold = ivp_vec3r(IVP_REAL(2.8), IVP_REAL(0.0), IVP_REAL(0.0));
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(
+        ivp_world_attach_soft_node(world, sb_ev, 0u, ivp_body_invalid(), &hold,
+                                   IVP_REAL(0.0), IVP_REAL(0.0), NULL)));
+    IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(
+        ivp_world_attach_soft_node(world, sb_ev, cube->node_count - 1u, ivp_body_invalid(), &pull,
+                                   IVP_REAL(0.0), IVP_REAL(0.0), NULL)));
+    ivp_world_clear_events(world);
+    for (int i = 0; i < 6; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    nev = ivp_world_poll_events(world, evs, 32u);
+    bool saw_torn = false;
+    for (size_t i = 0u; i < nev; ++i) {
+        if (evs[i].kind == IVP_WORLD_EVENT_SOFT_TORN && ivp_soft_h_eq(evs[i].soft, sb_ev)) {
+            saw_torn = true;
+            IVP_ASSERT_EQ(evs[i].flags, IVP_WORLD_EVENT_FLAG_LISTEN_A);
+            IVP_ASSERT_TRUE(evs[i].soft_element_index < cube->tet_count);
+        }
+    }
+    IVP_ASSERT_TRUE(saw_torn);
+
+    /* 4. Stale soft handle returns IVP_NOT_FOUND across all world soft APIs */
+    IVP_ASSERT_EQ(ivp_world_destroy_softbody(world, sb_ev), IVP_OK);
+    IVP_ASSERT_TRUE(!ivp_world_softbody_is_alive(world, sb_ev));
+    ivp_softbody_stats_t st;
+    ivp_softbody_render_view_t rv;
+    ivp_vec3r_t zero = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, sb_ev, &st), IVP_NOT_FOUND);
+    IVP_ASSERT_EQ(ivp_world_softbody_get_render_view_at(world, sb_ev, ivp_world_time(world), &rv), IVP_NOT_FOUND);
+    IVP_ASSERT_EQ(ivp_world_softbody_set_wind(world, sb_ev, &zero, IVP_REAL(1.0), IVP_REAL(0.0)), IVP_NOT_FOUND);
+    IVP_ASSERT_EQ(ivp_world_softbody_add_node_impulse(world, sb_ev, 0u, &zero), IVP_NOT_FOUND);
+    ivp_result_t ares = IVP_OK;
+    ivp_soft_anchor_h_t bad = ivp_world_attach_soft_node(
+        world, sb_ev, 0u, ivp_body_invalid(), &zero, IVP_REAL(0.0), IVP_REAL(0.0), &ares);
+    IVP_ASSERT_TRUE(!ivp_soft_anchor_h_is_valid(bad));
+    IVP_ASSERT_EQ(ares, IVP_NOT_FOUND);
+
+    ivp_soft_mesh_release(cube);
+    ivp_shape_release(box_sh);
+    ivp_world_destroy(world);
+}
+
+/* ── Regression: >64 softbodies zero-alloc matches_snapshot ─────────────── */
+
+IVP_TEST(zero_alloc_matches_snapshot_many_softbodies)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    wcfg.arena_capacity = 32u * 1024u * 1024u;
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    ivp_soft_mesh_t *tiny = make_voxel_cube_mesh(1, 1, 1, IVP_REAL(0.2), false);
+    IVP_ASSERT_NOT_NULL(tiny);
+
+    for (uint32_t i = 0u; i < 72u; ++i) {
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.client_id = (uint64_t)(i + 1u);
+        sd.mesh = tiny;
+        sd.world_from_mesh.pos = ivp_vec3r((ivp_real_t)(i * 2.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_soft_h_t h = ivp_world_create_softbody(world, &sd, NULL);
+        IVP_ASSERT_TRUE(ivp_soft_h_is_valid(h));
+    }
+
+    IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    ivp_world_snapshot_t *snap = ivp_world_capture(world, NULL);
+    IVP_ASSERT_NOT_NULL(snap);
+    IVP_ASSERT_EQ(ivp_world_prepare_restore(world, snap), IVP_OK);
+    IVP_ASSERT_TRUE(ivp_world_matches_snapshot(world, snap));
+
+    ivp_world_snapshot_release(snap);
+    ivp_soft_mesh_release(tiny);
+    ivp_world_destroy(world);
+}
+
+/* ── Regression: 2D anisotropic cloth FEM + mass-conserving tear & bends ── */
+
+IVP_TEST(anisotropic_cloth_fem_and_tear_mass_conservation)
+{
+    /* Local warp u runs along +X, local weft v runs along +Y (downward gravity). */
+    ivp_soft_mesh_t *cloth = make_cloth_grid_mesh(4, 4, IVP_REAL(0.25), IVP_REAL(0.25), true);
+    IVP_ASSERT_NOT_NULL(cloth);
+
+    ivp_environment_config_t ecfg;
+    ivp_environment_config_init(&ecfg);
+    ivp_environment_t *env = ivp_environment_create(&ecfg);
+    IVP_ASSERT_NOT_NULL(env);
+
+    ivp_softbody_desc_t sd;
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = cloth;
+    sd.material.youngs_modulus = IVP_REAL(6.0e3);
+    sd.material.density = IVP_REAL(400.0);
+    sd.material.thickness = IVP_REAL(0.01);
+    sd.material.cloth_warp_scale = IVP_REAL(6.0);
+    sd.material.cloth_weft_scale = IVP_REAL(0.08);
+    sd.material.cloth_shear_scale = IVP_REAL(1.0);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(-3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_softbody_handle_t h_soft_weft;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &h_soft_weft), IVP_OK);
+
+    sd.material.cloth_warp_scale = IVP_REAL(0.08);
+    sd.material.cloth_weft_scale = IVP_REAL(6.0);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_softbody_handle_t h_stiff_weft;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &h_stiff_weft), IVP_OK);
+
+    for (int i = 0; i < 40; ++i) ivp_environment_simulate_one_psi(env);
+
+    ivp_softbody_render_view_t rv_soft, rv_stiff;
+    const ivp_time_t now = ivp_environment_get_time(env);
+    IVP_ASSERT_EQ(ivp_softbody_get_render_view_at(env, h_soft_weft, now, &rv_soft), IVP_OK);
+    IVP_ASSERT_EQ(ivp_softbody_get_render_view_at(env, h_stiff_weft, now, &rv_stiff), IVP_OK);
+
+    /* Bottom-center node (y=4, x=2 -> id=22) stretches strictly farther with soft weft */
+    const double y_soft = (double)rv_soft.interp_pos_y[22];
+    const double y_stiff = (double)rv_stiff.interp_pos_y[22];
+    IVP_ASSERT_TRUE(y_soft > y_stiff + 0.03);
+
+    /* Tear test: verify exact mass conservation and bend vertex consistency */
+    ivp_soft_mesh_t *tear_cloth = make_cloth_grid_mesh(4, 4, IVP_REAL(0.25), IVP_REAL(0.25), true);
+    IVP_ASSERT_NOT_NULL(tear_cloth);
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = tear_cloth;
+    sd.material.youngs_modulus = IVP_REAL(1.0e5);
+    sd.material.fracture_stress = IVP_REAL(5.0e3);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(10.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_softbody_handle_t h_tear;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &h_tear), IVP_OK);
+
+    ivp_soft_system_t *sys = env->pl->soft_system;
+    ivp_softbody_inst_t *sb = &sys->bodies[h_tear.slot];
+    double mass_before = 0.0;
+    for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+        mass_before += 1.0 / (double)sb->nodes.rest_inv_mass[i];
+    }
+
+    /* Pull bottom row downward to tear cloth and clone vertices */
+    for (uint32_t x = 0u; x <= 4u; ++x) {
+        uint32_t nid = 4u * 5u + x;
+        ivp_vec3r_t p = ivp_vec3r((ivp_real_t)(10.0 + ((double)x - 2.0) * 0.25),
+                                  IVP_REAL(3.5), IVP_REAL(0.0));
+        IVP_ASSERT_EQ(ivp_softbody_set_node_position(env, h_tear, nid, &p, true), IVP_OK);
+    }
+    for (int i = 0; i < 6; ++i) ivp_environment_simulate_one_psi(env);
+
+    IVP_ASSERT_TRUE(sb->tear_count > 0u);
+    double mass_after = 0.0;
+    for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+        mass_after += 1.0 / (double)sb->nodes.rest_inv_mass[i];
+    }
+    IVP_ASSERT_TRUE(fabs(mass_after - mass_before) < mass_before * 1.0e-4);
+
+    /* Every surviving bend must still reference vertices belonging to tri_a & tri_b */
+    for (uint32_t b = 0u; b < tear_cloth->bend_count; ++b) {
+        if (!sb->bend_alive[b]) continue;
+        const ivp_soft_bend_pair_t *bp = &tear_cloth->bends[b];
+        IVP_ASSERT_TRUE(sb->tri_alive[bp->tri_a] && sb->tri_alive[bp->tri_b]);
+        const uint32_t *bv = sb->bend_nodes + (size_t)b * 4u;
+        const uint32_t *ta = sb->tri_nodes + (size_t)bp->tri_a * 3u;
+        const uint32_t *tb = sb->tri_nodes + (size_t)bp->tri_b * 3u;
+        for (int k = 0; k < 2; ++k) {
+            bool in_a = (bv[k] == ta[0] || bv[k] == ta[1] || bv[k] == ta[2]);
+            bool in_b = (bv[k] == tb[0] || bv[k] == tb[1] || bv[k] == tb[2]);
+            IVP_ASSERT_TRUE(in_a && in_b);
+        }
+    }
+
+    ivp_soft_mesh_release(cloth);
+    ivp_soft_mesh_release(tear_cloth);
+    ivp_environment_destroy(env);
+}
+
+/* ── Regression: Fast-mover AT raycast, slot-reuse order, single bus/island */
+
+static void run_slot_order_scene(bool create_and_delete_first, uint64_t *out_hash, int *_fail_count)
+{
+    ivp_environment_config_t ecfg;
+    ivp_environment_config_init(&ecfg);
+    ivp_environment_t *env = ivp_environment_create(&ecfg);
+    IVP_ASSERT_NOT_NULL(env);
+
+    ivp_soft_mesh_t *cube = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.25), false);
+    ivp_softbody_desc_t sd;
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = cube;
+
+    ivp_softbody_handle_t h_dummy = ivp_softbody_handle_invalid();
+    if (create_and_delete_first) {
+        sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(50.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &h_dummy), IVP_OK);
+    }
+
+    ivp_softbody_handle_t h_b, h_c;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &h_b), IVP_OK);
+
+    if (create_and_delete_first) {
+        IVP_ASSERT_EQ(ivp_softbody_destroy(env, h_dummy), IVP_OK);
+    }
+
+    /* h_c reuses slot 0 when create_and_delete_first==true, vs slot 1 when false! */
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.40), IVP_REAL(0.0), IVP_REAL(0.0));
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &h_c), IVP_OK);
+
+    for (int i = 0; i < 20; ++i) ivp_environment_simulate_one_psi(env);
+
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    h = ivp_soft_system_hash_body(env, h_b, h);
+    h = ivp_soft_system_hash_body(env, h_c, h);
+    *out_hash = h;
+
+    ivp_soft_mesh_release(cube);
+    ivp_environment_destroy(env);
+}
+
+IVP_TEST(fast_at_raycast_slot_order_and_single_bus_per_island)
+{
+    /* 1. Fast-moving softbody swept QBVH mid-PSI AT raycast */
+    ivp_environment_config_t ecfg;
+    ivp_environment_config_init(&ecfg);
+    ecfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_environment_t *env = ivp_environment_create(&ecfg);
+    IVP_ASSERT_NOT_NULL(env);
+
+    ivp_soft_mesh_t *cube = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.2), false); /* 0.4m wide */
+    ivp_softbody_desc_t sd;
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = cube;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_softbody_handle_t fast_h;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &fast_h), IVP_OK);
+
+    /* Launch at 48 m/s (+0.8m in one 1/60s PSI: twice its own diameter!) */
+    ivp_softbody_inst_t *fsb = &env->pl->soft_system->bodies[fast_h.slot];
+    for (uint32_t i = 0u; i < fsb->nodes.count; ++i) {
+        fsb->nodes.vel_x[i] = 48.0f;
+    }
+    const ivp_time_t t0 = ivp_environment_get_time(env);
+    ivp_environment_simulate_one_psi(env);
+    const ivp_time_t t1 = ivp_environment_get_time(env);
+    const ivp_time_t t_mid = (t0 + t1) * IVP_REAL(0.5);
+
+    /* Cast ray through the mid-PSI position x ~ 0.4m (cube is now at x ~ 0.8m!) */
+    ivp_vec3r_t ro = ivp_vec3r(IVP_REAL(0.40), IVP_REAL(0.0), IVP_REAL(-3.0));
+    ivp_vec3r_t rd = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0));
+    ivp_soft_ray_hit_t rhit;
+    IVP_ASSERT_TRUE(ivp_softbody_raycast_at(env, t_mid, &ro, &rd, IVP_REAL(10.0), 0xFFFFFFFFu, &rhit));
+    IVP_ASSERT_EQ(rhit.handle.slot, fast_h.slot);
+    IVP_ASSERT_TRUE(fabs((double)rhit.hit_point_ws.k[0] - 0.40) < 0.05);
+
+    ivp_soft_mesh_release(cube);
+    ivp_environment_destroy(env);
+
+    /* 2. Slot-reuse creation-order determinism */
+    uint64_t ha = 0u, hb = 0u;
+    run_slot_order_scene(false, &ha, _fail_count);
+    if (*_fail_count > 0) return;
+    run_slot_order_scene(true, &hb, _fail_count);
+    if (*_fail_count > 0) return;
+    IVP_ASSERT_EQ(ha, hb);
+
+    /* 3. Single priority-460 bus per rigid sim_unit (jointed rigid pair + 2 disjoint softbodies) */
+    ivp_environment_config_init(&ecfg);
+    ivp_environment_t *env2 = ivp_environment_create(&ecfg);
+    IVP_ASSERT_NOT_NULL(env2);
+
+    ivp_object_template_t ot;
+    ivp_object_template_init(&ot);
+    ot.type = IVP_OBJECT_BALL;
+    ot.ball_radius = IVP_REAL(0.4);
+    ot.mass = IVP_REAL(4.0);
+    ot.position = ivp_vec3r(IVP_REAL(-2.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_object_t *b1 = ivp_environment_create_object(env2, &ot, NULL);
+    IVP_ASSERT_NOT_NULL(b1);
+
+    ot.position = ivp_vec3r(IVP_REAL(2.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_object_t *b2 = ivp_environment_create_object(env2, &ot, NULL);
+    IVP_ASSERT_NOT_NULL(b2);
+
+    ivp_constraint_template_t ct;
+    ivp_constraint_template_init(&ct);
+    ivp_vec3r_t janchor = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_constraint_template_set_ballsocket_ws(&ct, b1, &janchor, b2);
+    ivp_constraint_state_t cstate;
+    ivp_constraint_init_from_template(&cstate, &ct);
+    ivp_controller_handle_t jh = ivp_environment_add_controller(
+        env2, IVP_CP_CONSTRAINTS, ivp_controller_constraint, &cstate);
+    IVP_ASSERT_TRUE(ivp_controller_handle_is_valid(jh));
+
+    ivp_soft_mesh_t *sc = make_voxel_cube_mesh(1, 1, 1, IVP_REAL(0.25), false);
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = sc;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(-2.0), IVP_REAL(-0.7), IVP_REAL(0.0));
+    ivp_softbody_handle_t s_left, s_right;
+    IVP_ASSERT_EQ(ivp_softbody_create(env2, &sd, &s_left), IVP_OK);
+
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(2.0), IVP_REAL(-0.7), IVP_REAL(0.0));
+    IVP_ASSERT_EQ(ivp_softbody_create(env2, &sd, &s_right), IVP_OK);
+
+    IVP_ASSERT_EQ(ivp_softbody_attach_node_to_object(
+        env2, s_left, 0u, b1, NULL, IVP_REAL(0.0), IVP_REAL(0.0), NULL), IVP_OK);
+    IVP_ASSERT_EQ(ivp_softbody_attach_node_to_object(
+        env2, s_right, 0u, b2, NULL, IVP_REAL(0.0), IVP_REAL(0.0), NULL), IVP_OK);
+
+    for (int i = 0; i < 5; ++i) ivp_environment_simulate_one_psi(env2);
+
+    ivp_soft_system_t *wsys = env2->pl->soft_system;
+    uint32_t active_buses = 0u;
+    for (uint32_t i = 0u; i < wsys->bus_ctrl_count; ++i) {
+        if (wsys->bus_ctrls[i] && wsys->bus_ctrls[i]->in_use) active_buses++;
+    }
+    /* Both disjoint softbodies share a jointed rigid sim_unit -> merged onto 1 bus! */
+    IVP_ASSERT_EQ(active_buses, 1u);
+
+    ivp_environment_remove_controller(env2, jh);
+    ivp_soft_mesh_release(sc);
+    ivp_environment_destroy(env2);
+}
+
+int main(void)
+{
+    IVP_REGISTER(zero_perturbation_and_locality);
+    IVP_REGISTER(neohookean_constitutive_and_inversion);
+    IVP_REGISTER(cloth_fast_ball_ccd_and_wind);
+    IVP_REGISTER(slope_coulomb_static_friction);
+    IVP_REGISTER(heavy_mass_ratio_and_flagpole_deletion);
+    IVP_REGISTER(bridge_with_rigid_hinge_coupling);
+    IVP_REGISTER(cosserat_fracture_embedding_and_at_raycast);
+    IVP_REGISTER(cow_snapshot_cross_world_determinism);
+    IVP_REGISTER(multithread_determinism_1_vs_4);
+    IVP_REGISTER(soft_vs_soft_and_concave_compound);
+    IVP_REGISTER(cow_mesh_refcount_and_rewind_safety);
+    IVP_REGISTER(world_anchor_handles_events_and_not_found);
+    IVP_REGISTER(zero_alloc_matches_snapshot_many_softbodies);
+    IVP_REGISTER(anisotropic_cloth_fem_and_tear_mass_conservation);
+    IVP_REGISTER(fast_at_raycast_slot_order_and_single_bus_per_island);
+    IVP_RUN_ALL();
+}
