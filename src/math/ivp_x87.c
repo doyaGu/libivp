@@ -614,6 +614,16 @@ bool ivp_x87_set_hull_plane_offset(double *const vertices[3], const double origi
     return false;
 }
 
+void ivp_x87_hull_eliminate_row(double *row, const double *tail, double pivot, int count)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t factor = x87_div(fp, x87_load(row[0]), x87_load(pivot));
+    for (int j = 0; j < count; ++j) {
+        const x87_t product = x87_mul(fp, factor, x87_load(tail[j]));
+        row[j + 1] = x87_to_f64(fp, x87_sub(fp, x87_load(row[j + 1]), product));
+    }
+}
+
 double ivp_x87_hull_plane_gauss_offset(const double *point, const double *normal, int dimension)
 {
     const x87_fp_t fp = ivp_x87_arithmetic_fp();

@@ -145,6 +145,7 @@ double ivp_x87_hull_determinant(double *const rows[], int dimension);
 int ivp_x87_hull_determinant_exceeds(double *const rows[], int dimension, double maximum);
 bool ivp_x87_set_hull_plane_offset(double *const vertices[3], const double origin[3],
                                    const double normal[3], double tolerance, double *offset);
+void ivp_x87_hull_eliminate_row(double *row, const double *tail, double pivot, int count);
 double ivp_x87_hull_plane_gauss_offset(const double *point, const double *normal, int dimension);
 double ivp_x87_hull_plane_distance(const double point[3], const double normal[3], double offset);
 int ivp_x87_normalize_hull_plane(double normal[3], unsigned orientation,

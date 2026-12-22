@@ -1089,6 +1089,28 @@ IVP_TEST(x87_constraint_back_substitution_preserves_small_impulses)
     }
 }
 
+IVP_TEST(x87_calm_reference_keeps_the_rotation_residual)
+{
+    const ivp_vec3r_t position = {{0, 0, 0}};
+    const ivp_vec3f_t reference = {{0, 0, 0}};
+    const ivp_quatr_t rotation = {0x1p-53, 0, 0, 0.9999749996886097};
+    const ivp_quatf_t orientation = {0.5f, 0, 0, 1};
+    IVP_ASSERT_TRUE(ivp_x87_calm_reference_exceeded(&position, &reference, &rotation, &orientation,
+                                                    0.5f, 0.01f, 0.005f));
+    IVP_ASSERT_FALSE(ivp_x87_calm_reference_exceeded(&position, &reference, &rotation, &orientation,
+                                                     0.5f, 0.1f, 0.2f));
+}
+
+IVP_TEST(x87_hull_elimination_retains_the_pivot_quotient)
+{
+    double row[] = {1.0, 1.0, 2.0};
+    const double tail[] = {3.0, 6.0};
+    ivp_x87_hull_eliminate_row(row, tail, 3.0, 2);
+    IVP_ASSERT_EQ(row[0], 1.0);
+    IVP_ASSERT_EQ(row[1], 0.0);
+    IVP_ASSERT_EQ(row[2], 0.0);
+}
+
 IVP_TEST(x87_hull_gauss_offset_rounds_after_each_subtraction)
 {
     const double point[] = {1.0, 1.0 + 0x1p-31, 1.0};
@@ -1224,6 +1246,8 @@ int main(void)
     IVP_REGISTER(x87_mutual_energy_keeps_translational_energy_extended);
     IVP_REGISTER(x87_constraint_rotation_error_preserves_small_axes);
     IVP_REGISTER(x87_constraint_back_substitution_preserves_small_impulses);
+    IVP_REGISTER(x87_calm_reference_keeps_the_rotation_residual);
+    IVP_REGISTER(x87_hull_elimination_retains_the_pivot_quotient);
     IVP_REGISTER(x87_hull_gauss_offset_rounds_after_each_subtraction);
     IVP_REGISTER(x87_hull_plane_checks_vertices_before_rounding_the_offset);
     IVP_REGISTER(hull_simplex_compares_before_rounding_the_determinant);

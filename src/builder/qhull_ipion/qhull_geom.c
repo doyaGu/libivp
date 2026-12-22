@@ -540,9 +540,9 @@ LABELreturn_bestnew:
       perform gaussian elimination step
 */
 void qh_gausselim(realT **rows, int numrow, int numcol, boolT *sign, boolT *nearzero) {
-  realT *ai, *ak, *rowp, *pivotrow;
-  realT n, pivot, pivot_abs= 0.0, temp;
-  int i, j, k, pivoti, flip=0;
+  realT *ai, *rowp, *pivotrow;
+  realT pivot, pivot_abs= 0.0, temp;
+  int i, k, pivoti, flip=0;
   
   *nearzero= False;
   for(k= 0; k < numrow; k++) {
@@ -577,10 +577,14 @@ void qh_gausselim(realT **rows, int numrow, int numcol, boolT *sign, boolT *near
     pivot= *pivotrow++;  /* signed value of pivot, and remainder of row */
     for(i= k+1; i < numrow; i++) {
       ai= rows[i] + k;
-      ak= pivotrow;
-      n= (*ai++)/pivot;   /* divzero() not needed since |pivot| >= |*ai| */
-      for(j= numcol - (k+1); j--; )
-	*ai++ -= n * *ak++;
+#if IVP_X87_ARITHMETIC && !REALfloat
+      ivp_x87_hull_eliminate_row(ai, pivotrow, pivot, numcol - (k+1));
+#else
+      const realT *ak= pivotrow;
+      const realT n= (*ai++)/pivot;
+      for (int j= numcol - (k+1); j--; )
+        *ai++ -= n * *ak++;
+#endif
     }
   LABELnextcol:
     ;
