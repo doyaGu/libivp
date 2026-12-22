@@ -1150,6 +1150,21 @@ static x87_t ivp_x87_energy_potential(x87_fp_t fp, double relative_speed,
                    x87_load(0.5));
 }
 
+double ivp_x87_contact_decay(double step)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t logarithm = x87_fyl2x(fp, x87_load(0.9f), x87_ln2(fp));
+    return x87_to_f64(fp, x87_exp(fp, x87_mul(fp, logarithm, x87_load(step))));
+}
+
+double ivp_x87_decay_contact_energy(float *energy, double damp)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t value = x87_mul(fp, x87_load(damp), x87_load(*energy));
+    *energy = x87_to_f32(fp, value);
+    return x87_to_f64(fp, value);
+}
+
 double ivp_x87_mutual_energy(double angular_speed, const double inertia[2], const double inverse_inertia[2],
                              double linear_speed, const double mass[2], const double inverse_mass[2],
                              double *rotational_energy, double *translational_energy)
@@ -1420,10 +1435,8 @@ double ivp_x87_single_contact_impulse(const ivp_vec3f_t *normal, const ivp_vec3f
             }
         }
         if (ok && angular_speed[1]) {
-            double c0_d;
             x87_cert_dd_t d_lin, d_ang;
-            if (x87_cert_dd_to_double(closing, &c0_d) &&
-                x87_cert_dd_dot3(
+            if (x87_cert_dd_dot3(
                     (double)linear_speed[1].k[0], (double)normal->k[0],
                     (double)linear_speed[1].k[1], (double)normal->k[1],
                     (double)linear_speed[1].k[2], (double)normal->k[2], &d_lin) &&
@@ -1431,7 +1444,7 @@ double ivp_x87_single_contact_impulse(const ivp_vec3f_t *normal, const ivp_vec3f
                     (double)angular_speed[1]->k[0], (double)jacobian[1].k[0],
                     (double)angular_speed[1]->k[1], (double)jacobian[1].k[1],
                     (double)angular_speed[1]->k[2], (double)jacobian[1].k[2], &d_ang)) {
-                closing = x87_cert_dd_sub(x87_cert_dd_exact(c0_d), x87_cert_dd_add(d_lin, d_ang));
+                closing = x87_cert_dd_sub(closing, x87_cert_dd_add(d_lin, d_ang));
             } else {
                 ok = false;
             }
@@ -1469,10 +1482,9 @@ double ivp_x87_single_contact_impulse(const ivp_vec3f_t *normal, const ivp_vec3f
                                 ivp_x87_point_dot(fp, x87_load3(angular_speed[0]->k), x87_load3(jacobian[0].k)));
     if (angular_speed[1])
     {
-        /* Only the two-body path reloads the first body's normal velocity from its spill slot. */
         const x87_t second = x87_add(fp, ivp_x87_point_dot(fp, x87_load3(linear_speed[1].k), x87_load3(normal->k)),
                                      ivp_x87_point_dot(fp, x87_load3(angular_speed[1]->k), x87_load3(jacobian[1].k)));
-        closing_speed = x87_sub(fp, x87_round_f64(fp, closing_speed), second);
+        closing_speed = x87_sub(fp, closing_speed, second);
     }
 
     const x87_t offset = x87_sub(fp, x87_load(desired_gap), x87_load(gap));

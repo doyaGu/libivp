@@ -51,6 +51,8 @@ double ivp_x87_contact_gap_velocity(float friction_distance, float gap, double c
                                     double descending_speedup);
 float ivp_x87_accumulate_contact_gap_energy(float energy, float pressure, float previous_gap,
                                             float current_gap);
+double ivp_x87_contact_decay(double step);
+double ivp_x87_decay_contact_energy(float *energy, double damp);
 double ivp_x87_mutual_energy(double angular_speed, const double inertia[2], const double inverse_inertia[2],
                              double linear_speed, const double mass[2], const double inverse_mass[2],
                              double *rotational_energy, double *translational_energy);

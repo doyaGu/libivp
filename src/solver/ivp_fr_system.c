@@ -729,8 +729,12 @@ static double pair_destroy_mutual_energy(ivp_fr_core_pair_t *pair, double d_e)
 static void pair_remove_energy_gained_by_real_friction(ivp_fr_core_pair_t *pair)
 {
     const double damp = ivp_env_get_integrated_energy_damp(ivp_core_env(pair->objs[0]));
+#if IVP_X87_ARITHMETIC
+    const double energy_to_remove = ivp_x87_decay_contact_energy(&pair->integrated_anti_energy, damp);
+#else
     const double energy_to_remove = (double)pair->integrated_anti_energy * damp;
     pair->integrated_anti_energy = (float)energy_to_remove;
+#endif
     if (!(energy_to_remove > 0.0)) return;
     double amount_energy_destr = pair_destroy_mutual_energy(pair, energy_to_remove);
     /* statistic counter, every build (ivp_friction.cxx:1598) */
