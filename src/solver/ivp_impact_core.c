@@ -183,13 +183,18 @@ static void is_do_rescue_push(impact_solver_t *s, const ivp_vec3f_t *push_dir_no
     ivp_vec3f_t world_speed0, world_speed1;
     ivp_core_get_surface_speed_on_test(s->core[0], s->obj_point[0], &s->trans_speed[0], &s->rot_speed[0], &world_speed0);
     ivp_core_get_surface_speed_on_test(s->core[1], s->obj_point[1], &s->trans_speed[1], &s->rot_speed[1], &world_speed1);
-    /* retail: the speed differences stay double, summed z, y, x */
+#if IVP_X87_ARITHMETIC
+    double desired_velo_change = ivp_x87_rescue_velocity(&world_speed0, &world_speed1, &diff_vec_world,
+                                                         s->rescue_speed_impact_solver, panic_mode);
+#else
+    /* The speed differences stay double, summed z, y, x. */
     double dist_velocity =
         ((double)world_speed1.k[2] - (double)world_speed0.k[2]) * (double)diff_vec_world.k[2] +
         ((double)world_speed1.k[1] - (double)world_speed0.k[1]) * (double)diff_vec_world.k[1] +
         ((double)world_speed1.k[0] - (double)world_speed0.k[0]) * (double)diff_vec_world.k[0];
     if (panic_mode && dist_velocity > 0.0) dist_velocity = 0.0;
     double desired_velo_change = (double)s->rescue_speed_impact_solver - dist_velocity;
+#endif
     if (desired_velo_change < 0.0) return;
     /* ivp_impact.cxx:281 "#if 0" translation-only rescue push (with its IVP_IF(1) rescue counter block):
      * off in the reference debug build too, not ported. */
@@ -198,14 +203,14 @@ static void is_do_rescue_push(impact_solver_t *s, const ivp_vec3f_t *push_dir_no
     double speed_change_scalar = 0.0;
     push_vec_world = diff_vec_world;
     if (!s->core[1]->physical_unmoveable) {
-        lvm_vimult3_f(s->m_world_f_core[1], &push_vec_world, &push_vec_obj);
+        lvm_rotate_direction_f(s->m_world_f_core[1], &push_vec_world, &push_vec_obj, true);
         ivp_core_test_push_core(s->core[1], s->obj_point[1], &push_vec_obj, &push_vec_world, &translation_vec, &rotation_vec);
         ivp_core_get_surface_speed_on_test(s->core[1], s->obj_point[1], &translation_vec, &rotation_vec, &speed_change_vec);
         speed_change_scalar += (double)lvf_dot(&push_vec_world, &speed_change_vec);
     }
     if (!s->core[0]->physical_unmoveable) {
         lvf_mult(&push_vec_world, -1.0f);
-        lvm_vimult3_f(s->m_world_f_core[0], &push_vec_world, &push_vec_obj);
+        lvm_rotate_direction_f(s->m_world_f_core[0], &push_vec_world, &push_vec_obj, true);
         ivp_core_test_push_core(s->core[0], s->obj_point[0], &push_vec_obj, &push_vec_world, &translation_vec, &rotation_vec);
         ivp_core_get_surface_speed_on_test(s->core[0], s->obj_point[0], &translation_vec, &rotation_vec, &speed_change_vec);
         speed_change_scalar += (double)lvf_dot(&push_vec_world, &speed_change_vec);
@@ -226,7 +231,7 @@ static void is_do_rescue_push(impact_solver_t *s, const ivp_vec3f_t *push_dir_no
     ivp_vec3f_t obj_push, world_push;
     if (!s->core[0]->physical_unmoveable) {
         lvf_set_multiple(&world_push, &diff_vec_world, (D)-resulting_push);
-        lvm_vimult3_f(s->m_world_f_core[0], &world_push, &obj_push);
+        lvm_rotate_direction_f(s->m_world_f_core[0], &world_push, &obj_push, true);
         ivp_core_test_push_core(s->core[0], s->obj_point[0], &obj_push, &world_push, &s->trans_speed_change[0],
                                 &s->rot_speed_change[0]);
         lvf_add(&s->rot_speed[0], &s->rot_speed_change[0]);
@@ -234,7 +239,7 @@ static void is_do_rescue_push(impact_solver_t *s, const ivp_vec3f_t *push_dir_no
     }
     if (!s->core[1]->physical_unmoveable) {
         lvf_set_multiple(&world_push, &diff_vec_world, (D)resulting_push);
-        lvm_vimult3_f(s->m_world_f_core[1], &world_push, &obj_push);
+        lvm_rotate_direction_f(s->m_world_f_core[1], &world_push, &obj_push, true);
         ivp_core_test_push_core(s->core[1], s->obj_point[1], &obj_push, &world_push, &s->trans_speed_change[1],
                                 &s->rot_speed_change[1]);
         lvf_add(&s->rot_speed[1], &s->rot_speed_change[1]);
@@ -284,7 +289,7 @@ static void is_calc_virt_masses_impact_solver(impact_solver_t *s, const ivp_vec3
     ivp_vec3f_t direction_world = *world_direction_normal;
     for (int i = 1; i >= 0; i--) {
         ivp_vec3f_t direction_obj;
-        lvm_vimult3_f(s->m_world_f_core[i], &direction_world, &direction_obj);
+        lvm_rotate_direction_f(s->m_world_f_core[i], &direction_world, &direction_obj, true);
         s->virt_mass[i] = ivp_core_calc_correct_virt_mass(s->core[i], s->obj_point[i], &direction_obj, &direction_world);
         lvf_mult(&direction_world, -1.0f);
     }

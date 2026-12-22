@@ -142,6 +142,8 @@ float ivp_x87_point_face_distance(const ivp_vec3r_t *normal, const ivp_vec3r_t *
                                   const ivp_vec3f_t *face_point);
 double ivp_x87_rotational_separation_speed(const ivp_vec3f_t *angular_speed,
                                            double radius, double inverse_step);
+double ivp_x87_rescue_velocity(const ivp_vec3f_t *first, const ivp_vec3f_t *second,
+                               const ivp_vec3f_t *direction, float target, bool panic);
 double ivp_x87_impact_iteration_impulse(const double masses[2], double speed);
 float ivp_x87_hull_at(float base, float gradient, float dt);
 float ivp_x87_angular_hull_time(float hull, float center, float gradient, float center_gradient,

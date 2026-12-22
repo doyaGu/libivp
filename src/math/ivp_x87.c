@@ -2221,7 +2221,7 @@ void ivp_x87_inverse_transform_contact_point(const ivp_transform_r_t *transform,
             const x87_cert_dd_t d = x87_cert_dd_sub_f64(x87_cert_dd_exact(w), p);
             if (w == p) {
                 off[axis] = w - p;
-            } else if (!x87_cert_dd_to_double(d, &off[axis])) {
+            } else if (d.lo != 0.0 || !x87_cert_dd_to_double(d, &off[axis])) {
                 ok = false;
                 break;
             }
@@ -2231,9 +2231,9 @@ void ivp_x87_inverse_transform_contact_point(const ivp_transform_r_t *transform,
             for (int axis = 0; axis < 3; ++axis) {
                 x87_cert_dd_t sum;
                 if (!x87_cert_dd_dot3(
-                        off[0], (double)transform->rot.rows[0].k[axis],
                         off[1], (double)transform->rot.rows[1].k[axis],
-                        off[2], (double)transform->rot.rows[2].k[axis], &sum) ||
+                        off[2], (double)transform->rot.rows[2].k[axis],
+                        off[0], (double)transform->rot.rows[0].k[axis], &sum) ||
                     !x87_cert_dd_to_float(sum, &res[axis])) {
                     ok = false;
                     break;
@@ -2252,8 +2252,7 @@ void ivp_x87_inverse_transform_contact_point(const ivp_transform_r_t *transform,
     x87_t offset[3];
     for (int axis = 0; axis < 3; ++axis)
     {
-        const x87_t value = x87_sub(fp, x87_load(world->k[axis]), x87_load(transform->pos.k[axis]));
-        offset[axis] = x87_round_f64(fp, value);
+        offset[axis] = x87_sub(fp, x87_load(world->k[axis]), x87_load(transform->pos.k[axis]));
     }
     for (int axis = 0; axis < 3; ++axis)
     {
@@ -2706,6 +2705,19 @@ double ivp_x87_rotational_separation_speed(const ivp_vec3f_t *angular_speed,
 #endif
     const x87_t displacement = x87_mul(fp, x87_sub(fp, x87_load(1.0), cosine), x87_load(radius));
     return x87_to_f64(fp, x87_mul(fp, displacement, x87_load(inverse_step)));
+}
+
+double ivp_x87_rescue_velocity(const ivp_vec3f_t *first, const ivp_vec3f_t *second,
+                               const ivp_vec3f_t *direction, float target, bool panic)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    x87_vec3_t delta;
+    for (int i = 0; i < 3; ++i)
+        delta.k[i] = x87_sub(fp, x87_load(second->k[i]), x87_load(first->k[i]));
+    const x87_t velocity = ivp_x87_point_dot(fp, delta, x87_load3(direction->k));
+    if (panic && x87_compare(velocity, x87_load(0.0)) == X87_GREATER)
+        return target;
+    return x87_to_f64(fp, x87_sub(fp, x87_load(target), velocity));
 }
 
 double ivp_x87_impact_iteration_impulse(const double masses[2], double speed)
