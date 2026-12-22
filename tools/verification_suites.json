@@ -40,6 +40,8 @@
       "test_great_matrix_port",
       "test_internal_parallel",
       "test_internal_state_stability",
+      "test_lcs_four_column_parity",
+      "test_lcs_parity",
       "test_lvec",
       "test_math",
       "test_math_ext",
@@ -90,7 +92,7 @@
       "expected": {
         "exclude": ["test_benchmark_runner"],
         "platform_tests": {
-          "Darwin": ["test_lcs_parity", "test_parity_compare"],
+          "Darwin": ["test_parity_compare"],
           "Linux": ["test_parity_compare"]
         },
         "scenario_set": null,
@@ -125,7 +127,7 @@
       "expected": {
         "exclude": ["test_benchmark_runner"],
         "platform_tests": {
-          "Darwin": ["test_lcs_parity", "test_parity_compare"],
+          "Darwin": ["test_parity_compare"],
           "Linux": ["test_parity_compare"]
         },
         "scenario_set": null,
@@ -160,7 +162,7 @@
       "expected": {
         "exclude": [],
         "platform_tests": {
-          "Darwin": ["test_lcs_parity", "test_parity_compare"],
+          "Darwin": ["test_parity_compare"],
           "Linux": ["test_parity_compare"]
         },
         "scenario_set": null,
@@ -244,7 +246,7 @@
       "expected": {
         "exclude": ["test_convex_robustness", "test_internal_state_stability", "test_replay_equivalence"],
         "platform_tests": {
-          "Darwin": ["test_lcs_parity", "test_parity_compare"],
+          "Darwin": ["test_parity_compare"],
           "Linux": ["test_parity_compare"]
         },
         "scenario_set": null,
@@ -279,7 +281,7 @@
       "expected": {
         "exclude": [],
         "platform_tests": {
-          "Darwin": ["test_lcs_parity", "test_parity_compare"],
+          "Darwin": ["test_parity_compare"],
           "Linux": ["test_parity_compare"]
         },
         "scenario_set": null,
