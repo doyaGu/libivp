@@ -405,7 +405,8 @@ static void snapshot_frame(FILE *f, int scenario_id, int step, double dt,
 
 
 /* Reference runner build_box_compact_surface: pointsoup of the 8 corners
- * (sx, sy, sz in -1..1 order) through the qhull convex hull builder. */
+ * (sx, sy, sz in -1..1 order) through the qhull convex hull builder.
+ * Keep the half extents in double until Qhull selects the initial simplex. */
 static ivp_compact_surface_t *ref_box_surface(double hx, double hy, double hz)
 {
     double coords[24];
@@ -424,16 +425,18 @@ static ivp_compact_surface_t *ref_box_surface(double hx, double hy, double hz)
 
 /* ── Axis-angle → quaternion ────────────────────────────────────────────── */
 
+/* Scenario inputs are constructed with the host math library by the C++
+ * runner, independently of the simulation's arithmetic mode. */
 static ivp_quatr_t quat_from_axis_angle(ivp_real_t ax, ivp_real_t ay,
                                          ivp_real_t az, ivp_real_t radians)
 {
     ivp_real_t half = radians * IVP_REAL(0.5);
-    ivp_real_t s = ivp_sin(half);
-    ivp_real_t c = ivp_cos(half);
+    ivp_real_t s = (ivp_real_t)sin(half);
+    ivp_real_t c = (ivp_real_t)cos(half);
     return ivp_quatr_make(ax * s, ay * s, az * s, c);
 }
 
-static bool scenario_init_box_surman(float hx, float hy, float hz,
+static bool scenario_init_box_surman(double hx, double hy, double hz,
                                      ivp_compact_surface_t **out_surface,
                                      ivp_surman_polygon_t *out_surman)
 {
@@ -684,7 +687,7 @@ static int run_slope_friction(FILE *out, int steps, double dt, invariant_result_
 
     /* --- Build ramp surface: box 5×0.25×2.5, rotated 30° around Z --- */
     ivp_compact_surface_t *ramp_surface =
-        ref_box_surface(5.0f, 0.25f, 2.5f);
+        ref_box_surface(5.0, 0.25, 2.5);
     if (!ramp_surface) { ivp_environment_destroy(env); return 1; }
 
     ivp_surman_polygon_t ramp_surman;
@@ -803,7 +806,7 @@ static int run_springs(FILE *out, int steps, double dt, invariant_result_t *inv)
     /* --- Ground: static box 15×0.5×15 --- */
     ivp_compact_surface_t *ground_surf = NULL;
     ivp_surman_polygon_t ground_sm;
-    if (!scenario_init_box_surman(15.0f, 0.5f, 15.0f, &ground_surf, &ground_sm)) {
+    if (!scenario_init_box_surman(15.0, 0.5, 15.0, &ground_surf, &ground_sm)) {
         ivp_environment_destroy(env);
         return 1;
     }
@@ -832,7 +835,7 @@ static int run_springs(FILE *out, int steps, double dt, invariant_result_t *inv)
     ivp_surman_polygon_t pillar_sm[2];
 
     ivp_vec3r_set(&tmpl.position, IVP_REAL(-6.0), IVP_REAL(-7.0), IVP_REAL(0.0));
-    ivp_object_t *pillar_l = scenario_create_box(env, &tmpl, 0.5f, 2.0f, 0.5f, &pillar_surf[0], &pillar_sm[0]);
+    ivp_object_t *pillar_l = scenario_create_box(env, &tmpl, 0.5, 2.0, 0.5, &pillar_surf[0], &pillar_sm[0]);
     if (!pillar_l) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(pillar_surf, 2);
@@ -842,7 +845,7 @@ static int run_springs(FILE *out, int steps, double dt, invariant_result_t *inv)
 
     /* --- Pillar R: static box 0.5×2×0.5 at (6,-7,0) --- */
     ivp_vec3r_set(&tmpl.position, IVP_REAL(6.0), IVP_REAL(-7.0), IVP_REAL(0.0));
-    ivp_object_t *pillar_r = scenario_create_box(env, &tmpl, 0.5f, 2.0f, 0.5f, &pillar_surf[1], &pillar_sm[1]);
+    ivp_object_t *pillar_r = scenario_create_box(env, &tmpl, 0.5, 2.0, 0.5, &pillar_surf[1], &pillar_sm[1]);
     if (!pillar_r) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(pillar_surf, 2);
@@ -876,7 +879,7 @@ static int run_springs(FILE *out, int steps, double dt, invariant_result_t *inv)
         ivp_real_t x = IVP_REAL(-6.0) + node_spacing * ((ivp_real_t)i + IVP_REAL(1.0));
         ivp_vec3r_set(&tmpl.position, x, IVP_REAL(-7.0), IVP_REAL(0.0));
         nodes[i] = NULL;
-        if (scenario_init_box_surman(0.5f, 0.5f, 0.5f, &node_surf[i], &node_sm[i])) {
+        if (scenario_init_box_surman(0.5, 0.5, 0.5, &node_surf[i], &node_sm[i])) {
             nodes[i] = ivp_environment_create_object(env, &tmpl, &node_sm[i].base);
         }
         if (!nodes[i]) {
@@ -918,7 +921,7 @@ static int run_springs(FILE *out, int steps, double dt, invariant_result_t *inv)
     /* --- Bungee: dynamic box 0.6×0.6×0.6 at (10,-6,0) --- */
     ivp_compact_surface_t *bungee_surf = NULL;
     ivp_surman_polygon_t bungee_sm;
-    if (!scenario_init_box_surman(0.6f, 0.6f, 0.6f, &bungee_surf, &bungee_sm)) {
+    if (!scenario_init_box_surman(0.6, 0.6, 0.6, &bungee_surf, &bungee_sm)) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(node_surf, N_BRIDGE);
         scenario_free_surfaces(pillar_surf, 2);
@@ -952,7 +955,7 @@ static int run_springs(FILE *out, int steps, double dt, invariant_result_t *inv)
     /* --- Anchor: static box 0.3×0.3×0.3 at (10,-14,0) --- */
     ivp_compact_surface_t *anchor_surf = NULL;
     ivp_surman_polygon_t anchor_sm;
-    if (!scenario_init_box_surman(0.3f, 0.3f, 0.3f, &anchor_surf, &anchor_sm)) {
+    if (!scenario_init_box_surman(0.3, 0.3, 0.3, &anchor_surf, &anchor_sm)) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, bungee_surf);
         scenario_free_surfaces(node_surf, N_BRIDGE);
@@ -1098,7 +1101,7 @@ static int run_rope(FILE *out, int steps, double dt, invariant_result_t *inv)
     /* --- Ground: static box 12×0.5×12 at (0,2,0) --- */
     ivp_compact_surface_t *ground_surf = NULL;
     ivp_surman_polygon_t ground_sm;
-    if (!scenario_init_box_surman(12.0f, 0.5f, 12.0f, &ground_surf, &ground_sm)) {
+    if (!scenario_init_box_surman(12.0, 0.5, 12.0, &ground_surf, &ground_sm)) {
         ivp_environment_destroy(env);
         return 1;
     }
@@ -1125,7 +1128,7 @@ static int run_rope(FILE *out, int steps, double dt, invariant_result_t *inv)
     /* --- Ceiling: static box 1.5×0.3×0.3 at (0,-15,0) --- */
     ivp_compact_surface_t *ceiling_surf = NULL;
     ivp_surman_polygon_t ceiling_sm;
-    if (!scenario_init_box_surman(1.5f, 0.3f, 0.3f, &ceiling_surf, &ceiling_sm)) {
+    if (!scenario_init_box_surman(1.5, 0.3, 0.3, &ceiling_surf, &ceiling_sm)) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, ground_surf);
         return 1;
@@ -1168,7 +1171,7 @@ static int run_rope(FILE *out, int steps, double dt, invariant_result_t *inv)
     for (int i = 0; i < CHAIN_LEN; i++) {
         ivp_real_t y = IVP_REAL(-15.0) + step_y * ((ivp_real_t)i + IVP_REAL(1.0));
         ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), y, IVP_REAL(0.0));
-        links[i] = scenario_create_box(env, &tmpl, 0.2f, 0.55f, 0.2f, &link_surf[i], &link_sm[i]);
+        links[i] = scenario_create_box(env, &tmpl, 0.2, 0.55, 0.2, &link_surf[i], &link_sm[i]);
         if (!links[i]) {
             ivp_environment_destroy(env);
             scenario_free_surfaces(link_surf, CHAIN_LEN);
@@ -1181,7 +1184,7 @@ static int run_rope(FILE *out, int steps, double dt, invariant_result_t *inv)
     /* --- Weight: dynamic box 0.6×0.6×0.6 at chain end --- */
     ivp_compact_surface_t *weight_surf = NULL;
     ivp_surman_polygon_t weight_sm;
-    if (!scenario_init_box_surman(0.6f, 0.6f, 0.6f, &weight_surf, &weight_sm)) {
+    if (!scenario_init_box_surman(0.6, 0.6, 0.6, &weight_surf, &weight_sm)) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(link_surf, CHAIN_LEN);
         ivp_compact_surface_free(NULL, ceiling_surf);
@@ -1292,7 +1295,7 @@ static int run_motor_common(FILE *out, int steps, double dt, invariant_result_t 
     /* --- Ground: static box 15×0.5×15 --- */
     ivp_compact_surface_t *ground_surf = NULL;
     ivp_surman_polygon_t ground_sm;
-    if (!scenario_init_box_surman(15.0f, 0.5f, 15.0f, &ground_surf, &ground_sm)) {
+    if (!scenario_init_box_surman(15.0, 0.5, 15.0, &ground_surf, &ground_sm)) {
         ivp_environment_destroy(env);
         return 1;
     }
@@ -1319,7 +1322,7 @@ static int run_motor_common(FILE *out, int steps, double dt, invariant_result_t 
     /* --- Pedestal: static box 0.15×0.8×0.15 at (0,-5.6,0) --- */
     ivp_compact_surface_t *pedestal_surf = NULL;
     ivp_surman_polygon_t pedestal_sm;
-    if (!scenario_init_box_surman(0.15f, 0.8f, 0.15f, &pedestal_surf, &pedestal_sm)) {
+    if (!scenario_init_box_surman(0.15, 0.8, 0.15, &pedestal_surf, &pedestal_sm)) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, ground_surf);
         return 1;
@@ -1339,7 +1342,7 @@ static int run_motor_common(FILE *out, int steps, double dt, invariant_result_t 
     /* --- Blade: dynamic box 4.0×0.25×0.4 at (0,-6.8,0) --- */
     ivp_compact_surface_t *blade_surf = NULL;
     ivp_surman_polygon_t blade_sm;
-    if (!scenario_init_box_surman(4.0f, 0.25f, 0.4f, &blade_surf, &blade_sm)) {
+    if (!scenario_init_box_surman(4.0, 0.25, 0.4, &blade_surf, &blade_sm)) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, pedestal_surf);
         ivp_compact_surface_free(NULL, ground_surf);
@@ -1404,10 +1407,10 @@ static int run_motor_common(FILE *out, int steps, double dt, invariant_result_t 
     ivp_object_t *targets[N_TARGETS];
     for (int i = 0; i < N_TARGETS; i++) {
         ivp_real_t angle = IVP_REAL(2.0) * IVP_REAL(3.14159265358979323846) * (ivp_real_t)i / (ivp_real_t)N_TARGETS;
-        ivp_real_t x = radius * ivp_cos(angle);
-        ivp_real_t z = radius * ivp_sin(angle);
+        ivp_real_t x = radius * (ivp_real_t)cos(angle);
+        ivp_real_t z = radius * (ivp_real_t)sin(angle);
         ivp_vec3r_set(&tmpl.position, x, target_y, z);
-        targets[i] = scenario_create_box(env, &tmpl, 0.4f, 0.4f, 0.4f, &target_surf[i], &target_sm[i]);
+        targets[i] = scenario_create_box(env, &tmpl, 0.4, 0.4, 0.4, &target_surf[i], &target_sm[i]);
         if (!targets[i]) {
             ivp_environment_destroy(env);
             scenario_free_surfaces(target_surf, N_TARGETS);
@@ -1526,7 +1529,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
     if (!env) return 1;
 
     /* --- Ground: static box 15×0.5×15 at (0,5,0) --- */
-    ivp_compact_surface_t *ground_surf = ref_box_surface(15.0f, 0.5f, 15.0f);
+    ivp_compact_surface_t *ground_surf = ref_box_surface(15.0, 0.5, 15.0);
     if (!ground_surf) { ivp_environment_destroy(env); return 1; }
     ivp_surman_polygon_t ground_sm;
     ivp_surman_polygon_init(&ground_sm, ground_surf);
@@ -1555,7 +1558,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
     ivp_surman_polygon_t wall_sm[2];
 
     ivp_vec3r_set(&tmpl.position, IVP_REAL(-12.0), IVP_REAL(0.0), IVP_REAL(0.0));
-    ivp_object_t *wall_l = scenario_create_box(env, &tmpl, 0.3f, 6.0f, 15.0f, &wall_surf[0], &wall_sm[0]);
+    ivp_object_t *wall_l = scenario_create_box(env, &tmpl, 0.3, 6.0, 15.0, &wall_surf[0], &wall_sm[0]);
     if (!wall_l) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(wall_surf, 2);
@@ -1565,7 +1568,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
 
     /* --- Wall R: static box 0.3×6×15 at (12,0,0) --- */
     ivp_vec3r_set(&tmpl.position, IVP_REAL(12.0), IVP_REAL(0.0), IVP_REAL(0.0));
-    ivp_object_t *wall_r = scenario_create_box(env, &tmpl, 0.3f, 6.0f, 15.0f, &wall_surf[1], &wall_sm[1]);
+    ivp_object_t *wall_r = scenario_create_box(env, &tmpl, 0.3, 6.0, 15.0, &wall_surf[1], &wall_sm[1]);
     if (!wall_r) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(wall_surf, 2);
@@ -1574,7 +1577,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
     }
 
     /* --- Cork: box 0.5×0.5×0.5, mass=0.3 at (-6,-6,0) --- */
-    ivp_compact_surface_t *cork_surf = ref_box_surface(0.5f, 0.5f, 0.5f);
+    ivp_compact_surface_t *cork_surf = ref_box_surface(0.5, 0.5, 0.5);
     if (!cork_surf) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(wall_surf, 2);
@@ -1607,7 +1610,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
     }
 
     /* --- Wood: box 0.6×0.4×0.6, mass=1.0 at (-3,-5,0) --- */
-    ivp_compact_surface_t *wood_surf = ref_box_surface(0.6f, 0.4f, 0.6f);
+    ivp_compact_surface_t *wood_surf = ref_box_surface(0.6, 0.4, 0.6);
     if (!wood_surf) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, cork_surf);
@@ -1662,7 +1665,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
     }
 
     /* --- Steel: box 0.5×0.5×0.5, mass=8.0 at (3,-4,0) --- */
-    ivp_compact_surface_t *steel_surf = ref_box_surface(0.5f, 0.5f, 0.5f);
+    ivp_compact_surface_t *steel_surf = ref_box_surface(0.5, 0.5, 0.5);
     if (!steel_surf) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, wood_surf);
@@ -1699,7 +1702,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
     }
 
     /* --- Brick: box 0.7×0.35×0.5, mass=3.0 at (6,-6,0) --- */
-    ivp_compact_surface_t *brick_surf = ref_box_surface(0.7f, 0.35f, 0.5f);
+    ivp_compact_surface_t *brick_surf = ref_box_surface(0.7, 0.35, 0.5);
     if (!brick_surf) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, steel_surf);
@@ -1730,7 +1733,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
     }
 
     /* --- Foam: box 0.8×0.8×0.8, mass=0.2 at (-4.5,-9,3) --- */
-    ivp_compact_surface_t *foam_surf = ref_box_surface(0.8f, 0.8f, 0.8f);
+    ivp_compact_surface_t *foam_surf = ref_box_surface(0.8, 0.8, 0.8);
     if (!foam_surf) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, brick_surf);
@@ -1763,7 +1766,7 @@ static int run_buoyancy(FILE *out, int steps, double dt, invariant_result_t *inv
     }
 
     /* --- Lead: box 0.4×0.4×0.4, mass=12.0 at (4.5,-8,-3) --- */
-    ivp_compact_surface_t *lead_surf = ref_box_surface(0.4f, 0.4f, 0.4f);
+    ivp_compact_surface_t *lead_surf = ref_box_surface(0.4, 0.4, 0.4);
     if (!lead_surf) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, foam_surf);
@@ -1887,7 +1890,7 @@ static int run_cubes(FILE *out, int steps, double dt, invariant_result_t *inv)
 
     ivp_object_t *objects[N_OBJECTS] = {0};
     const char *types[N_OBJECTS] = {0};
-    objects[0] = scenario_create_box(env, &tmpl, 20.0f, 0.5f, 20.0f, &ground_surf, &ground_sm);
+    objects[0] = scenario_create_box(env, &tmpl, 20.0, 0.5, 20.0, &ground_surf, &ground_sm);
     types[0] = "ground";
     if (!objects[0]) {
         ivp_environment_destroy(env);
@@ -1915,7 +1918,7 @@ static int run_cubes(FILE *out, int steps, double dt, invariant_result_t *inv)
                           IVP_REAL(-2.25 + x * 1.5),
                           IVP_REAL(-2.0 - y * 1.1),
                           IVP_REAL(0.0));
-            objects[idx] = scenario_create_box(env, &tmpl, 0.5f, 0.5f, 0.5f, &cube_surf[idx - 1], &cube_sm[idx - 1]);
+            objects[idx] = scenario_create_box(env, &tmpl, 0.5, 0.5, 0.5, &cube_surf[idx - 1], &cube_sm[idx - 1]);
             types[idx] = "cube";
             if (!objects[idx]) {
                 ivp_environment_destroy(env);
@@ -1971,7 +1974,7 @@ static int run_force_actuator(FILE *out, int steps, double dt, invariant_result_
     tmpl.physical_unmoveable = true;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
-    ivp_object_t *ground = scenario_create_box(env, &tmpl, 20.0f, 0.5f, 20.0f, &ground_surf, &ground_sm);
+    ivp_object_t *ground = scenario_create_box(env, &tmpl, 20.0, 0.5, 20.0, &ground_surf, &ground_sm);
     if (!ground) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, box_surf);
@@ -1991,7 +1994,7 @@ static int run_force_actuator(FILE *out, int steps, double dt, invariant_result_
     tmpl.physical_unmoveable = false;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(-2.0), IVP_REAL(0.0));
-    ivp_object_t *box = scenario_create_box(env, &tmpl, 0.6f, 0.6f, 0.6f, &box_surf, &box_sm);
+    ivp_object_t *box = scenario_create_box(env, &tmpl, 0.6, 0.6, 0.6, &box_surf, &box_sm);
     if (!box) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, box_surf);
@@ -2052,7 +2055,7 @@ static int run_forcefield(FILE *out, int steps, double dt, invariant_result_t *i
     tmpl.physical_unmoveable = true;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
-    ivp_object_t *ground = scenario_create_box(env, &tmpl, 20.0f, 0.5f, 20.0f, &ground_surf, &ground_sm);
+    ivp_object_t *ground = scenario_create_box(env, &tmpl, 20.0, 0.5, 20.0, &ground_surf, &ground_sm);
     if (!ground) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, box_surf);
@@ -2072,7 +2075,7 @@ static int run_forcefield(FILE *out, int steps, double dt, invariant_result_t *i
     tmpl.physical_unmoveable = false;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(-2.0), IVP_REAL(0.0));
-    ivp_object_t *box = scenario_create_box(env, &tmpl, 0.6f, 0.6f, 0.6f, &box_surf, &box_sm);
+    ivp_object_t *box = scenario_create_box(env, &tmpl, 0.6, 0.6, 0.6, &box_surf, &box_sm);
     if (!box) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, box_surf);
@@ -2135,9 +2138,9 @@ static int run_stiff_spring(FILE *out, int steps, double dt, invariant_result_t 
     tmpl.physical_unmoveable = true;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(-4.0), IVP_REAL(-8.0), IVP_REAL(0.0));
-    ivp_object_t *anchor_l = scenario_create_box(env, &tmpl, 0.4f, 0.4f, 0.4f, &anchor_surf[0], &anchor_sm[0]);
+    ivp_object_t *anchor_l = scenario_create_box(env, &tmpl, 0.4, 0.4, 0.4, &anchor_surf[0], &anchor_sm[0]);
     ivp_vec3r_set(&tmpl.position, IVP_REAL(4.0), IVP_REAL(-8.0), IVP_REAL(0.0));
-    ivp_object_t *anchor_r = scenario_create_box(env, &tmpl, 0.4f, 0.4f, 0.4f, &anchor_surf[1], &anchor_sm[1]);
+    ivp_object_t *anchor_r = scenario_create_box(env, &tmpl, 0.4, 0.4, 0.4, &anchor_surf[1], &anchor_sm[1]);
     if (!anchor_l || !anchor_r) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(dyn_surf, 2);
@@ -2158,9 +2161,9 @@ static int run_stiff_spring(FILE *out, int steps, double dt, invariant_result_t 
     tmpl.orientation = ivp_quatr_identity();
 
     ivp_vec3r_set(&tmpl.position, IVP_REAL(-2.0), IVP_REAL(-10.5), IVP_REAL(0.0));
-    ivp_object_t *soft = scenario_create_box(env, &tmpl, 0.5f, 0.5f, 0.5f, &dyn_surf[0], &dyn_sm[0]);
+    ivp_object_t *soft = scenario_create_box(env, &tmpl, 0.5, 0.5, 0.5, &dyn_surf[0], &dyn_sm[0]);
     ivp_vec3r_set(&tmpl.position, IVP_REAL(2.0), IVP_REAL(-10.5), IVP_REAL(0.0));
-    ivp_object_t *stiff = scenario_create_box(env, &tmpl, 0.5f, 0.5f, 0.5f, &dyn_surf[1], &dyn_sm[1]);
+    ivp_object_t *stiff = scenario_create_box(env, &tmpl, 0.5, 0.5, 0.5, &dyn_surf[1], &dyn_sm[1]);
     if (!soft || !stiff) {
         ivp_environment_destroy(env);
         scenario_free_surfaces(dyn_surf, 2);
@@ -2230,7 +2233,7 @@ static int run_collision_filter(FILE *out, int steps, double dt, invariant_resul
     ivp_environment_t *env = scenario_create_environment(&cfg);
     if (!env) return 1;
 
-    ivp_compact_surface_t *ground_surf = ref_box_surface(20.0f, 0.5f, 20.0f);
+    ivp_compact_surface_t *ground_surf = ref_box_surface(20.0, 0.5, 20.0);
     if (!ground_surf) {
         ivp_environment_destroy(env);
         return 1;
@@ -2328,7 +2331,7 @@ static int run_motion_controller(FILE *out, int steps, double dt, invariant_resu
     tmpl.physical_unmoveable = true;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(3.0), IVP_REAL(0.0));
-    ivp_object_t *ground = scenario_create_box(env, &tmpl, 20.0f, 0.5f, 20.0f, &ground_surf, &ground_sm);
+    ivp_object_t *ground = scenario_create_box(env, &tmpl, 20.0, 0.5, 20.0, &ground_surf, &ground_sm);
     if (!ground) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, box_surf);
@@ -2348,7 +2351,7 @@ static int run_motion_controller(FILE *out, int steps, double dt, invariant_resu
     tmpl.physical_unmoveable = false;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(-6.0), IVP_REAL(-4.0), IVP_REAL(0.0));
-    ivp_object_t *box = scenario_create_box(env, &tmpl, 0.7f, 0.7f, 0.7f, &box_surf, &box_sm);
+    ivp_object_t *box = scenario_create_box(env, &tmpl, 0.7, 0.7, 0.7, &box_surf, &box_sm);
     if (!box) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, box_surf);
@@ -2422,7 +2425,7 @@ static int run_phantom(FILE *out, int steps, double dt, invariant_result_t *inv)
     tmpl.physical_unmoveable = true;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
-    ivp_object_t *ground = scenario_create_box(env, &tmpl, 20.0f, 0.5f, 20.0f, &ground_surf, &ground_sm);
+    ivp_object_t *ground = scenario_create_box(env, &tmpl, 20.0, 0.5, 20.0, &ground_surf, &ground_sm);
     if (!ground) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, trigger_surf);
@@ -2432,7 +2435,7 @@ static int run_phantom(FILE *out, int steps, double dt, invariant_result_t *inv)
 
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(-6.0), IVP_REAL(0.0));
     tmpl.no_collision_group = phntm;
-    ivp_object_t *trigger = scenario_create_box(env, &tmpl, 2.5f, 2.5f, 2.5f, &trigger_surf, &trigger_sm);
+    ivp_object_t *trigger = scenario_create_box(env, &tmpl, 2.5, 2.5, 2.5, &trigger_surf, &trigger_sm);
     if (!trigger) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, trigger_surf);
@@ -2526,7 +2529,7 @@ static int run_vehicle(FILE *out, int steps, double dt, invariant_result_t *inv)
     tmpl.physical_unmoveable = true;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(3.0), IVP_REAL(0.0));
-    ivp_object_t *ground = scenario_create_box(env, &tmpl, 30.0f, 0.5f, 30.0f, &ground_surf, &ground_sm);
+    ivp_object_t *ground = scenario_create_box(env, &tmpl, 30.0, 0.5, 30.0, &ground_surf, &ground_sm);
     if (!ground) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, body_surf);
@@ -2546,7 +2549,7 @@ static int run_vehicle(FILE *out, int steps, double dt, invariant_result_t *inv)
     tmpl.physical_unmoveable = false;
     tmpl.orientation = ivp_quatr_identity();
     ivp_vec3r_set(&tmpl.position, IVP_REAL(0.0), IVP_REAL(-4.0), IVP_REAL(0.0));
-    ivp_object_t *body = scenario_create_box(env, &tmpl, 1.6f, 0.35f, 0.8f, &body_surf, &body_sm);
+    ivp_object_t *body = scenario_create_box(env, &tmpl, 1.6, 0.35, 0.8, &body_surf, &body_sm);
     if (!body) {
         ivp_environment_destroy(env);
         ivp_compact_surface_free(NULL, body_surf);
@@ -3949,8 +3952,8 @@ static void c2_add(c2_scene_t *sc, ivp_object_t *obj, const char *type)
 static ivp_quatr_t c2_quat(double ax, double ay, double az, double radians)
 {
     const double half = 0.5 * radians;
-    const double s = ivp_sind(half);
-    const double c = ivp_cosd(half);
+    const double s = sin(half);
+    const double c = cos(half);
     return ivp_quatr_make((ivp_real_t)(ax * s), (ivp_real_t)(ay * s), (ivp_real_t)(az * s), (ivp_real_t)c);
 }
 
