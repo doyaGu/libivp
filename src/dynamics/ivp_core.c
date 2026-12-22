@@ -776,7 +776,7 @@ static bool calm_reference_exceeded(const ivp_core_t *core, int index, const ivp
 #else
     if (lvp_quad_distance_f(&core->pos_world_f_core_last_psi, position) > translation_limit * translation_limit)
         return true;
-    const double angle = ivp_quat_estimate_qdiff(rotation, orientation);
+    const double angle = (double)ivp_quat_estimate_qdiff(rotation, orientation);
     return angle * radius * radius > rotation_limit * rotation_limit;
 #endif
 }

@@ -143,7 +143,7 @@ static inline void ivp_vec3r_cross(ivp_vec3r_t *out, const ivp_vec3r_t *a,
 #endif
 
 static inline ivp_real_t ivp_vec3r_quad_length(const ivp_vec3r_t *v) {
-    const double x = v->k[0], y = v->k[1], z = v->k[2];
+    const double x = (double)v->k[0], y = (double)v->k[1], z = (double)v->k[2];
     return (ivp_real_t)(x * x + y * y + z * z);
 }
 

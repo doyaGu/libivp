@@ -28,7 +28,7 @@ static inline double vec3r_quad_length_ref(const ivp_vec3r_t *v) {
 #elif IVP_X87_ARITHMETIC
     return ivp_x87_length_squared3f(v->k);
 #else
-    const double x = v->k[0], y = v->k[1], z = v->k[2];
+    const double x = (double)v->k[0], y = (double)v->k[1], z = (double)v->k[2];
     return x * x + y * y + z * z;
 #endif
 }
@@ -336,7 +336,7 @@ double ivp_vec3f_quad_length(const ivp_vec3f_t *v) {
 #if IVP_X87_ARITHMETIC
     return ivp_x87_length_squared3f(v->k);
 #else
-    const double x = v->k[0], y = v->k[1], z = v->k[2];
+    const double x = (double)v->k[0], y = (double)v->k[1], z = (double)v->k[2];
     return x * x + y * y + z * z;
 #endif
 }

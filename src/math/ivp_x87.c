@@ -2716,7 +2716,7 @@ double ivp_x87_rescue_velocity(const ivp_vec3f_t *first, const ivp_vec3f_t *seco
         delta.k[i] = x87_sub(fp, x87_load(second->k[i]), x87_load(first->k[i]));
     const x87_t velocity = ivp_x87_point_dot(fp, delta, x87_load3(direction->k));
     if (panic && x87_compare(velocity, x87_load(0.0)) == X87_GREATER)
-        return target;
+        return (double)target;
     return x87_to_f64(fp, x87_sub(fp, x87_load(target), velocity));
 }
 
@@ -2775,7 +2775,7 @@ void ivp_x87_rotate_direction3f(const double rotation[3][3], bool transpose,
         /* IVP_U_Float_Point spills the third projection to double before storing it. */
         const x87_t sum = axis == 0 ? x87_add(fp, x87_add(fp, y, z), x)
                                     : x87_add(fp, x87_add(fp, x, y), z);
-        output[axis] = x87_to_f32(fp, axis == 2 ? x87_round_f64(fp, sum) : sum);
+        output[axis] = (double)x87_to_f32(fp, axis == 2 ? x87_round_f64(fp, sum) : sum);
     }
 }
 

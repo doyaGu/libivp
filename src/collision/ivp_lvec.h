@@ -92,7 +92,7 @@ static inline D lvf_quad_length(const ivp_vec3f_t *a) {
 #if IVP_X87_ARITHMETIC
     return (D)ivp_x87_length_squared3f(a->k);
 #else
-    const double x = a->k[0], y = a->k[1], z = a->k[2];
+    const double x = (double)a->k[0], y = (double)a->k[1], z = (double)a->k[2];
     return (D)(x * x + y * y + z * z);
 #endif
 }
@@ -550,7 +550,7 @@ static inline void lvm_rotate_direction_f(const ivp_transform_r_t *m, const ivp_
 {
 #if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
     double rotation[3][3], result[3];
-    const double input[3] = { in->k[0], in->k[1], in->k[2] };
+    const double input[3] = { (double)in->k[0], (double)in->k[1], (double)in->k[2] };
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j)
             rotation[i][j] = m->rot.rows[i].k[j];
