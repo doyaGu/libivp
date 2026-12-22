@@ -155,6 +155,13 @@ static bool cls_calc_unscaled_KK_vals(const kk_input_t *in, kk_result_t *result)
         ivp_vec3r_t K_area, L_area;
         lvp_cross(&K_area, &in->Kvec_Los, norm);
         lvp_cross(&L_area, &in->Lvec_Los, norm);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+        ivp_vec3r_t start, end;
+        lvp_set_f(&start, &in->L_Los[0]);
+        lvp_set_f(&end, &in->L_Los[1]);
+        ivp_x87_edge_interval(K_area.k, start.k, end.k, in->K_Los[0].k, result->checks_L);
+        ivp_x87_edge_interval(L_area.k, in->K_Los[0].k, in->K_Los[1].k, start.k, result->checks_K);
+#else
         D a, b, x, ab;
         a = lvp_dot_f(&K_area, &in->L_Los[0]);
         b = lvp_dot_f(&K_area, &in->L_Los[1]);
@@ -168,6 +175,7 @@ static bool cls_calc_unscaled_KK_vals(const kk_input_t *in, kk_result_t *result)
         ab = a - b;
         result->checks_K[0] = (float)((a - x) * ab);
         result->checks_K[1] = (float)((x - b) * ab);
+#endif
         return true;
     }
     IVP_IF(1) {   /* ivp_compact_ledge_solver.cxx:518 */
@@ -665,12 +673,17 @@ static ivp_mrc_type_t p_minimize_Leave_PF(mms_t *m, const ivp_compact_edge_t *P,
             ivp_vec3f_t wenext = clp_f(e, c_P);
             ivp_vec3r_t vec_Pos;
             lvp_subtract2_ff(&vec_Pos, &wenext, &we);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+            if (ivp_x87_improve_edge_gradient(vec_Pos.k, hesse_vec_Pos.k, false, &min_d_pos))
+                min_edge = e;
+#else
             D dist = lvp_dot(&hesse_vec_Pos, &vec_Pos);
             if (dist < 0) {
                 D e_qlen = lvp_quad_length(&vec_Pos);
                 dist *= (D)lv_isqrt_float((float)e_qlen);
                 if (dist < min_d_pos) { min_edge = e; min_d_pos = dist; }
             }
+#endif
             if (e == Pm) break;
         }
     }
@@ -831,7 +844,11 @@ static ivp_mrc_type_t p_minimize_Leave_KK(mms_t *m, const ivp_compact_edge_t *K,
     for (int i = 0; i <= 3; i++) {
         leave_kk_case_t *c = &cases[i];
         cls_calc_hesse_vec_object_not_normized(c->F, edge_ledge(c->F), &c->hesse_Fos);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+        float side_check_dist = ivp_x87_edge_side(c->H_Fos->k, c->hesse_Fos.k);
+#else
         float side_check_dist = (float)lvp_dot(c->H_Fos, &c->hesse_Fos);
+#endif
         int reverse = signbit(side_check_dist) ? 1 : 0;
         reverse ^= (i >> 1) ^ side;
         reverse_side_check[i] = reverse != 0;
@@ -1271,11 +1288,16 @@ static ivp_mrc_type_t p_minimize_Leave_PK(mms_t *m, const ivp_compact_edge_t *P,
         ivp_vec3r_t e_vec_Pos;
         ivp_vec3f_t ep = clp_f(e, c_P);
         lvp_subtract2_ff(&e_vec_Pos, &ep, &p_os);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+        if (ivp_x87_improve_edge_gradient(e_vec_Pos.k, Lot2.k, true, &max_s_val))
+            NKmax = e;
+#else
         D angle = lvp_dot(&e_vec_Pos, &Lot2);
         if (angle > 0) {
             angle *= (D)lv_isqrt_float((float)lvp_quad_length(&e_vec_Pos));
             if (angle > max_s_val) { max_s_val = angle; NKmax = e; }
         }
+#endif
         if (e == Pm) break;
     }
     while (NKmax != NULL) {

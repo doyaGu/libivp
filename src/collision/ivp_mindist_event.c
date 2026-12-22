@@ -192,9 +192,9 @@ static D sv_pf_coll(solver3d_t *t, const ivp_transform_r_t *A, const ivp_transfo
     return ivp_x87_point_plane_separation(A, &t->v[0], B, &t->v[2], &t->v[1]);
 #else
     ivp_vec3r_t point_world, hesse_world, point_of_area_world, d;
-    lvm_vmult4(A, &t->v[0], &point_world);
-    lvm_vmult4(B, &t->v[2], &point_of_area_world);
-    lvm_vmult3(B, &t->v[1], &hesse_world);
+    ivp_transform_point(&point_world, A, &t->v[0]);
+    ivp_transform_point(&point_of_area_world, B, &t->v[2]);
+    ivp_mat3r_vmult(&hesse_world, &B->rot, &t->v[1]);
     lvp_subtract2(&d, &point_world, &point_of_area_world);
     return lvp_dot(&d, &hesse_world);
 #endif
@@ -207,8 +207,8 @@ static D sv_vec_parallel_area(solver3d_t *t, const ivp_transform_r_t *A, const i
     return ivp_x87_edge_face_projection(&A->rot, &t->v[0], &B->rot, &t->v[1]);
 #else
     ivp_vec3r_t vec_world, hesse_world;
-    lvm_vmult3(A, &t->v[0], &vec_world);
-    lvm_vmult3(B, &t->v[1], &hesse_world);
+    ivp_mat3r_vmult(&vec_world, &A->rot, &t->v[0]);
+    ivp_mat3r_vmult(&hesse_world, &B->rot, &t->v[1]);
     return lvp_dot(&vec_world, &hesse_world);
 #endif
 }
@@ -216,42 +216,61 @@ static D sv_vec_parallel_area(solver3d_t *t, const ivp_transform_r_t *A, const i
 /* DISTANCE_OF_TWO_POINTS: v[0]=A_object, v[1]=B_object, v[2]=normized_direction_world_at_t0 */
 static D sv_distance_of_two_points(solver3d_t *t, const ivp_transform_r_t *A, const ivp_transform_r_t *B)
 {
-    ivp_vec3r_t A_world, B_world, dir_world;
-    lvm_vmult4(A, &t->v[0], &A_world);
-    lvm_vmult4(B, &t->v[1], &B_world);
+    ivp_vec3r_t A_world, B_world;
+    ivp_transform_point(&A_world, A, &t->v[0]);
+    ivp_transform_point(&B_world, B, &t->v[1]);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    return ivp_x87_point_distance(A_world.k, B_world.k, t->v[2].k);
+#else
+    ivp_vec3r_t dir_world;
     lvp_subtract2(&dir_world, &B_world, &A_world);
     D res = lvp_quad_length(&dir_world);
     const D linear_factor = 1.2f;
     D linear_dist = lvp_dot(&dir_world, &t->v[2]) * linear_factor;
     if (linear_dist * (D)fabs((double)linear_dist) < res) return linear_dist;
     return LV_SQRT(res);
+#endif
 }
 
 /* S_VALS: v[0]=P_object, v[1]=K_object, v[2]=K_vec_object */
 static D sv_s_vals(solver3d_t *t, const ivp_transform_r_t *A, const ivp_transform_r_t *B)
 {
-    ivp_vec3r_t P_world, K_world, K_vec_world, PK;
-    lvm_vmult4(A, &t->v[0], &P_world);
-    lvm_vmult4(B, &t->v[1], &K_world);
-    lvm_vmult3(B, &t->v[2], &K_vec_world);
+    ivp_vec3r_t P_world, K_world, K_vec_world;
+    ivp_transform_point(&P_world, A, &t->v[0]);
+    ivp_transform_point(&K_world, B, &t->v[1]);
+    ivp_mat3r_vmult(&K_vec_world, &B->rot, &t->v[2]);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    return ivp_x87_edge_projection(P_world.k, K_world.k, K_vec_world.k);
+#else
+    ivp_vec3r_t PK;
     lvp_subtract2(&PK, &K_world, &P_world);
     return lvp_dot(&PK, &K_vec_world);
+#endif
 }
 
 /* PK_KK: v[0]=P_object, v[1]=P_ne_vec_object, v[2]=K_object, v[3]=K_vec_object */
 static D sv_pk_kk(solver3d_t *t, const ivp_transform_r_t *A, const ivp_transform_r_t *B)
 {
-    ivp_vec3r_t P_world, P_ne_vec_world, K_world, K_vec_world, KP, Lot, Lot2;
-    lvm_vmult4(A, &t->v[0], &P_world);
-    lvm_vmult3(A, &t->v[1], &P_ne_vec_world);
-    lvm_vmult4(B, &t->v[2], &K_world);
-    lvm_vmult3(B, &t->v[3], &K_vec_world);
+    ivp_vec3r_t P_world, P_ne_vec_world, K_world, K_vec_world, Lot2;
+    ivp_transform_point(&P_world, A, &t->v[0]);
+    ivp_mat3r_vmult(&P_ne_vec_world, &A->rot, &t->v[1]);
+    ivp_transform_point(&K_world, B, &t->v[2]);
+    ivp_mat3r_vmult(&K_vec_world, &B->rot, &t->v[3]);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    ivp_x87_edge_perpendicular(P_world.k, K_world.k, K_vec_world.k, Lot2.k);
+#else
+    ivp_vec3r_t KP, Lot;
     lvp_subtract2(&KP, &P_world, &K_world);
     lvp_cross(&Lot, &K_vec_world, &KP);
     /* retail: double cross product, normize(), then a z, y, x dot */
     lvp_cross(&Lot2, &Lot, &K_vec_world);
+#endif
     (void)lvp_normize(&Lot2);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    return ivp_x87_dot_product_backward(P_ne_vec_world.k, Lot2.k, 3);
+#else
     return P_ne_vec_world.k[2] * Lot2.k[2] + P_ne_vec_world.k[1] * Lot2.k[1] + P_ne_vec_world.k[0] * Lot2.k[0];
+#endif
 }
 
 /* PK_COLL: f[0]=P_object, f[1]=K_object, v[0]=K_vec_object, v[1]=K_Lot_object, scalar=plane_offset */
@@ -260,23 +279,31 @@ static D sv_pk_coll(solver3d_t *t, const ivp_transform_r_t *A, const ivp_transfo
     ivp_vec3r_t P_world, K_world, K_vec_world, K_Lot_world, PK, H;
     lvm_vmult4_fp(A, &t->f[0], &P_world);
     lvm_vmult4_fp(B, &t->f[1], &K_world);
-    lvm_vmult3(B, &t->v[0], &K_vec_world);
-    lvm_vmult3(B, &t->v[1], &K_Lot_world);
+    ivp_mat3r_vmult(&K_vec_world, &B->rot, &t->v[0]);
+    ivp_mat3r_vmult(&K_Lot_world, &B->rot, &t->v[1]);
     lvp_subtract2(&PK, &K_world, &P_world);
     lvp_cross(&H, &PK, &K_vec_world);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    return ivp_x87_point_edge_distance(H.k, K_Lot_world.k, t->scalar);
+#else
     D res = lvp_real_length(&H);
     D res2 = lvp_dot(&H, &K_Lot_world) + t->scalar;
     if (res2 < res) return res2;
     return res;
+#endif
 }
 
 /* PF_NPF: v[0]=vec_object, v[1]=hesse_of_area_object */
 static D sv_pf_npf(solver3d_t *t, const ivp_transform_r_t *A, const ivp_transform_r_t *B)
 {
     ivp_vec3r_t hesse_world, hesse_other_object;
-    lvm_vmult3(B, &t->v[1], &hesse_world);
-    lvm_vimult3(A, &hesse_world, &hesse_other_object);
+    ivp_mat3r_vmult(&hesse_world, &B->rot, &t->v[1]);
+    ivp_mat3r_vimult(&hesse_other_object, &A->rot, &hesse_world);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    return ivp_x87_dot_product_forward(hesse_other_object.k, t->v[0].k, 3);
+#else
     return lvp_dot(&hesse_other_object, &t->v[0]);
+#endif
 }
 
 /* KK_COLL: v[0]=k_point_object, v[1]=k_vec_object, v[2]=l_point_object, v[3]=l_vec_object, scalar=side */
@@ -286,10 +313,10 @@ static D sv_kk_coll(solver3d_t *t, const ivp_transform_r_t *K, const ivp_transfo
     return ivp_x87_edge_edge_separation(K, t->v, L, t->v + 2, t->scalar);
 #else
     ivp_vec3r_t k_vec_world, l_vec_world, k_point_world, l_point_world, H;
-    lvm_vmult3(K, &t->v[1], &k_vec_world);
-    lvm_vmult4(K, &t->v[0], &k_point_world);
-    lvm_vmult3(L, &t->v[3], &l_vec_world);
-    lvm_vmult4(L, &t->v[2], &l_point_world);
+    ivp_mat3r_vmult(&k_vec_world, &K->rot, &t->v[1]);
+    ivp_transform_point(&k_point_world, K, &t->v[0]);
+    ivp_mat3r_vmult(&l_vec_world, &L->rot, &t->v[3]);
+    ivp_transform_point(&l_point_world, L, &t->v[2]);
     lvp_cross(&H, &k_vec_world, &l_vec_world);
     D res = lvp_dot(&H, &k_point_world) - lvp_dot(&H, &l_point_world);
     D iH_len = (D)lv_isqrt_float((float)lvp_quad_length(&H));
@@ -302,10 +329,14 @@ static D sv_kk_coll(solver3d_t *t, const ivp_transform_r_t *K, const ivp_transfo
 static D sv_kk_parallel(solver3d_t *t, const ivp_transform_r_t *K, const ivp_transform_r_t *L)
 {
     ivp_vec3r_t k_vec_world, l_vec_world, H;
-    lvm_vmult3(K, &t->v[1], &k_vec_world);
-    lvm_vmult3(L, &t->v[3], &l_vec_world);
+    ivp_mat3r_vmult(&k_vec_world, &K->rot, &t->v[1]);
+    ivp_mat3r_vmult(&l_vec_world, &L->rot, &t->v[3]);
     lvp_cross(&H, &k_vec_world, &l_vec_world);
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    return ivp_x87_dot_product_forward(H.k, H.k, 3);
+#else
     return lvp_quad_length(&H);
+#endif
 }
 
 static void s3d_init(solver3d_t *s, solver3d_value_fn fn)
@@ -393,8 +424,8 @@ static void calc_next_event_PF(ivp_mindist_event_solver_t *mim, const ivp_compac
         sec_dist /= ivp_mindist_collision_distance(md);
     }
     ivp_vec3r_t wHesseF, hesse_in_P_object;
-    lvm_vmult3(&c_F->clp_cache_object->m_world_f_object, &npf.v[1], &wHesseF);
-    lvm_vimult3(&c_P->clp_cache_object->m_world_f_object, &wHesseF, &hesse_in_P_object);
+    co_vec_to_world(c_F->clp_cache_object, &npf.v[1], &wHesseF);
+    co_vec_to_object(c_P->clp_cache_object, &wHesseF, &hesse_in_P_object);
     s3d_set_max_deviation(&npf, max_rot_speed + P_DOUBLE_EPS);
     D max_grad_change = npf.max_deviation * (D)ivp_time_diff(mim->event_time_out, mim->t_now);
     ivp_vec3f_t p_object = clp_point(P, c_P);
@@ -475,8 +506,8 @@ static void calc_next_event_KK(ivp_mindist_event_solver_t *mim, const ivp_compac
         s3d_set_max_deviation(&kk, mim->max_coll_speed);
         {
             ivp_vec3r_t k_vec_world_now, l_vec_world_now, H;
-            lvm_vmult3(&c_L->clp_cache_object->m_world_f_object, &kk.v[3], &l_vec_world_now);
-            lvm_vmult3(&c_K->clp_cache_object->m_world_f_object, &kk.v[1], &k_vec_world_now);
+            co_vec_to_world(c_L->clp_cache_object, &kk.v[3], &l_vec_world_now);
+            co_vec_to_world(c_K->clp_cache_object, &kk.v[1], &k_vec_world_now);
             lvp_cross(&H, &k_vec_world_now, &l_vec_world_now);
             D val = -lvp_dot_f(&H, &md->contact_plane);
             /* ivp_mindist_event.cxx:480 "#if 0 IVP_IF(1) { side check assert }": not compiled by the reference */
@@ -690,10 +721,10 @@ static void pk_lot_setup(solver3d_t *s, const ivp_vec3r_t *P_world, ivp_cache_le
 {
     ivp_vec3r_t K_world, K_vec_world, PK, H;
     lvm_vmult4_fp(&c_K->clp_cache_object->m_world_f_object, &s->f[1], &K_world);
-    lvm_vmult3(&c_K->clp_cache_object->m_world_f_object, &s->v[0], &K_vec_world);
+    co_vec_to_world(c_K->clp_cache_object, &s->v[0], &K_vec_world);
     lvp_subtract2(&PK, &K_world, P_world);
     lvp_cross(&H, &PK, &K_vec_world);
-    lvm_vimult3(&c_K->clp_cache_object->m_world_f_object, &H, &s->v[1]);
+    co_vec_to_object(c_K->clp_cache_object, &H, &s->v[1]);
     (void)lvp_normize(&s->v[1]);
 }
 

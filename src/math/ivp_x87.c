@@ -522,7 +522,7 @@ double ivp_x87_vertex_walk_projection(const ivp_vec3r_t *offset, const ivp_vec3f
     const x87_t x = x87_mul(fp, x87_load(offset->k[0]), x87_load(vertex->k[0]));
     const x87_t y = x87_mul(fp, x87_load(offset->k[1]), x87_load(vertex->k[1]));
     const x87_t z = x87_mul(fp, x87_load(offset->k[2]), x87_load(vertex->k[2]));
-    return x87_to_f64(fp, x87_add(fp, x87_add(fp, z, y), x));
+    return x87_to_f64(fp, x87_add(fp, x87_add(fp, x, y), z));
 }
 
 bool ivp_x87_better_vertex_walk_gradient(const ivp_vec3r_t *offset, const ivp_vec3f_t *vertex,
@@ -540,10 +540,10 @@ bool ivp_x87_better_vertex_walk_gradient(const ivp_vec3r_t *offset, const ivp_ve
     const x87_t dx = x87_sub(fp, x87_load(neighbor->k[0]), x87_load(vertex->k[0]));
     const x87_t dy = x87_sub(fp, x87_load(neighbor->k[1]), x87_load(vertex->k[1]));
     const x87_t dz = x87_sub(fp, x87_load(neighbor->k[2]), x87_load(vertex->k[2]));
-    const float edge_square = x87_to_f32(fp, x87_add(fp, x87_add(fp, x87_mul(fp, dz, dz), x87_mul(fp, dy, dy)),
-                                                     x87_mul(fp, dx, dx)));
+    const float edge_square = x87_to_f32(fp, x87_add(fp, x87_add(fp, x87_mul(fp, dx, dx), x87_mul(fp, dy, dy)),
+                                                     x87_mul(fp, dz, dz)));
     const x87_t inverse_length = ivp_x87_isqrt(fp, x87_load(edge_square), 2);
-    const x87_t scaled = x87_mul(fp, inverse_length, x87_round_f64(fp, difference));
+    const x87_t scaled = x87_mul(fp, inverse_length, difference);
     /* The selected gradient is stored as a double. The candidate stays extended for the comparison. */
     if (x87_compare(scaled, x87_load(best_gradient)) != X87_GREATER)
         return false;
@@ -601,7 +601,7 @@ int ivp_x87_hull_determinant_exceeds(double *const rows[], int dimension, double
     return x87_compare(determinant, x87_load(maximum)) == X87_GREATER;
 }
 
-static x87_t ivp_x87_hull_plane_dot(x87_fp_t fp, const double point[3], const double normal[3])
+static x87_t ivp_x87_dot_xyz(x87_fp_t fp, const double point[3], const double normal[3])
 {
     const x87_t x = x87_mul(fp, x87_load(point[0]), x87_load(normal[0]));
     const x87_t y = x87_mul(fp, x87_load(point[1]), x87_load(normal[1]));
@@ -613,7 +613,7 @@ bool ivp_x87_set_hull_plane_offset(double *const vertices[3], const double origi
                                    const double normal[3], double tolerance, double *offset)
 {
     const x87_fp_t fp = ivp_x87_arithmetic_fp();
-    const x87_t plane_offset = x87_neg(ivp_x87_hull_plane_dot(fp, origin, normal));
+    const x87_t plane_offset = x87_neg(ivp_x87_dot_xyz(fp, origin, normal));
     const x87_t maximum = x87_load(tolerance);
     *offset = x87_to_f64(fp, plane_offset);
 
@@ -622,7 +622,7 @@ bool ivp_x87_set_hull_plane_offset(double *const vertices[3], const double origi
     {
         if (vertices[vertex] == origin)
             continue;
-        const x87_t projection = ivp_x87_hull_plane_dot(fp, vertices[vertex], normal);
+        const x87_t projection = ivp_x87_dot_xyz(fp, vertices[vertex], normal);
         const x87_t distance = x87_abs(x87_add(fp, plane_offset, projection));
         if (x87_compare(distance, maximum) == X87_GREATER)
             return true;
@@ -3307,6 +3307,91 @@ static void ivp_x87_transform_edge(x87_fp_t fp, const ivp_transform_r_t *transfo
     ivp_x87_rotate_direction(fp, &transform->rot, &edge[1], direction);
 }
 
+void ivp_x87_edge_interval(const double normal[3], const double a[3], const double b[3],
+                            const double point[3], float checks[2])
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t start = ivp_x87_dot_xyz(fp, normal, a);
+    const x87_t end = ivp_x87_dot_xyz(fp, normal, b);
+    const x87_t position = ivp_x87_dot_xyz(fp, normal, point);
+    const x87_t span = x87_sub(fp, start, end);
+    checks[0] = (float)x87_to_f64(fp, x87_mul(fp, x87_sub(fp, start, position), span));
+    checks[1] = (float)x87_to_f64(fp, x87_mul(fp, x87_sub(fp, position, end), span));
+}
+
+bool ivp_x87_improve_edge_gradient(const double edge[3], const double normal[3],
+                                    bool maximize, double *best)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t projection = ivp_x87_dot_xyz(fp, edge, normal);
+    const x87_rel_t better = maximize ? X87_GREATER : X87_LESS;
+    if (x87_compare(projection, x87_load(0.0)) != better)
+        return false;
+    const float square = x87_to_f32(fp, ivp_x87_point_square(fp, x87_load3(edge)));
+    const x87_t gradient = x87_mul(fp, projection, ivp_x87_isqrt(fp, x87_load(square), 2));
+    if (x87_compare(gradient, x87_load(*best)) != better)
+        return false;
+    *best = x87_to_f64(fp, gradient);
+    return true;
+}
+
+float ivp_x87_edge_side(const double direction[3], const double normal[3])
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    return x87_to_f32(fp, ivp_x87_dot_xyz(fp, direction, normal));
+}
+
+double ivp_x87_point_distance(const double a[3], const double b[3], const double direction[3])
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    x87_t delta[3], projection[3];
+    for (int i = 0; i < 3; ++i) {
+        delta[i] = x87_sub(fp, x87_load(b[i]), x87_load(a[i]));
+        projection[i] = x87_mul(fp, delta[i], x87_load(direction[i]));
+    }
+    const x87_t square = x87_round_f64(fp, x87_add(fp, x87_add(fp,
+        ivp_x87_square(fp, delta[1]), ivp_x87_square(fp, delta[2])), ivp_x87_square(fp, delta[0])));
+    const x87_t linear = x87_mul(fp, x87_add(fp, x87_add(fp, projection[1], projection[2]),
+                                             projection[0]), x87_load(1.2f));
+    return x87_to_f64(fp, x87_compare(x87_mul(fp, x87_abs(linear), linear), square) == X87_LESS
+        ? linear : x87_sqrt(fp, square));
+}
+
+double ivp_x87_edge_projection(const double p[3], const double k[3], const double direction[3])
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    x87_t projection[3];
+    for (int i = 0; i < 3; ++i)
+        projection[i] = x87_mul(fp, x87_sub(fp, x87_load(k[i]), x87_load(p[i])), x87_load(direction[i]));
+    return x87_to_f64(fp, x87_add(fp, x87_add(fp, projection[0], projection[1]), projection[2]));
+}
+
+void ivp_x87_edge_perpendicular(const double p[3], const double k[3], const double direction[3],
+                                 double normal[3])
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t x = x87_round_f64(fp, x87_sub(fp, x87_load(p[0]), x87_load(k[0])));
+    const x87_t y = x87_round_f64(fp, x87_sub(fp, x87_load(p[1]), x87_load(k[1])));
+    const x87_t dz = x87_sub(fp, x87_load(p[2]), x87_load(k[2]));
+    const x87_t z = x87_round_f64(fp, dz);
+    const x87_t vx = x87_load(direction[0]), vy = x87_load(direction[1]), vz = x87_load(direction[2]);
+    /* Only the first component uses the unrounded Z difference. */
+    const x87_t cx = x87_sub(fp, x87_mul(fp, dz, vy), x87_mul(fp, vz, y));
+    const x87_t cy = x87_round_f64(fp, x87_sub(fp, x87_mul(fp, vz, x), x87_mul(fp, z, vx)));
+    const x87_t cz = x87_round_f64(fp, x87_sub(fp, x87_mul(fp, y, vx), x87_mul(fp, vy, x)));
+    normal[0] = x87_to_f64(fp, x87_sub(fp, x87_mul(fp, cy, vz), x87_mul(fp, cz, vy)));
+    normal[1] = x87_to_f64(fp, x87_sub(fp, x87_mul(fp, cz, vx), x87_round_f64(fp, x87_mul(fp, vz, cx))));
+    normal[2] = x87_to_f64(fp, x87_sub(fp, x87_mul(fp, cx, vy), x87_mul(fp, cy, vx)));
+}
+
+double ivp_x87_point_edge_distance(const double cross[3], const double normal[3], double offset)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t distance = x87_sqrt(fp, ivp_x87_point_square(fp, x87_load3(cross)));
+    const x87_t plane = x87_add(fp, ivp_x87_dot_xyz(fp, cross, normal), x87_load(offset));
+    return x87_to_f64(fp, x87_compare(plane, distance) == X87_LESS ? plane : distance);
+}
+
 double ivp_x87_edge_edge_separation(const ivp_transform_r_t *first_transform, const ivp_vec3r_t first_edge[2],
                                     const ivp_transform_r_t *second_transform, const ivp_vec3r_t second_edge[2],
                                     double orientation)
@@ -3322,11 +3407,11 @@ double ivp_x87_edge_edge_separation(const ivp_transform_r_t *first_transform, co
         normal.k[axis] = x87_to_f64(fp, cross[axis]);
 
     const x87_vec3_t n = x87_load3(normal.k);
-    const x87_t first_projection = ivp_x87_point_dot(fp, n, x87_load3(first_point.k));
-    const x87_t second_projection = ivp_x87_point_dot(fp, n, x87_load3(second_point.k));
+    const x87_t first_projection = ivp_x87_dot_xyz(fp, normal.k, first_point.k);
+    const x87_t second_projection = ivp_x87_dot_xyz(fp, normal.k, second_point.k);
     const x87_t gap = x87_sub(fp, first_projection, second_projection);
     const float square = x87_to_f32(fp, ivp_x87_point_square(fp, n));
-    const x87_t inverse_length = ivp_x87_isqrt(fp, x87_load(square), 2);
+    const x87_t inverse_length = x87_round_f64(fp, ivp_x87_isqrt(fp, x87_load(square), 2));
     return x87_to_f64(fp, x87_mul(fp, x87_mul(fp, gap, inverse_length), x87_load(orientation)));
 }
 

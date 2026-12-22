@@ -203,6 +203,16 @@ void ivp_x87_transform_point3d(const double rotation[3][3], const double origin[
 double ivp_x87_point_plane_separation(const ivp_transform_r_t *point_transform,
                                       const ivp_vec3r_t *point, const ivp_transform_r_t *plane_transform,
                                       const ivp_vec3r_t *plane_point, const ivp_vec3r_t *plane_normal);
+void ivp_x87_edge_interval(const double normal[3], const double a[3], const double b[3],
+                            const double point[3], float checks[2]);
+bool ivp_x87_improve_edge_gradient(const double edge[3], const double normal[3],
+                                    bool maximize, double *best);
+float ivp_x87_edge_side(const double direction[3], const double normal[3]);
+double ivp_x87_point_distance(const double a[3], const double b[3], const double direction[3]);
+double ivp_x87_edge_projection(const double p[3], const double k[3], const double direction[3]);
+void ivp_x87_edge_perpendicular(const double p[3], const double k[3], const double direction[3],
+                                 double normal[3]);
+double ivp_x87_point_edge_distance(const double cross[3], const double normal[3], double offset);
 double ivp_x87_edge_edge_separation(const ivp_transform_r_t *first_transform, const ivp_vec3r_t first_edge[2],
                                     const ivp_transform_r_t *second_transform, const ivp_vec3r_t second_edge[2],
                                     double orientation);

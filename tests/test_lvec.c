@@ -823,6 +823,31 @@ IVP_TEST(x87_inverse_point_transform_preserves_anchor_offset)
     IVP_ASSERT_EQ(local[2], -0x1.ff4700c829000p+2);
 }
 
+IVP_TEST(x87_contact_projection_preserves_translated_offset)
+{
+    ivp_transform_r_t transform;
+    ivp_transform_identity(&transform);
+    transform.pos.k[1] = -0x1p-60;
+    transform.rot.rows[0].k[0] = -1.0;
+    transform.rot.rows[1].k[0] = 1.0;
+    const ivp_vec3r_t world = {{1.0, 1.0, 0.0}};
+    ivp_vec3f_t local;
+    ivp_x87_inverse_transform_contact_point(&transform, &world, &local);
+    IVP_ASSERT_EQ(local.k[0], 0x1p-60f);
+}
+
+IVP_TEST(x87_edge_interval_retains_projection_residual)
+{
+    const double normal[3] = {1.0, 1.0, 0.0};
+    const double start[3] = {1.0, 0x1p-60, 0.0};
+    const double end[3] = {0.0, 0.0, 0.0};
+    const double point[3] = {1.0, 0.0, 0.0};
+    float checks[2];
+    ivp_x87_edge_interval(normal, start, end, point, checks);
+    IVP_ASSERT_EQ(checks[0], 0x1p-60f);
+    IVP_ASSERT_EQ(checks[1], 1.0f);
+}
+
 IVP_TEST(x87_edge_edge_separation_retains_small_gaps)
 {
     ivp_transform_r_t transform;
@@ -1229,6 +1254,8 @@ int main(void)
     IVP_REGISTER(x87_spring_impulse_preserves_elastic_residual_after_damping);
     IVP_REGISTER(x87_world_impulse_preserves_torque_under_cancellation);
     IVP_REGISTER(x87_inverse_point_transform_preserves_anchor_offset);
+    IVP_REGISTER(x87_contact_projection_preserves_translated_offset);
+    IVP_REGISTER(x87_edge_interval_retains_projection_residual);
     IVP_REGISTER(x87_edge_edge_separation_retains_small_gaps);
     IVP_REGISTER(point_face_distance_preserves_projection_difference);
 #endif
