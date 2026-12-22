@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Listener removal matches the context by address. Use the same storage for both calls. */
 static char g_log[512];
 
 static void log_float(void *ctx, ivp_active_float_t *src, double old_v, double new_v) {
@@ -103,15 +104,16 @@ IVP_TEST(ref_oscillators) {
 }
 
 IVP_TEST(ref_diamond_change_meter_dedup) {
+    char ctx_b[] = "B", ctx_c[] = "C", ctx_d[] = "D";
     ivp_active_float_t *a = ivp_active_float_terminal_create(NULL, "a", 1.0);
     ivp_active_float_t *two = ivp_active_float_terminal_create(NULL, "two", 2.0);
     ivp_active_float_t *three = ivp_active_float_terminal_create(NULL, "three", 3.0);
     ivp_active_float_t *b = ivp_active_float_mult_create(NULL, "b", a, two);
     ivp_active_float_t *c = ivp_active_float_add_create(NULL, "c", a, three);
     ivp_active_float_t *d = ivp_active_float_add_create(NULL, "d", b, c);
-    ivp_active_float_add_listener(b, log_float, "B");
-    ivp_active_float_add_listener(c, log_float, "C");
-    ivp_active_float_add_listener(d, log_float, "D");
+    IVP_ASSERT_TRUE(ivp_active_float_add_listener(b, log_float, ctx_b));
+    IVP_ASSERT_TRUE(ivp_active_float_add_listener(c, log_float, ctx_c));
+    IVP_ASSERT_TRUE(ivp_active_float_add_listener(d, log_float, ctx_d));
     IVP_ASSERT_TRUE(ivp_active_float_get(d) == 6.0);
 
     /* D fires once, computed from the new C and the not-yet-updated B
@@ -131,9 +133,9 @@ IVP_TEST(ref_diamond_change_meter_dedup) {
     IVP_ASSERT_TRUE(ivp_active_float_get(d) == 20.0);
     ASSERT_LOG("C=10;D=20;B=12;");
 
-    ivp_active_float_remove_listener(b, log_float, "B");
-    ivp_active_float_remove_listener(c, log_float, "C");
-    ivp_active_float_remove_listener(d, log_float, "D");
+    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(b, log_float, ctx_b));
+    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(c, log_float, ctx_c));
+    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(d, log_float, ctx_d));
     ivp_active_float_remove_ref(d);
     ivp_active_float_remove_ref(c);
     ivp_active_float_remove_ref(b);
@@ -143,25 +145,26 @@ IVP_TEST(ref_diamond_change_meter_dedup) {
 }
 
 IVP_TEST(ref_listener_and_dependent_order) {
+    char ctx_l1[] = "L1", ctx_l2[] = "L2", ctx_n1[] = "N1", ctx_n2[] = "N2";
     ivp_active_float_t *t = ivp_active_float_terminal_create(NULL, "lt", 1.0);
     ivp_active_float_t *k = ivp_active_float_terminal_create(NULL, "lk", 10.0);
-    ivp_active_float_add_listener(t, log_float, "L1");
+    IVP_ASSERT_TRUE(ivp_active_float_add_listener(t, log_float, ctx_l1));
     ivp_active_float_t *n1 = ivp_active_float_add_create(NULL, "ln1", t, k);
-    ivp_active_float_add_listener(t, log_float, "L2");
+    IVP_ASSERT_TRUE(ivp_active_float_add_listener(t, log_float, ctx_l2));
     ivp_active_float_t *n2 = ivp_active_float_mult_create(NULL, "ln2", t, k);
-    ivp_active_float_add_listener(n1, log_float, "N1");
-    ivp_active_float_add_listener(n2, log_float, "N2");
+    IVP_ASSERT_TRUE(ivp_active_float_add_listener(n1, log_float, ctx_n1));
+    IVP_ASSERT_TRUE(ivp_active_float_add_listener(n2, log_float, ctx_n2));
     LOG_CLEAR();
     ivp_active_float_set(t, 2.0);
     ASSERT_LOG("N2=20;L2=2;N1=12;L1=2;");
-    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(t, log_float, "L2"));
+    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(t, log_float, ctx_l2));
     LOG_CLEAR();
     ivp_active_float_set(t, 3.0);
     ASSERT_LOG("N2=30;N1=13;L1=3;");
 
-    ivp_active_float_remove_listener(t, log_float, "L1");
-    ivp_active_float_remove_listener(n1, log_float, "N1");
-    ivp_active_float_remove_listener(n2, log_float, "N2");
+    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(t, log_float, ctx_l1));
+    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(n1, log_float, ctx_n1));
+    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(n2, log_float, ctx_n2));
     ivp_active_float_remove_ref(n2);
     ivp_active_float_remove_ref(n1);
     IVP_ASSERT_EQ(t->ref_count, 1);
@@ -171,6 +174,7 @@ IVP_TEST(ref_listener_and_dependent_order) {
 }
 
 IVP_TEST(ref_test_range_switch_limit) {
+    char ctx_tr[] = "TR", ctx_sw[] = "SW";
     ivp_active_float_t *x = ivp_active_float_terminal_create(NULL, "x", -1.0);
     ivp_active_float_t *lo = ivp_active_float_terminal_create(NULL, "lo", 0.0);
     ivp_active_float_t *hi = ivp_active_float_terminal_create(NULL, "hi", 1.0);
@@ -181,8 +185,8 @@ IVP_TEST(ref_test_range_switch_limit) {
     ivp_active_float_t *lim = ivp_active_float_limit_create(NULL, "lim", x, -0.5, 0.75);
     ivp_active_float_t *am = ivp_active_float_add_multiple_create(NULL, "am", x, va, 0.5);
     ivp_active_float_t *sub = ivp_active_float_sub_create(NULL, "sub", va, x);
-    ivp_active_int_add_listener(tr, log_int, "TR");
-    ivp_active_float_add_listener(sw, log_float, "SW");
+    IVP_ASSERT_TRUE(ivp_active_int_add_listener(tr, log_int, ctx_tr));
+    IVP_ASSERT_TRUE(ivp_active_float_add_listener(sw, log_float, ctx_sw));
 
     IVP_ASSERT_EQ(ivp_active_int_get(tr), 0);
     IVP_ASSERT_TRUE(ivp_active_float_get(sw) == -3.0);
@@ -222,8 +226,8 @@ IVP_TEST(ref_test_range_switch_limit) {
     IVP_ASSERT_EQ(cl->type, IVP_ACTIVE_FLOAT_CLAMP);
     IVP_ASSERT_TRUE(ivp_active_float_get(cl) == -0.1);
 
-    ivp_active_int_remove_listener(tr, log_int, "TR");
-    ivp_active_float_remove_listener(sw, log_float, "SW");
+    IVP_ASSERT_TRUE(ivp_active_int_remove_listener(tr, log_int, ctx_tr));
+    IVP_ASSERT_TRUE(ivp_active_float_remove_listener(sw, log_float, ctx_sw));
     ivp_active_float_remove_ref(cl);
     ivp_active_float_remove_ref(sw2);
     ivp_active_int_remove_ref(ci);
