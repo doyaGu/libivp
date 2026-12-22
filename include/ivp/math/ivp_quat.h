@@ -77,8 +77,7 @@ static inline void ivp_quatf_set(ivp_quatf_t *out, const ivp_quatr_t *src) {
 /* ── Arithmetic ─────────────────────────────────────────────────────────── */
 
 /* out = q1 * q2 (Hamilton product), IVP_U_Quat::inline_set_mult_quat.
- * With x87 arithmetic enabled, both the operation order and the
- * component stores follow the restored IVP routine on every target.
+ * Both arithmetic backends use the same component accumulation order.
  * The output may alias either input. */
 #if IVP_X87_ARITHMETIC
 void ivp_quat_mult(ivp_quatr_t *out, const ivp_quatr_t *q1, const ivp_quatr_t *q2);
@@ -87,13 +86,8 @@ static inline void ivp_quat_mult(ivp_quatr_t *out, const ivp_quatr_t *q1,
                                   const ivp_quatr_t *q2) {
     double x1 = (double)q1->x, y1 = (double)q1->y, z1 = (double)q1->z, w1 = (double)q1->w;
     double x2 = (double)q2->x, y2 = (double)q2->y, z2 = (double)q2->z, w2 = (double)q2->w;
-#if defined(_WIN32) && (defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__))
     double xx = x1*w2 + y1*z2 + w1*x2 - z1*y2;
     double zz = w1*z2 + x1*y2 + z1*w2 - y1*x2;
-#else
-    double xx = w1*x2 + x1*w2 + y1*z2 - z1*y2;
-    double zz = w1*z2 + z1*w2 + x1*y2 - y1*x2;
-#endif
     double yy = w1*y2 + y1*w2 + z1*x2 - x1*z2;
     double ww = w1*w2 - x1*x2 - y1*y2 - z1*z2;
     out->x = (ivp_real_t)xx; out->y = (ivp_real_t)yy;

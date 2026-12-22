@@ -308,11 +308,7 @@ IVP_TEST(quat_product_preserves_rotation_accumulation_order)
     IVP_ASSERT_EQ(next.z, 0x1.69a20bc9da2d4p-4);
     IVP_ASSERT_EQ(next.w, 0x1.35e69327a5585p-1);
 #else
-#if defined(_WIN32) && (defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__))
     IVP_ASSERT_EQ(next.x, -0.003362023002705032);
-#else
-    IVP_ASSERT_EQ(next.x, -0.0033620230027050311);
-#endif
     IVP_ASSERT_EQ(next.y, -0.79109806389082704);
     IVP_ASSERT_EQ(next.z, 0.088289304779787969);
     IVP_ASSERT_EQ(next.w, 0.60527477129896623);
