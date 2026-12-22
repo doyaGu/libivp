@@ -217,6 +217,9 @@ ivp_real_t ivp_quat_angle_diff(const ivp_quatr_t *a, const ivp_quatr_t *b);
 /* IVP_U_Quat::inline_estimate_q_diff_to(const IVP_U_Float_Quat *reference)
  * (ivu_matrix_macros.hxx): roughly estimates the quad angle,
  *   cosom2 = q . ref;  return 2 * (1 - cosom2^2)   (= 2 sin^2(alpha/2)). */
+#if IVP_X87_ARITHMETIC
+ivp_real_t ivp_quat_estimate_qdiff(const ivp_quatr_t *a, const ivp_quatf_t *ref);
+#else
 static inline ivp_real_t ivp_quat_estimate_qdiff(const ivp_quatr_t *a,
                                                    const ivp_quatf_t *ref) {
     double cosom2 = (double)a->x * (double)ref->x + (double)a->y * (double)ref->y +
@@ -225,6 +228,7 @@ static inline ivp_real_t ivp_quat_estimate_qdiff(const ivp_quatr_t *a,
     double qsin2 = 1 - qcosom2;
     return (ivp_real_t)(qsin2 * 2);
 }
+#endif
 
 /* Same estimate against a full-precision reference quaternion. */
 static inline ivp_real_t ivp_quat_estimate_qdiff_r(const ivp_quatr_t *a,

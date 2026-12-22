@@ -764,20 +764,29 @@ void ivp_core_update_exact_mindist_events_of_core(ivp_core_t *core)
     }
 }
 
+static bool calm_reference_exceeded(const ivp_core_t *core, int index, const ivp_quatr_t *rotation,
+                                    float translation_limit, float rotation_limit)
+{
+    const ivp_vec3f_t *position = &core->position_world_f_core_calm_reference[index];
+    const ivp_quatf_t *orientation = &core->q_world_f_core_calm_reference[index];
+    const float radius = (float)core->upper_limit_radius;
+#if IVP_X87_ARITHMETIC
+    return ivp_x87_calm_reference_exceeded(&core->pos_world_f_core_last_psi, position, rotation,
+                                           orientation, radius, translation_limit, rotation_limit);
+#else
+    if (lvp_quad_distance_f(&core->pos_world_f_core_last_psi, position) > translation_limit * translation_limit)
+        return true;
+    const double angle = ivp_quat_estimate_qdiff(rotation, orientation);
+    return angle * radius * radius > rotation_limit * rotation_limit;
+#endif
+}
+
 /* IVP_Core::calc_movement_state */
 ivp_movement_type_t ivp_core_calc_movement_state(ivp_core_t *core, ivp_time_t psi_time)
 {
     struct ivp_environment *env = ivp_core_env(core);
-    /* IVP_MINIMAL_*_SPEED_PER_PSI_* are float literals: their squares are float products */
-    const double ts2 = (double)(0.01f * 0.01f), rs2 = (double)(0.005f * 0.005f);
-    const double tl2 = (double)(0.1f * 0.1f), rl2 = (double)(0.2f * 0.2f), long_time = 4.0f;
-    for (;;) {
-        ivp_vec3f_t ref0 = core->position_world_f_core_calm_reference[0];
-        double qdist = (double)lvp_quad_distance_f(&core->pos_world_f_core_last_psi, &ref0);
-        if (qdist > ts2) break;
-        double qrot_sum = (double)ivp_quat_estimate_qdiff(&core->q_world_f_core_next_psi, &core->q_world_f_core_calm_reference[0]);
-        double ulr = (double)(float)core->upper_limit_radius;
-        if (qrot_sum * ulr * ulr > rs2) break;
+    const double long_time = 4.0;
+    if (!calm_reference_exceeded(core, 0, &core->q_world_f_core_next_psi, 0.01f, 0.005f)) {
         if (ivp_time_diff(psi_time, core->time_of_calm_reference[0]) > ivp_env_get_freeze_check_dtime(env)) {
             return IVP_MT_CALM;
         }
@@ -786,13 +795,7 @@ ivp_movement_type_t ivp_core_calc_movement_state(ivp_core_t *core, ivp_time_t ps
     ivp_quatf_set(&core->q_world_f_core_calm_reference[0], &core->q_world_f_core_next_psi);
     lvf_set_p(&core->position_world_f_core_calm_reference[0], &core->pos_world_f_core_last_psi);
     core->time_of_calm_reference[0] = psi_time;
-    for (;;) {
-        ivp_vec3f_t ref1 = core->position_world_f_core_calm_reference[1];
-        double q_dist = (double)lvp_quad_distance_f(&core->pos_world_f_core_last_psi, &ref1);
-        if (q_dist > tl2) break;
-        double qrot_sum = (double)ivp_quat_estimate_qdiff(&core->q_world_f_core_last_psi, &core->q_world_f_core_calm_reference[1]);
-        double ulr = (double)(float)core->upper_limit_radius;
-        if (qrot_sum * ulr * ulr > rl2) break;
+    if (!calm_reference_exceeded(core, 1, &core->q_world_f_core_last_psi, 0.1f, 0.2f)) {
         if (ivp_time_diff(psi_time, core->time_of_calm_reference[1]) > long_time) {
             return IVP_MT_CALM;
         }

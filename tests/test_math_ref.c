@@ -404,7 +404,8 @@ IVP_TEST(ref_quat_normize_and_products) {
     ivp_quatf_set(&fb, &b);
     ivp_quatf_set(&fa, &a);
     REF_NEAR(ivp_quat_estimate_qdiff(&a, &fb), 0x1.9ca084a1d0786p+0, 1e-6);
-    REF_NEAR(ivp_quat_estimate_qdiff(&a, &fa), -0x1.d6986d4p-25, 1e-6);
+    REF_NEAR(ivp_quat_estimate_qdiff(&a, &fa),
+             IVP_X87_ARITHMETIC ? -0x1.d6986d511p-25 : -0x1.d6986d4p-25, 1e-6);
 }
 
 IVP_TEST(ref_quat_interpolate_smoothly) {
@@ -652,6 +653,51 @@ static const double PT_NORM[3] = { 0x1.b14c08172f744p-4, -0x1.32eb3029937f9p-1, 
 static const double FP_NORM[3] = { 0x1.b14c08p-4, -0x1.32eb3p-1, 0x1.963746p-1 };
 static const double FP_NORM_LENGTH = 0x1.6affc2dddff0dp+1;
 
+#ifdef IVP_REAL_DOUBLE
+IVP_TEST(ref_extended_products) {
+    const double d = 0x1p-27;
+    const double residual = IVP_X87_ARITHMETIC ? d * d : 0.0;
+    ivp_vec3r_t a = ivp_vec3r(134217731.0, 134217730.0, 134217731.0);
+    const ivp_vec3r_t b = ivp_vec3r(134217730.0, 134217729.0, 134217730.0);
+    ivp_vec3r_cross(&a, &a, &b);
+    EXACT(a.k[0], IVP_X87_ARITHMETIC ? 1.0 : 0.0);
+    EXACT(a.k[1], 0.0);
+    EXACT(a.k[2], IVP_X87_ARITHMETIC ? -1.0 : 0.0);
+
+    /* The extended sum is exactly halfway between two binary64 numbers. */
+    a = ivp_vec3r(0.0, 0.0, -37.985797882108891);
+    const ivp_vec3r_t velocity = ivp_vec3r(0.0, 0.0, -0.027904031798243523);
+    ivp_vec3r_add_scaled(&a, &velocity, 105.10215153452009 - 105.10060634464025);
+    EXACT(a.k[2], IVP_X87_ARITHMETIC ? -37.985840999136428 : -37.985840999136435);
+
+    ivp_mat3r_t left, right, product;
+    ivp_mat3r_identity(&left);
+    ivp_mat3r_identity(&right);
+    left.rows[0] = ivp_vec3r(1.0 + d, -1.0, 0.0);
+    right.rows[0].k[0] = 1.0 - d;
+    right.rows[1].k[0] = 1.0;
+    ivp_mat3r_mult(&product, &left, &right);
+    EXACT(product.rows[0].k[0], -residual);
+    ivp_mat3r_transpose(&product, &left);
+    ivp_mat3r_imult(&product, &product, &right);
+    EXACT(product.rows[0].k[0], -residual);
+    ivp_mat3r_transpose(&right, &right);
+    ivp_mat3r_mi2mult(&product, &left, &right);
+    EXACT(product.rows[0].k[0], -residual);
+    ivp_mat3r_vmult(&a, &left, &right.rows[0]);
+    EXACT(a.k[0], -residual);
+    ivp_mat3r_transpose(&left, &left);
+    ivp_mat3r_vimult(&a, &left, &right.rows[0]);
+    EXACT(a.k[0], -residual);
+
+    const ivp_quatf_t identity = {0, 0, 0, 1};
+    const ivp_quatr_t rotation = {0, 0, 0, 1.0 - d};
+    EXACT(ivp_quat_estimate_qdiff(&rotation, &identity), 4.0 * d - 2.0 * residual);
+    ivp_quatr_t q1 = {0, 1.0 + d, 0, 1.0};
+    const ivp_quatr_t q2 = {0, 1.0, 0, 1.0 - d};
+    ivp_quat_set_invert_mult(&q1, &q1, &q2);
+    EXACT(q1.y, residual);
+}
 #endif
 
 IVP_TEST(ref_point_normize_lengths) {
@@ -1106,6 +1152,9 @@ static int run_math_reference_tests(void) {
     IVP_REGISTER(ref_quat_fast_normize_and_correct_steps);
     IVP_REGISTER(ref_quat_from_rotation_vectors);
     IVP_REGISTER(ref_quat_matrix_conversions);
+#ifdef IVP_REAL_DOUBLE
+    IVP_REGISTER(ref_extended_products);
+#endif
     IVP_REGISTER(ref_point_normize_lengths);
     IVP_REGISTER(ref_point_helpers);
     IVP_REGISTER(ref_point_set_crossing);

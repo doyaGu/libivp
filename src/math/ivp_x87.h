@@ -18,6 +18,9 @@ void ivp_x87_leave_step(uint16_t saved_precision);
 
 #if IVP_X87_ARITHMETIC
 void ivp_x87_select_extended_precision(void);
+bool ivp_x87_calm_reference_exceeded(const ivp_vec3r_t *position, const ivp_vec3f_t *reference,
+                                      const ivp_quatr_t *rotation, const ivp_quatf_t *orientation,
+                                      float radius, float translation_limit, float rotation_limit);
 void ivp_x87_gyroscopic_coefficients(const ivp_vec3f_t *inertia, const ivp_vec3f_t *inverse_inertia,
                                      double coefficients[3]);
 void ivp_x87_add_gyroscopic_velocity(ivp_vec3f_t *angular_velocity, const double coefficients[3],

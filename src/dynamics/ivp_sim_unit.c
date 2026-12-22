@@ -9,6 +9,7 @@
 #include <ivp/base/ivp_message.h>
 #include <ivp/containers/ivp_set.h>
 #include <ivp/dynamics/ivp_sim_unit.h>
+#include <ivp/math/ivp_vec3.h>
 #include "dynamics/ivp_sim_internal.h"
 #include "dynamics/ivp_env_hot.h"
 #include "dynamics/ivp_env_parallel_tasks.h"
@@ -1190,10 +1191,11 @@ static void su_init_moving_core_for_psi(ivp_core_t *core, ivp_time_t c_time)
 
 static int su_fast_moving_flag(ivp_core_t *my_core)
 {
-    /* IVP_U_Float_Point::quad_length (float arithmetic) */
-    const float sx = (float)my_core->speed.k[0], sy = (float)my_core->speed.k[1], sz = (float)my_core->speed.k[2];
-    float ql = sx * sx + sy * sy + sz * sz;
-    float fast_moving_core_p = (float)((double)(IVP_OBJECT_MOVING_FAST * IVP_OBJECT_MOVING_FAST) - (double)ql);
+    /* A transverse component can move a unit over the speed threshold even
+     * when the rounded binary32 squared speed still equals the threshold. */
+    const ivp_vec3f_t speed = ivp_vec3f_from_r(&my_core->speed);
+    const double limit = IVP_OBJECT_MOVING_FAST * IVP_OBJECT_MOVING_FAST;
+    const float fast_moving_core_p = (float)(limit - ivp_vec3f_quad_length(&speed));
     int fast_moving_core;
     memcpy(&fast_moving_core, &fast_moving_core_p, sizeof(int));
     return fast_moving_core;

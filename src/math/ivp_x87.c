@@ -158,6 +158,42 @@ static inline void ivp_x87_cross_extended(x87_fp_t fp, x87_vec3_t left, x87_vec3
     }
     if (store_z) cross[2] = x87_round_f32(fp, cross[2]);
 }
+
+static x87_t ivp_x87_rotation_difference(x87_fp_t fp, const ivp_quatr_t *a, const ivp_quatf_t *b)
+{
+    x87_t dot = x87_mul(fp, x87_load(a->x), x87_load(b->x));
+    dot = x87_add(fp, dot, x87_mul(fp, x87_load(a->y), x87_load(b->y)));
+    dot = x87_add(fp, dot, x87_mul(fp, x87_load(a->z), x87_load(b->z)));
+    dot = x87_add(fp, dot, x87_mul(fp, x87_load(a->w), x87_load(b->w)));
+    const x87_t sin2 = x87_sub(fp, x87_load(1.0), ivp_x87_square(fp, dot));
+    return x87_add(fp, sin2, sin2);
+}
+
+ivp_real_t ivp_quat_estimate_qdiff(const ivp_quatr_t *a, const ivp_quatf_t *ref)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    ivp_real_t result;
+    x87_store(fp, &result, ivp_x87_rotation_difference(fp, a, ref));
+    return result;
+}
+
+bool ivp_x87_calm_reference_exceeded(const ivp_vec3r_t *position, const ivp_vec3f_t *reference,
+                                      const ivp_quatr_t *rotation, const ivp_quatf_t *orientation,
+                                      float radius, float translation_limit, float rotation_limit)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    x87_vec3_t delta;
+    for (int i = 0; i < 3; ++i)
+        delta.k[i] = x87_sub(fp, x87_load(position->k[i]), x87_load(reference->k[i]));
+    if (x87_compare(ivp_x87_point_square(fp, delta), ivp_x87_square(fp, x87_load(translation_limit))) == X87_GREATER)
+        return true;
+
+    const x87_t angle = ivp_x87_rotation_difference(fp, rotation, orientation);
+    const x87_t r = x87_load(radius);
+    const x87_t displacement = x87_mul(fp, x87_mul(fp, angle, r), r);
+    return x87_compare(displacement, ivp_x87_square(fp, x87_load(rotation_limit))) == X87_GREATER;
+}
+
 void ivp_x87_gyroscopic_coefficients(const ivp_vec3f_t *inertia, const ivp_vec3f_t *inverse_inertia,
                                      double coefficients[3])
 {

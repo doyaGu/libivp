@@ -679,10 +679,7 @@ static inline void lvq_mult(ivp_quatr_t *res, const ivp_quatr_t *q1, const ivp_q
 
 /* IVP_U_Quat::inline_estimate_q_diff_to (reference argument is a float quat) */
 static inline D lvq_estimate_q_diff_to(const ivp_quatr_t *a, const ivp_quatf_t *to) {
-    D cosom2 = a->x * (D)to->x + a->y * (D)to->y + a->z * (D)to->z + a->w * (D)to->w;
-    D qcosom2 = cosom2 * cosom2;
-    D qsin2 = 1 - qcosom2;
-    return qsin2 * 2;
+    return ivp_quat_estimate_qdiff(a, to);
 }
 
 /* IVP_Inline_Math helpers (float) */
