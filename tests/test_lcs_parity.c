@@ -96,7 +96,7 @@ IVP_TEST(lcs_parity_init_and_solve)
     for (int c = 0; c < LCS_PARITY_N_CASES; c++) {
         const lcs_parity_case_t *pc = &lcs_parity_cases[c];
         lcsgen_make(pc->family, pc->seed, pc->n, A, b);
-        if (lcsgen_input_hash(A, b, pc->n) != pc->input_hash) continue; /* reported above */
+        IVP_ASSERT_EQ(lcsgen_input_hash(A, b, pc->n), pc->input_hash);
         double A_copy[LCSGEN_MAX_N * LCSGEN_MAX_N];
         memcpy(A_copy, A, sizeof(double) * (size_t)(pc->n * pc->n));
 
@@ -133,7 +133,7 @@ IVP_TEST(lcs_parity_gauss_many_zero)
         const lcs_parity_case_t *pc = &lcs_parity_cases[c];
         int n = pc->n;
         lcsgen_make(pc->family, pc->seed, n, A, b);
-        if (lcsgen_input_hash(A, b, n) != pc->input_hash) continue;
+        IVP_ASSERT_EQ(lcsgen_input_hash(A, b, n), pc->input_hash);
 
         ivp_gmmz_t m;
         IVP_ASSERT_EQ(ivp_gmmz_init(&m, n, NULL), IVP_OK);
@@ -215,7 +215,7 @@ IVP_TEST(lcs_parity_gauss_split_mult_unequation)
     for (int c = 0; c < LCS_PARITY_N_CASES; c++) {
         const lcs_parity_case_t *pc = &lcs_parity_cases[c];
         lcsgen_make(pc->family, pc->seed, pc->n, A, b);
-        if (lcsgen_input_hash(A, b, pc->n) != pc->input_hash) continue;
+        IVP_ASSERT_EQ(lcsgen_input_hash(A, b, pc->n), pc->input_hash);
         for (int i = 0; i < pc->n; i++) xg[i] = from_bits(lcs_parity_bits[pc->bits_offset + pc->n + i]);
         uint64_t h = 0;
         IVP_ASSERT_TRUE(port_misc_hash(A, b, pc->n, xg, &h));
@@ -241,7 +241,7 @@ IVP_TEST(lcs_parity_lu_invert)
         const lcs_parity_inv_case_t *ic = &lcs_parity_inv_cases[c];
         int n = ic->n;
         lcsgen_make(ic->family, ic->seed, n, A, b);
-        if (lcsgen_input_hash(A, b, n) != ic->input_hash) continue;
+        IVP_ASSERT_EQ(lcsgen_input_hash(A, b, n), ic->input_hash);
 
         ivp_gmmz_t m, out;
         IVP_ASSERT_EQ(ivp_gmmz_init(&m, n, NULL), IVP_OK);

@@ -150,9 +150,11 @@ static void lcsgen_gram(lcsgen_rng_t *r, int n, int k, int sparse_pct,
         }
     }
     for (int t = 0; t < k; t++) {
-        lam[t] = lambda_spread > 0
-                     ? lcsgen_mul(1.0 + lcsgen_unit(r), lcsgen_pow2(-lcsgen_int(r, 0, lambda_spread)))
-                     : 1.0;
+        lam[t] = 1.0;
+        if (lambda_spread > 0) {
+            const double mantissa = 1.0 + lcsgen_unit(r);
+            lam[t] = lcsgen_mul(mantissa, lcsgen_pow2(-lcsgen_int(r, 0, lambda_spread)));
+        }
     }
     for (int i = 0; i < n; i++) {
         for (int j = i; j < n; j++) {
@@ -202,7 +204,8 @@ static void lcsgen_box_stack(lcsgen_rng_t *r, int n, int normalize, double *A, d
         hx[k] = 0.25 + lcsgen_mul(0.75, lcsgen_unit(r));
         hy[k] = 0.25 + lcsgen_mul(0.75, lcsgen_unit(r));
         hz[k] = 0.25 + lcsgen_mul(0.75, lcsgen_unit(r));
-        double m = lcsgen_mul(1.0 + lcsgen_unit(r), lcsgen_pow2(lcsgen_int(r, -4, 4)));
+        const double mantissa = 1.0 + lcsgen_unit(r);
+        double m = lcsgen_mul(mantissa, lcsgen_pow2(lcsgen_int(r, -4, 4)));
         inv_m[k] = 1.0 / m;
         double m3 = m / 3.0;
         double xx = lcsgen_mul(hx[k], hx[k]);
@@ -364,7 +367,8 @@ static void lcsgen_make(int family, uint32_t seed, int n, double *A, double *b)
         double sc = lcsgen_pow2(lcsgen_int(&r, -30, 30));
         lcsgen_gram(&r, n, n, 0, 0, 0.001, A);
         for (int i = 0; i < n * n; i++) A[i] = lcsgen_mul(A[i], sc);
-        lcsgen_rhs(&r, n, lcsgen_int(&r, 10, 90), lcsgen_pow2(lcsgen_int(&r, -20, 20)), b);
+        const int percent = lcsgen_int(&r, 10, 90);
+        lcsgen_rhs(&r, n, percent, lcsgen_pow2(lcsgen_int(&r, -20, 20)), b);
         break;
     }
     }
