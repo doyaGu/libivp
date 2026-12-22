@@ -50,7 +50,7 @@ target_link_libraries(my_app PRIVATE ivp)
 | `IVP_ENABLE_X87_EMULATION` | OFF | Use `SOFT` arithmetic when `IVP_X87_ARITHMETIC` is empty; off, IVP runs on hardware binary64, several times faster |
 | `IVP_X87_ARITHMETIC` | Follows `IVP_ENABLE_X87_EMULATION` | `OFF`, `SOFT` or `HARD` for the restored arithmetic sequences |
 | `IVP_X87_ARITHMETIC_TRANSCENDENTAL` | Follows `IVP_X87_ARITHMETIC` | `OFF`, `SOFT` or `HARD` for the original IVP math wrappers |
-| `IVP_REFERENCE_TARGET` | RETAIL | Reference build. RETAIL uses scalar solver rows and the Ballance hull merge order. NATIVE follows the host pointer width for solver rows and the native Qhull merge order. |
+| `IVP_REFERENCE_TARGET` | RETAIL | Reference build. Both use scalar solver rows. RETAIL uses Ballance hull merge order and binary32 contact damping. NATIVE uses native Qhull merge order and binary64 contact damping. |
 | `IVP_STABLE_INTERNAL_STATE` | OFF | Use history-independent internals; OFF preserves the reference's address- and history-sensitive behavior |
 | `IVP_EDIT_LOCALITY` | OFF | Adding or removing objects changes only the objects they interact with; requires `IVP_STABLE_INTERNAL_STATE=ON` and changes trajectories |
 | `IVP_ENABLE_CHECKPOINTS` | OFF | Memory regions with in-place checkpoints, and rewinding to any recorded step |
@@ -219,7 +219,7 @@ and allocation-history sensitivity. Scheduling one world on a different
 worker does not change its result, but independently reconstructed worlds
 need not match. Select `IVP_STABLE_INTERNAL_STATE=ON` when equivalent search
 slots must agree despite those histories; it deliberately differs from the
-reference in the 24 registered native arithmetic scenarios. Use reference
+reference in the 23 registered native arithmetic scenarios. Use reference
 internal state and disable x87 emulation for native C++ IVP parity.
 
 ### Graphical examples

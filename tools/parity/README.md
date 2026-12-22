@@ -5,7 +5,7 @@
 - **reference-development（默认配置）：**使用
   `IVP_STABLE_INTERNAL_STATE=OFF`，Release/Debug 必须 49/49 逐位一致。
 - **mainline：**使用 `IVP_STABLE_INTERNAL_STATE=ON`，必须恰好只有
-  `mainline_expected_differences.txt` 登记的 24 个场景不同；多一个或少一个都失败。
+  `mainline_expected_differences.txt` 登记的 23 个场景不同；多一个或少一个都失败。
   Debug 主线另外只允许 `mainline_debug_text_differences.txt` 登记的场景在调试文本上
   不同（JSONL 仍须逐位一致），同样多一个或少一个都失败。
 - **edit-locality：**主线加 `IVP_EDIT_LOCALITY=ON`，必须恰好只有
