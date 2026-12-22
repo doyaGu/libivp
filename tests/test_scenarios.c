@@ -431,8 +431,8 @@ static ivp_quatr_t quat_from_axis_angle(ivp_real_t ax, ivp_real_t ay,
                                          ivp_real_t az, ivp_real_t radians)
 {
     ivp_real_t half = radians * IVP_REAL(0.5);
-    ivp_real_t s = (ivp_real_t)sin(half);
-    ivp_real_t c = (ivp_real_t)cos(half);
+    ivp_real_t s = ivp_sin(half);
+    ivp_real_t c = ivp_cos(half);
     return ivp_quatr_make(ax * s, ay * s, az * s, c);
 }
 
@@ -1407,8 +1407,8 @@ static int run_motor_common(FILE *out, int steps, double dt, invariant_result_t 
     ivp_object_t *targets[N_TARGETS];
     for (int i = 0; i < N_TARGETS; i++) {
         ivp_real_t angle = IVP_REAL(2.0) * IVP_REAL(3.14159265358979323846) * (ivp_real_t)i / (ivp_real_t)N_TARGETS;
-        ivp_real_t x = radius * (ivp_real_t)cos(angle);
-        ivp_real_t z = radius * (ivp_real_t)sin(angle);
+        ivp_real_t x = radius * ivp_cos(angle);
+        ivp_real_t z = radius * ivp_sin(angle);
         ivp_vec3r_set(&tmpl.position, x, target_y, z);
         targets[i] = scenario_create_box(env, &tmpl, 0.4, 0.4, 0.4, &target_surf[i], &target_sm[i]);
         if (!targets[i]) {
@@ -3952,8 +3952,8 @@ static void c2_add(c2_scene_t *sc, ivp_object_t *obj, const char *type)
 static ivp_quatr_t c2_quat(double ax, double ay, double az, double radians)
 {
     const double half = 0.5 * radians;
-    const double s = sin(half);
-    const double c = cos(half);
+    const double s = ivp_sind(half);
+    const double c = ivp_cosd(half);
     return ivp_quatr_make((ivp_real_t)(ax * s), (ivp_real_t)(ay * s), (ivp_real_t)(az * s), (ivp_real_t)c);
 }
 
