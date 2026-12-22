@@ -63,11 +63,19 @@ static void m3_mmult_impl(const m3_t a, const m3_t b, m3_t out)
 /* out = a^T * b (reference mimult3) */
 static void m3_mimult_impl(const m3_t a, const m3_t b, m3_t out)
 {
+#if IVP_X87_ARITHMETIC
+    m3_t transpose;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            transpose[i][j] = a[j][i];
+    ivp_x87_multiply_rotation3d((const double (*)[3])transpose, b, out);
+#else
     m3_t r;
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++)
             r[i][j] = a[0][i] * b[0][j] + a[1][i] * b[1][j] + a[2][i] * b[2][j];
     m3_copy_impl(out, (const double (*)[3])r);
+#endif
 }
 
 /* out = a * b^T (reference mi2mult3) */
@@ -86,18 +94,26 @@ static void m3_mi2mult_impl(const m3_t a, const m3_t b, m3_t out)
 
 static void m3_vmult_impl(const m3_t a, const double v[3], double out[3])
 {
+#if IVP_X87_ARITHMETIC
+    ivp_x87_rotate3d(a, v, out);
+#else
     double r[3];
     for (int i = 0; i < 3; i++)
         r[i] = a[i][0] * v[0] + a[i][1] * v[1] + a[i][2] * v[2];
     out[0] = r[0]; out[1] = r[1]; out[2] = r[2];
+#endif
 }
 
 static void m3_vimult_impl(const m3_t a, const double v[3], double out[3])
 {
+#if IVP_X87_ARITHMETIC
+    ivp_x87_inverse_rotate3d(a, v, out);
+#else
     double r[3];
     for (int i = 0; i < 3; i++)
         r[i] = a[0][i] * v[0] + a[1][i] * v[1] + a[2][i] * v[2];
     out[0] = r[0]; out[1] = r[1]; out[2] = r[2];
+#endif
 }
 
 static void m3_transpose(m3_t a)
@@ -130,6 +146,13 @@ static void m3_get_col_impl(const m3_t a, int c, double out[3])
 #define m3_mi2mult(a, b, out) m3_mi2mult_impl(M3_READ(a), M3_READ(b), (out))
 #define m3_vmult(a, v, out) m3_vmult_impl(M3_READ(a), (v), (out))
 #define m3_vimult(a, v, out) m3_vimult_impl(M3_READ(a), (v), (out))
+#if IVP_X87_ARITHMETIC
+#define m3_vmult_f(a, v, out) ivp_x87_rotate_direction3f(M3_READ(a), false, (v), (out))
+#define m3_vimult_f(a, v, out) ivp_x87_rotate_direction3f(M3_READ(a), true, (v), (out))
+#else
+#define m3_vmult_f m3_vmult
+#define m3_vimult_f m3_vimult
+#endif
 #define m3_get_row(a, r, out) m3_get_row_impl(M3_READ(a), (r), (out))
 #define m3_get_col(a, c, out) m3_get_col_impl(M3_READ(a), (c), (out))
 
@@ -1016,18 +1039,14 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
             surface_speed_on_test(coreA, &m_ws_f_Acs, pointA_Acs, v, w, v_pointA_ws);
         }
         double v_pointR_fs[3], v_pointA_fs[3];
-        m3_vmult(m_fs_f_ws, v_pointR_ws, v_pointR_fs);
-        m3_vmult(m_fs_f_ws, v_pointA_ws, v_pointA_fs);
+        m3_vmult_f(m_fs_f_ws, v_pointR_ws, v_pointR_fs);
+        m3_vmult_f(m_fs_f_ws, v_pointA_ws, v_pointA_fs);
         for (int k = 0; k < 3; k++) { v_pointR_fs[k] = FP(v_pointR_fs[k]); v_pointA_fs[k] = FP(v_pointA_fs[k]); }
 
         double dvRA_ws[3] = { pointA_ws[0] - pointR_ws[0], pointA_ws[1] - pointR_ws[1],
                               pointA_ws[2] - pointR_ws[2] };
         double dRA_now_fs[3];
-#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
-        ivp_x87_rotate3d(M3_READ(m_fs_f_ws), dvRA_ws, dRA_now_fs);
-#else
         m3_vmult(m_fs_f_ws, dvRA_ws, dRA_now_fs);
-#endif
         double dv_fs[3];
         for (int k = 0; k < 3; k++) dv_fs[k] = constraint_velocity_difference(v_pointA_fs[k], v_pointR_fs[k]);
         /* d_time * damp_factor_div_force: IVP_FLOAT * IVP_FLOAT */
@@ -1058,12 +1077,12 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
             if (coreR) {
                 double v[3], w[3];
                 core_speeds(coreR, v, w);
-                m3_vmult(m_rs_f_Rcs, w, rR_rs);
+                m3_vmult_f(m_rs_f_Rcs, w, rR_rs);
             }
             if (coreA) {
                 double v[3], w[3];
                 core_speeds(coreA, v, w);
-                m3_vmult(m_rs_f_Acs, w, rA_rs);
+                m3_vmult_f(m_rs_f_Acs, w, rA_rs);
             }
             for (int k = 0; k < 3; k++) { rR_rs[k] = FP(rR_rs[k]); rA_rs[k] = FP(rA_rs[k]); }
             double drs_rs[3];
@@ -1121,10 +1140,10 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
         tR_fs[i] = 1.0;
         for (int k = 0; k < 3; k++) tA_fs[k] = -tR_fs[k];
         double tR_Rcs[3], tA_Acs[3], tR_ws[3], tA_ws[3];
-        m3_vimult(m_fs_f_Rcs, tR_fs, tR_Rcs);
-        m3_vimult(m_fs_f_Acs, tA_fs, tA_Acs);
-        m3_vimult(m_fs_f_ws, tR_fs, tR_ws);
-        m3_vimult(m_fs_f_ws, tA_fs, tA_ws);
+        m3_vimult_f(m_fs_f_Rcs, tR_fs, tR_Rcs);
+        m3_vimult_f(m_fs_f_Acs, tA_fs, tA_Acs);
+        m3_vimult_f(m_fs_f_ws, tR_fs, tR_ws);
+        m3_vimult_f(m_fs_f_ws, tA_fs, tA_ws);
         for (int k = 0; k < 3; k++) {
             tR_Rcs[k] = FP(tR_Rcs[k]); tA_Acs[k] = FP(tA_Acs[k]);
             tR_ws[k] = FP(tR_ws[k]); tA_ws[k] = FP(tA_ws[k]);
@@ -1140,16 +1159,16 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
         if (coreA) surface_speed_on_test(coreA, &m_ws_f_Acs, pointA_Acs, dvA_ws, drA_Acs, dv_pointA_ws);
 
         double dv_pointR_fs[3], dv_pointA_fs[3];
-        m3_vmult(m_fs_f_ws, dv_pointR_ws, dv_pointR_fs);
-        m3_vmult(m_fs_f_ws, dv_pointA_ws, dv_pointA_fs);
+        m3_vmult_f(m_fs_f_ws, dv_pointR_ws, dv_pointR_fs);
+        m3_vmult_f(m_fs_f_ws, dv_pointA_ws, dv_pointA_fs);
         for (int k = 0; k < 3; k++) {
             testnext_dvRA_fs[i][k] = constraint_velocity_difference(
                 FP(dv_pointA_fs[k]), FP(dv_pointR_fs[k]));
         }
         if (!fast_ball_socket) {
             double drR_rs[3], drA_rs[3];
-            m3_vmult(m_rs_f_Rcs, drR_Rcs, drR_rs);
-            m3_vmult(m_rs_f_Acs, drA_Acs, drA_rs);
+            m3_vmult_f(m_rs_f_Rcs, drR_Rcs, drR_rs);
+            m3_vmult_f(m_rs_f_Acs, drA_Acs, drA_rs);
             for (int k = 0; k < 3; k++) {
                 testnext_drRA_rs[i][k] = constraint_velocity_difference(
                     FP(drA_rs[k]), FP(drR_rs[k]));
@@ -1163,8 +1182,8 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
         tR_rs[i - 3] = 1.0;
         for (int k = 0; k < 3; k++) tA_rs[k] = -tR_rs[k];
         double tR_Rcs[3], tA_Acs[3];
-        m3_vimult(m_rs_f_Rcs, tR_rs, tR_Rcs);
-        m3_vimult(m_rs_f_Acs, tA_rs, tA_Acs);
+        m3_vimult_f(m_rs_f_Rcs, tR_rs, tR_Rcs);
+        m3_vimult_f(m_rs_f_Acs, tA_rs, tA_Acs);
         for (int k = 0; k < 3; k++) { tR_Rcs[k] = FP(tR_Rcs[k]); tA_Acs[k] = FP(tA_Acs[k]); }
 
         double drR_rot_Rcs[3] = { 0, 0, 0 }, drA_rot_Acs[3] = { 0, 0, 0 };
@@ -1179,11 +1198,11 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
         if (coreA) v3_cross_f(drA_rot_Acs, pointA_Acs, dv_pointA_Acs);
 
         double dv_pointR_fs[3], dv_pointA_fs[3];
-        m3_vmult(m_fs_f_Rcs, dv_pointR_Rcs, dv_pointR_fs);
-        m3_vmult(m_fs_f_Acs, dv_pointA_Acs, dv_pointA_fs);
+        m3_vmult_f(m_fs_f_Rcs, dv_pointR_Rcs, dv_pointR_fs);
+        m3_vmult_f(m_fs_f_Acs, dv_pointA_Acs, dv_pointA_fs);
         double drR_rs[3], drA_rs[3];
-        m3_vmult(m_rs_f_Rcs, drR_rot_Rcs, drR_rs);
-        m3_vmult(m_rs_f_Acs, drA_rot_Acs, drA_rs);
+        m3_vmult_f(m_rs_f_Rcs, drR_rot_Rcs, drR_rs);
+        m3_vmult_f(m_rs_f_Acs, drA_rot_Acs, drA_rs);
         for (int k = 0; k < 3; k++) {
             testnext_dvRA_fs[i][k] = constraint_velocity_difference(
                 FP(dv_pointA_fs[k]), FP(dv_pointR_fs[k]));
@@ -1358,13 +1377,13 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
 
     double impulseR_Rcs[3], impulseA_Acs[3], impulseR_ws[3], impulseA_ws[3];
     double impulserotR_Rcs[3], impulserotA_Acs[3];
-    m3_vimult(m_fs_f_Rcs, impulseR_fs, impulseR_Rcs);
-    m3_vimult(m_fs_f_Acs, impulseA_fs, impulseA_Acs);
+    m3_vimult_f(m_fs_f_Rcs, impulseR_fs, impulseR_Rcs);
+    m3_vimult_f(m_fs_f_Acs, impulseA_fs, impulseA_Acs);
     for (int k = 0; k < 3; k++) { impulseR_Rcs[k] = FP(impulseR_Rcs[k]); impulseA_Acs[k] = FP(impulseA_Acs[k]); }
-    m3_vmult(m_ws_f_Rcs.rows, impulseR_Rcs, impulseR_ws);
-    m3_vmult(m_ws_f_Acs.rows, impulseA_Acs, impulseA_ws);
-    m3_vimult(m_rs_f_Rcs, impulserotR_rs, impulserotR_Rcs);
-    m3_vimult(m_rs_f_Acs, impulserotA_rs, impulserotA_Acs);
+    m3_vmult_f(m_ws_f_Rcs.rows, impulseR_Rcs, impulseR_ws);
+    m3_vmult_f(m_ws_f_Acs.rows, impulseA_Acs, impulseA_ws);
+    m3_vimult_f(m_rs_f_Rcs, impulserotR_rs, impulserotR_Rcs);
+    m3_vimult_f(m_rs_f_Acs, impulserotA_rs, impulserotA_Acs);
     for (int k = 0; k < 3; k++) {
         impulseR_ws[k] = FP(impulseR_ws[k]); impulseA_ws[k] = FP(impulseA_ws[k]);
         impulserotR_Rcs[k] = FP(impulserotR_Rcs[k]); impulserotA_Acs[k] = FP(impulserotA_Acs[k]);
@@ -1386,14 +1405,14 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
             test_rot_push_core_multiple_cs(coreA, impulserotA_Acs, (double)1.0f, drA_rot_Acs);
         }
         for (int k = 0; k < 3; k++) result_dvRA_fs[k] = FP(dvA_ws[k] - dvR_ws[k]);
-        m3_vmult(m_fs_f_ws, result_dvRA_fs, result_dvRA_fs);
+        m3_vmult_f(m_fs_f_ws, result_dvRA_fs, result_dvRA_fs);
         for (int k = 0; k < 3; k++) {
             result_dvRA_fs[k] = FP(result_dvRA_fs[k]);
             drR_Rcs[k] = (double)((float)drR_Rcs[k] + (float)drR_rot_Rcs[k]);
             drA_Acs[k] = (double)((float)drA_Acs[k] + (float)drA_rot_Acs[k]);
         }
-        m3_vmult(m_rs_f_Rcs, drR_Rcs, drR_Rcs);
-        m3_vmult(m_rs_f_Acs, drA_Acs, drA_Acs);
+        m3_vmult_f(m_rs_f_Rcs, drR_Rcs, drR_Rcs);
+        m3_vmult_f(m_rs_f_Acs, drA_Acs, drA_Acs);
         for (int k = 0; k < 3; k++) result_drRA_rs[k] = (double)((float)drA_Acs[k] - (float)drR_Rcs[k]);
         (void)result_dvRA_fs;
         (void)result_drRA_rs;
@@ -1418,7 +1437,7 @@ bool ivp_constraint_local_core_simulate(ivp_constraint_local_core_t *c,
             }
             ivp_env_add_draw_vector(coreR->environment, pointR_ws, dir, "", 2); /* green */
             double impulserotR_ws[3];
-            m3_vmult(m_ws_f_Rcs.rows, impulserotR_Rcs, impulserotR_ws);
+            m3_vmult_f(m_ws_f_Rcs.rows, impulserotR_Rcs, impulserotR_ws);
             for (int k = 0; k < 3; k++) {
                 impulserotR_ws[k] = FP(impulserotR_ws[k]);
                 impulserotR_ws[k] = FP(impulserotR_ws[k] * f);
