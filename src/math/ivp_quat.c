@@ -284,6 +284,11 @@ ivp_result_t ivp_quat_normalize(ivp_quatr_t *q) {
 }
 
 void ivp_quat_fast_normalize(ivp_quatr_t *q) {
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    double rotation[4] = {q->x, q->y, q->z, q->w};
+    ivp_x87_quat_fast_normalize(rotation);
+    *q = (ivp_quatr_t){rotation[0], rotation[1], rotation[2], rotation[3]};
+#else
     quatd_t quat = qd_load(q);
     double square = quat.x * quat.x + quat.y * quat.y + quat.z * quat.z + quat.w * quat.w;
     if (fabs(1.0 - square) > IVP_REF_DOUBLE_RES) {
@@ -302,6 +307,7 @@ void ivp_quat_fast_normalize(ivp_quatr_t *q) {
         quat.w *= factor;
         qd_store(q, &quat);
     }
+#endif
 }
 
 void ivp_quat_normize_correct_step(ivp_quatr_t *q, int steps) {

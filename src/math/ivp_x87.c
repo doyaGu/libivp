@@ -3450,6 +3450,32 @@ static bool ivp_x87_quat_normalize_fp(x87_fp_t fp, double rotation[4])
     return true;
 }
 
+void ivp_x87_quat_fast_normalize(double rotation[4])
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t one = x87_load(1.0), half = x87_load(0.5);
+    const x87_t tolerance = x87_load(IVP_REF_DOUBLE_RES);
+    const x87_t square = x87_round_f64(fp, x87_add(fp, ivp_x87_point_square(fp, x87_load3(rotation)),
+                                                   ivp_x87_square(fp, x87_load(rotation[3]))));
+    if (x87_compare(x87_abs(x87_sub(fp, one, square)), tolerance) != X87_GREATER)
+        return;
+    x87_t factor = x87_sub(fp, x87_load(1.5), x87_mul(fp, half, square));
+    x87_t previous = factor;
+    for (int i = 0; i < 200; ++i) {
+        const x87_t residual = x87_sub(fp, one, x87_mul(fp, ivp_x87_square(fp, factor), square));
+        if (i && x87_compare(x87_abs(residual), tolerance) != X87_GREATER)
+            break;
+        const x87_t next = x87_add(fp, factor, x87_mul(fp, half, residual));
+        /* Reduced precision can repeat a factor or alternate between two. */
+        if (x87_compare(next, factor) == X87_EQUAL || x87_compare(next, previous) == X87_EQUAL)
+            break;
+        previous = factor;
+        factor = next;
+    }
+    for (int i = 0; i < 4; ++i)
+        rotation[i] = x87_to_f64(fp, x87_mul(fp, x87_load(rotation[i]), factor));
+}
+
 bool ivp_x87_quat_normalize(double rotation[4])
 {
 #if IVP_X87_CERT_FAST

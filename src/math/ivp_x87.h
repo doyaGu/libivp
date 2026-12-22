@@ -204,6 +204,7 @@ void ivp_x87_transform_collision_point(const ivp_vec3f_t *point,
                                        const ivp_transform_r_t *source, const ivp_transform_r_t *target,
                                        ivp_vec3r_t *out);
 
+void ivp_x87_quat_fast_normalize(double rotation[4]);
 bool ivp_x87_quat_normalize(double rotation[4]);
 void ivp_x87_quat_to_mat3(const double rotation[4], ivp_mat3r_t *matrix);
 void ivp_x87_quat_from_mat3(double rotation[4], const ivp_mat3r_t *matrix);

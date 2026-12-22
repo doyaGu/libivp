@@ -472,8 +472,10 @@ IVP_TEST(ref_quat_fast_normize_and_correct_steps) {
     const ivp_quatr_t q0 = mkq(0.1f, -0.2f, 0.3f, 0.927f);
     q = q0;
     ivp_quat_fast_normalize(&q);
+    /* fast_normize_quat stores the square, then keeps the correction factor wide. */
     static const double f2[4] = { 0x1.99bcccc5d7d91p-4, -0x1.99bcccc5d7d91p-3,
-                                  0x1.334d9a146ce2bp-2, 0x1.dac8873b9230ap-1 };
+                                  0x1.334d9a146ce2bp-2,
+                                  IVP_X87_ARITHMETIC ? 0x1.dac8873b92309p-1 : 0x1.dac8873b9230ap-1 };
     Q_EQ(q, f2);
     /* x87 values measured with IVP_U_Quat using the same float inputs. */
     q = q0;

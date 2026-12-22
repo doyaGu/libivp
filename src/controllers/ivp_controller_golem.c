@@ -142,45 +142,6 @@ void ivp_golem_beam_object_to_target_position(ivp_golem_state_t *state,
     ivp_object_beam_to_new_position(o, &state->target_q_world_f_core, &state->target_pos_ws, true);
 }
 
-/* Reference IVP_U_Quat::set_interpolate_smoothly (ivu_quat.cxx:293-345). */
-static void golem_interpolate_smoothly(ivp_quatr_t *res, const ivp_quatr_t *from,
-                                       const ivp_quatr_t *to, double t)
-{
-    double cosom = (double)from->x * (double)to->x + (double)from->y * (double)to->y +
-                   (double)from->z * (double)to->z + (double)from->w * (double)to->w;
-    double sign;
-    if (cosom > 0.0) {
-        sign = 1.0;
-    } else {
-        cosom = -cosom;
-        sign = -1.0;
-    }
-    if (cosom < (double)(1.0f - 0.001f)) { /* IVP_QUAT_DELTA, float expression */
-        double omega = acos(cosom);
-        double i_sinom = 1.0 / sqrt(1.0 - cosom * cosom);
-        double scale0 = sin((1.0 - t) * omega) * i_sinom;
-        double scale1 = sin(t * omega) * i_sinom * sign;
-        res->x = (ivp_real_t)(scale0 * (double)from->x + scale1 * (double)to->x);
-        res->y = (ivp_real_t)(scale0 * (double)from->y + scale1 * (double)to->y);
-        res->z = (ivp_real_t)(scale0 * (double)from->z + scale1 * (double)to->z);
-        res->w = (ivp_real_t)(scale0 * (double)from->w + scale1 * (double)to->w);
-    } else {
-        double x = (double)from->x + t * (sign * (double)to->x - (double)from->x);
-        double y = (double)from->y + t * (sign * (double)to->y - (double)from->y);
-        double z = (double)from->z + t * (sign * (double)to->z - (double)from->z);
-        double w = (double)from->w + t * (sign * (double)to->w - (double)from->w);
-        /* normize_correct_step(3) */
-        double square = (x * x + y * y + z * z + w * w) * 0.5;
-        double factor = 1.5 - square;
-        factor += 0.5 - (factor * factor * square);
-        factor += 0.5 - (factor * factor * square);
-        res->x = (ivp_real_t)(x * factor);
-        res->y = (ivp_real_t)(y * factor);
-        res->z = (ivp_real_t)(z * factor);
-        res->w = (ivp_real_t)(w * factor);
-    }
-}
-
 static void golem_problem(ivp_golem_state_t *state, ivp_object_t *obj,
                           ivp_golem_problem_t problem,
                           ivp_real_t pos_error, ivp_real_t rot_error)
@@ -234,9 +195,9 @@ void ivp_controller_golem(const ivp_event_sim_t *event_sim,
     } else {
         /* IVP_FLOAT dt; set_interpolate_smoothly(.., dt * i_delta_prime_orientation_time) */
         const float odt = (float)(current_time - state->time_of_prime_orientation_0);
-        golem_interpolate_smoothly(&state->target_q_world_f_core, &state->target_orientation,
-                                   &state->prime_orientation_1,
-                                   (double)(odt * (float)state->i_delta_prime_orientation_time));
+        ivp_quat_set_interpolate_smoothly(&state->target_q_world_f_core, &state->target_orientation,
+                                          &state->prime_orientation_1,
+                                          (ivp_real_t)(odt * (float)state->i_delta_prime_orientation_time));
     }
 
     /* ── Translation ─────────────────────────────────────────────────── */
