@@ -105,7 +105,7 @@ IVP_TEST(gmmz_solve_inconsistent_faults_and_clears)
     ivp_gmmz_destroy(&m, NULL);
 }
 
-/* The 64-bit reference row helpers overrun into the next row: for this
+/* The four-column row helpers overrun into the next row: for this
  * 4x4 system the reference returns IVP_OK with a solution whose last row
  * residual is ~0.24.  Values printed by the reference library (identical
  * with and without FP contraction). */

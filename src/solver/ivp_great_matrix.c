@@ -526,7 +526,7 @@ ivp_result_t ivp_great_matrix_determinant(ivp_great_matrix_t *m,
  * Reference-faithful port of ivp_great_matrix.cxx
  *   IVP_VecFPU, IVP_Great_Matrix_Many_Zero, IVP_Incr_L_U_Matrix
  * See the comment block in ivp_great_matrix.h for the semantics that are
- * reproduced (64-bit VecFPU windows, FMA contraction sites).
+ * reproduced (four-column VecFPU windows, FMA contraction sites).
  * Statement order and operation order follow the reference line by line.
  * The reference's debug code (IVP_IF blocks, #ifdef DEBUG) is ported in
  * place (ivp/base/ivp_assert.h): dead in release builds, live in Debug /
@@ -560,7 +560,7 @@ ivp_result_t ivp_great_matrix_determinant(ivp_great_matrix_t *m,
 #define GM_ALIGN_ELEMS 2
 #define GM_SIZE_ADJUST(elems) ((elems) * 2)
 #else
-/* 32-bit build: 8-byte mask, MEMSHIFT 3 -> never shifts. */
+/* Scalar rows: 8-byte mask, MEMSHIFT 3 -> never shifts. */
 #define GM_ALIGN_ELEMS 1
 #define GM_SIZE_ADJUST(elems) (elems)
 #endif

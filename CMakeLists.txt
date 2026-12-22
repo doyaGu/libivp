@@ -870,31 +870,31 @@ if (IVP_BUILD_TESTS)
     target_include_directories(test_matrix_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     ivp_add_test(test_deferred_deletion tests/test_deferred_deletion.c)
     target_include_directories(test_deferred_deletion PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    # The fixtures were generated with native binary64 and four-column rows
-    # on macOS arm64; test the library's selected backend with test_great_matrix_port.
-    if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
-        if (IVP_X87_LIBRARY OR NOT IVP_REFERENCE_NATIVE)
-            add_executable(test_lcs_parity
-                    tests/test_lcs_parity.c
-                    src/base/ivp_allocator.c
-                    src/base/ivp_arena.c
-                    src/base/ivp_assert.c
-                    src/base/ivp_message.c
-                    src/solver/ivp_great_matrix.c
-                    src/solver/ivp_linear_constraint_solver.c)
-            target_include_directories(test_lcs_parity PRIVATE include src tests)
-            target_compile_definitions(test_lcs_parity PRIVATE
-                    IVP_REFERENCE_NATIVE=1
-                    $<$<CONFIG:Debug>:IVP_ENABLE_ASSERTS>)
-            ivp_enable_c_atomics(test_lcs_parity)
-            target_link_libraries(test_lcs_parity PRIVATE m)
-            add_test(NAME test_lcs_parity COMMAND test_lcs_parity)
-        else ()
-            ivp_add_test(test_lcs_parity tests/test_lcs_parity.c)
+    # The stored solver outputs use native binary64, independent of the
+    # engine's x87 backend. Exercise both the current and legacy row layouts.
+    function(ivp_add_lcs_test target row_width)
+        add_executable(${target}
+                tests/test_lcs_parity.c
+                src/base/ivp_allocator.c
+                src/base/ivp_arena.c
+                src/base/ivp_assert.c
+                src/base/ivp_message.c
+                src/solver/ivp_great_matrix.c
+                src/solver/ivp_linear_constraint_solver.c)
+        target_include_directories(${target} PRIVATE include src tests)
+        target_compile_definitions(${target} PRIVATE
+                IVP_GM_VECFPU_SIZE=${row_width}
+                $<$<CONFIG:Debug>:IVP_ENABLE_ASSERTS>)
+        ivp_enable_c_atomics(${target})
+        ivp_apply_strict_fp(${target})
+        if (NOT MSVC)
+            target_link_libraries(${target} PRIVATE m)
         endif ()
-        ivp_apply_strict_fp(test_lcs_parity)
-        set(IVP_HAS_LCS_PARITY_TEST ON)
-    endif ()
+        add_test(NAME ${target} COMMAND ${target})
+        set_tests_properties(${target} PROPERTIES LABELS "unit;parity")
+    endfunction()
+    ivp_add_lcs_test(test_lcs_parity 1)
+    ivp_add_lcs_test(test_lcs_four_column_parity 4)
 
     # P1 controller tests (stabilizer, suspension, constraint API)
     ivp_add_test(test_p1_controllers tests/test_p1_controllers.c)
@@ -1041,18 +1041,12 @@ if (IVP_BUILD_TESTS)
             test_controller_active test_controller_sets test_controller_factory
             test_content_pipeline
     )
-    if (IVP_HAS_LCS_PARITY_TEST)
-        list(APPEND IVP_UNIT_TESTS test_lcs_parity)
-    endif ()
     if (IVP_X87_ARITHMETIC_VALUE EQUAL 1)
         list(APPEND IVP_UNIT_TESTS test_x87_certified)
     endif ()
     foreach (T ${IVP_UNIT_TESTS})
         set_tests_properties(${T} PROPERTIES LABELS "unit")
     endforeach ()
-    if (IVP_HAS_LCS_PARITY_TEST)
-        set_tests_properties(test_lcs_parity PROPERTIES LABELS "unit;parity")
-    endif ()
 
     set(IVP_THREADING_TESTS
             test_qhull_concurrency

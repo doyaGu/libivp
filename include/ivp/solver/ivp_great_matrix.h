@@ -153,9 +153,8 @@ ivp_result_t ivp_great_matrix_determinant(ivp_great_matrix_t *m,
  *    side effects (zero-fills, the LCS's extra debug_mat arena allocation,
  *    the result check that overwrites delta_accel).
  *
- *  - On 64-bit hosts the reference compiles with PLATFORM_64BITS, which
- *    selects IVP_VECFPU_SIZE 4, a 16-byte IVP_VECFPU_MEM_MASK and
- *    IVP_VECFPU_MEMSHIFT 2 (the comment says "taken from vphysics retail").
+ *  - IVP uses scalar rows for double precision on all architectures.
+ *    The legacy four-column layout remains available for solver fixtures.
  *    Rows are padded to a multiple of 4 doubles, row helpers work in whole
  *    blocks of 4, and an "unaligned" helper call first moves its start down
  *    to the previous 16-byte boundary (one double) while growing the count
@@ -173,7 +172,6 @@ ivp_result_t ivp_great_matrix_determinant(ivp_great_matrix_t *m,
  *    matches IVP_U_Memory.  A reference-internals build preserves the stale
  *    contents read through overruns and unwritten padding; the stable-internals build
  *    clears the complete reserved span.
- *    The retail reference and 32-bit native targets use scalar rows.
  *
  *  - Floating-point contraction: the parity target is the reference built
  *    with -ffp-contract=off (like libivp itself), where every product is
@@ -193,11 +191,7 @@ ivp_result_t ivp_great_matrix_determinant(ivp_great_matrix_t *m,
  * (IVP_ERR_SINGULAR_MATRIX) where it returns IVP_FAULT. */
 
 #ifndef IVP_GM_VECFPU_SIZE
-#if !IVP_REFERENCE_NATIVE || UINTPTR_MAX == UINT32_MAX
 #define IVP_GM_VECFPU_SIZE 1
-#else
-#define IVP_GM_VECFPU_SIZE 4
-#endif
 #endif
 
 #ifndef IVP_GM_USE_FMA
@@ -205,7 +199,7 @@ ivp_result_t ivp_great_matrix_determinant(ivp_great_matrix_t *m,
 #endif
 
 #if IVP_GM_VECFPU_SIZE != 4 && IVP_GM_VECFPU_SIZE != 1
-#error "IVP_GM_VECFPU_SIZE must be 4 (64-bit reference) or 1 (32-bit reference)"
+#error "IVP_GM_VECFPU_SIZE must be 4 (four-column rows) or 1 (scalar rows)"
 #endif
 
 #define IVP_GM_FAULT IVP_ERR_SINGULAR_MATRIX
@@ -220,8 +214,8 @@ static inline int ivp_gm_aligned_len(int n) {
 }
 
 /* Offset following an allocation of `bytes` at `off` inside an
- * IVP_U_Memory block (64-bit: +0x50-1 then 32-byte mask; 32-bit: 32-byte
- * round-up).  Every gap is >= 48 bytes on 64-bit, which is more than the
+ * IVP_U_Memory block (four-column rows: +0x50-1 then 32-byte mask; scalar: 32-byte
+ * round-up).  Four-column rows leave gaps of at least 48 bytes, which is more than the
  * largest vector-helper overrun (32 bytes). */
 static inline size_t ivp_gm_arena_next(size_t off, size_t bytes) {
 #if IVP_GM_VECFPU_SIZE == 4
