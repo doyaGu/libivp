@@ -153,7 +153,7 @@ static void scr_init_rot_ws(ivp_car_scr_t *s, ivp_core_t *core, ivp_car_point4_t
         scr_add_delta(s, 1, a, sign);
     }
     if (s->direction_ws[2]) {
-        lvm_vimult3_f(m_world_f_core, s->direction_ws[2], &cdp[2].v);
+        lvm_rotate_direction_f(m_world_f_core, s->direction_ws[2], &cdp[2].v, true);
         cdp[2].hesse_val = 0.0f;
         p4_line_wise_mult4(&cmi[2], &cdp[2], &im);
         s->m[2][2] = s->m[2][2] + lvf_dot(&cmi[2].v, &cdp[2].v);
@@ -244,20 +244,6 @@ static void car_matrix_init(ivp_transform_r_t *m)
     m->rot.rows[2].k[2] = 1.0f;
 }
 
-/* IVP_U_Matrix::inline_mmult4: out = a * mb */
-static void car_mmult4(const ivp_transform_r_t *a, const ivp_transform_r_t *mb, ivp_transform_r_t *out)
-{
-    ivp_vec3r_t v_shift_korr;
-    lvm_vmult3(a, &mb->pos, &v_shift_korr);
-    ivp_transform_r_t r;
-    for (int row = 0; row < 3; row++) {
-        ivp_vec3r_t in = a->rot.rows[row];
-        lvm_vimult3(mb, &in, &r.rot.rows[row]);
-    }
-    lvp_add2(&r.pos, &a->pos, &v_shift_korr);
-    *out = r;
-}
-
 /* IVP_U_Matrix3::get_col into an IVP_U_Float_Point */
 static inline void car_get_col_f(const ivp_transform_r_t *m, int col, ivp_vec3f_t *out)
 {
@@ -307,7 +293,7 @@ static ivp_constraint_car_object_t *car_object_create(ivp_constraint_solver_car_
             ivp_car_calc_m_core_f_object(i_real_obj_body, &m_core_f_object);
             lvm_vmult4_fp(&m_core_f_object, target_Bos_override, &o->target_position_bs.pos);
         } else {
-            lvm_mimult4(m_world_f_B, m_world_f_A, &o->target_position_bs);
+            ivp_transform_inv_compose(&o->target_position_bs, m_world_f_B, m_world_f_A);
         }
     } else {
         car_matrix_init(&o->target_position_bs);
@@ -544,21 +530,21 @@ static void builder_calc_pushing_behavior(car_builder_t *b, int A_obj_idx, int p
 
     ivp_transform_r_t h_matrix = *m_world_f_B;
     ivp_transform_r_t *m_world_f_A = &h_matrix;
-    car_mmult4(m_world_f_B, &A_obj->target_position_bs, m_world_f_A); /* ideal position of A */
+    ivp_transform_compose(m_world_f_A, m_world_f_B, &A_obj->target_position_bs); /* ideal position of A */
 
     ivp_transform_r_t m_B_from_A;
-    lvm_mimult4(m_world_f_B, m_world_f_A, &m_B_from_A);
+    ivp_transform_inv_compose(&m_B_from_A, m_world_f_B, m_world_f_A);
 
     ivp_vec3f_t impulse_A, impulse_B, impulse_world;
     lvf_zero(&impulse_B);
     impulse_B.k[push_vec_idx % 3] = 1.0f;
-    lvm_vmult3_f(m_world_f_B, &impulse_B, &impulse_world);
-    lvm_vimult3_f(m_world_f_A, &impulse_world, &impulse_A);
+    lvm_rotate_direction_f(m_world_f_B, &impulse_B, &impulse_world, false);
+    lvm_rotate_direction_f(m_world_f_A, &impulse_world, &impulse_A, true);
 
     ivp_vec3f_t inv_impulse_A, inv_impulse_B, inv_impulse_world;
     lvf_set_negative(&inv_impulse_B, &impulse_B);
-    lvm_vmult3_f(m_world_f_B, &inv_impulse_B, &inv_impulse_world);
-    lvm_vimult3_f(m_world_f_A, &inv_impulse_world, &inv_impulse_A);
+    lvm_rotate_direction_f(m_world_f_B, &inv_impulse_B, &inv_impulse_world, false);
+    lvm_rotate_direction_f(m_world_f_A, &inv_impulse_world, &inv_impulse_A, true);
     (void)inv_impulse_A;
 
     ivp_vec3f_t A_push_pos_in_A, B_push_pos_in_B;
@@ -583,7 +569,7 @@ static void builder_calc_pushing_behavior(car_builder_t *b, int A_obj_idx, int p
         ivp_vec3f_t speed_change_A_world, rot_change_A_in_A;
         ivp_core_test_push_core(core_A, &A_push_pos_in_A, &impulse_A, &impulse_world, &speed_change_A_world,
                                 &rot_change_A_in_A);
-        lvm_vimult3_f(m_world_f_B, &speed_change_A_world, &speed_change_A_in_B);
+        lvm_rotate_direction_f(m_world_f_B, &speed_change_A_world, &speed_change_A_in_B, true);
         lvf_zero(&rot_change_A_in_B); /* push in center should not result in rotation */
 
         /* push B (contrary) */
@@ -591,7 +577,7 @@ static void builder_calc_pushing_behavior(car_builder_t *b, int A_obj_idx, int p
                                 &rot_change_B_in_B);
         ivp_core_get_surface_speed_on_test(core_B, &B_push_pos_in_B, &speed_change_B_world, &rot_change_B_in_B,
                                            &sur_speed_B_world);
-        lvm_vimult3_f(m_world_f_B, &sur_speed_B_world, &sur_speed_B_in_B);
+        lvm_rotate_direction_f(m_world_f_B, &sur_speed_B_world, &sur_speed_B_in_B, true);
     }
 
     if (push_vec_idx >= 3) {
@@ -600,7 +586,7 @@ static void builder_calc_pushing_behavior(car_builder_t *b, int A_obj_idx, int p
         iri = ivp_core_inv_rot_inertia_f(core_A);
         lvf_set_pairwise_mult(&h, &impulse_A, &iri);
         lvf_set_multiple(&rot_change_A_in_A, &h, rot_impulse_strength);
-        lvm_vmult3_f(&m_B_from_A, &rot_change_A_in_A, &rot_change_A_in_B);
+        lvm_rotate_direction_f(&m_B_from_A, &rot_change_A_in_A, &rot_change_A_in_B, false);
         lvf_zero(&speed_change_A_in_B);
 
         /* rot push B (contrary) */
@@ -610,7 +596,7 @@ static void builder_calc_pushing_behavior(car_builder_t *b, int A_obj_idx, int p
         lvf_zero(&speed_change_B_world);
         ivp_core_get_surface_speed_on_test(core_B, &B_push_pos_in_B, &speed_change_B_world, &rot_change_B_in_B,
                                            &sur_speed_B_world);
-        lvm_vimult3_f(m_world_f_B, &sur_speed_B_world, &sur_speed_B_in_B);
+        lvm_rotate_direction_f(m_world_f_B, &sur_speed_B_world, &sur_speed_B_in_B, true);
     }
 
     /* push_vec_idx in the reduced matrix */
@@ -637,7 +623,7 @@ static void builder_calc_pushing_behavior(car_builder_t *b, int A_obj_idx, int p
             lvm_vimult4_pf(m_world_f_B, app_center_world, &app_center_B);
             ivp_core_get_surface_speed_on_test(core_B, &app_center_B, &speed_change_B_world, &rot_change_B_in_B,
                                                &B_at_app_speed_world);
-            lvm_vimult3_f(m_world_f_B, &B_at_app_speed_world, &delta_speed_change);
+            lvm_rotate_direction_f(m_world_f_B, &B_at_app_speed_world, &delta_speed_change, true);
             lvf_mult(&delta_speed_change, -1.0f);
             lvf_set_negative(&delta_rot_change, &rot_change_B_in_B);
         }
@@ -785,8 +771,8 @@ static void solver_do_simulation_controller_rotation(ivp_constraint_solver_car_t
         /* target vector in A */
         ivp_vec3r_t target_vec_as, tv_bs, tv_ws;
         lvm_get_col(&app->target_position_bs, x_idx, &tv_bs);
-        lvm_vmult3(m_world_f_B, &tv_bs, &tv_ws);
-        lvm_vimult3(m_world_f_A, &tv_ws, &target_vec_as);
+        ivp_mat3r_vmult(&tv_ws, &m_world_f_B->rot, &tv_bs);
+        ivp_mat3r_vimult(&target_vec_as, &m_world_f_A->rot, &tv_ws);
 
         D cur_angles_B[2];
         {
@@ -846,8 +832,8 @@ static void solver_start_plan_B(ivp_constraint_solver_car_t *s)
 
         ivp_vec3r_t anchorB_Bos, anchorB_ws, anchorB_Aos;
         anchorB_Bos = app->target_position_bs.pos;
-        lvm_vmult4(pm_ws_f_Bcs, &anchorB_Bos, &anchorB_ws);
-        lvm_vimult4(&m_ws_f_Aos, &anchorB_ws, &anchorB_Aos);
+        ivp_transform_point(&anchorB_ws, pm_ws_f_Bcs, &anchorB_Bos);
+        ivp_transform_inv_point(&anchorB_Aos, &m_ws_f_Aos, &anchorB_ws);
         ivp_vec3r_t anchorA_Aos;
         lvp_zero(&anchorA_Aos);
 
@@ -911,9 +897,9 @@ static void solver_do_simulation_controller(ivp_sim_ctrl_t *c, ivp_sim_es_t *es,
             /* speed and rot speed in B */
             ivp_vec3f_t surspeed_A_in_B, surspeed_B_in_world, surspeed_B_in_B;
             ivp_vec3f_t speed_A = ivp_core_speed_f(core_A);
-            lvm_vimult3_f(m_world_f_B, &speed_A, &surspeed_A_in_B);
+            lvm_rotate_direction_f(m_world_f_B, &speed_A, &surspeed_A_in_B, true);
             ivp_core_get_surface_speed(core_B, &cur_pos_B_in_B, &surspeed_B_in_world);
-            lvm_vimult3_f(m_world_f_B, &surspeed_B_in_world, &surspeed_B_in_B);
+            lvm_rotate_direction_f(m_world_f_B, &surspeed_B_in_world, &surspeed_B_in_B, true);
 
             /* positions at the next PSI in B */
             ivp_vec3f_t next_pos_A_in_B, next_pos_B_in_B;
@@ -982,11 +968,11 @@ static void solver_do_simulation_controller(ivp_sim_ctrl_t *c, ivp_sim_es_t *es,
             t_impulse_bs.k[x_idx] = (float)res_vec_ptr[0];
             t_impulse_bs.k[s->y_idx] = 0.0f;
             t_impulse_bs.k[z_idx] = (float)res_vec_ptr[1];
-            lvm_vmult3_f(m_world_f_B, &t_impulse_bs, &t_impulse_ws);
+            lvm_rotate_direction_f(m_world_f_B, &t_impulse_bs, &t_impulse_ws, false);
             res_vec_ptr += 2;
 
             ivp_vec3r_t target_position_ws;
-            lvm_vmult4(m_world_f_B, &app->target_position_bs.pos, &target_position_ws);
+            ivp_transform_point(&target_position_ws, m_world_f_B, &app->target_position_bs.pos);
 
             /* body */
             ivp_vec3r_t imp;

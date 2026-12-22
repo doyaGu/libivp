@@ -39,7 +39,7 @@ void ivp_car_wheel_calc_fast_wheel_rotation(ivp_core_t *pc, float delta_sim_time
     wheel_rotation.z = (ivp_real_t)p.k[2];
     wheel_rotation.w = (ivp_real_t)cw_sqrtd(1.0f - sinus * sinus);
 
-    lvq_mult(q_core_f_core, &gyro_rotation, &wheel_rotation);
+    ivp_quat_mult(q_core_f_core, &gyro_rotation, &wheel_rotation);
 }
 
 bool ivp_car_wheel_friction_force_local_constraint_2d_wheel(ivp_contact_pt_t *cp, ivp_core_t *core_a,
@@ -58,7 +58,7 @@ bool ivp_car_wheel_friction_force_local_constraint_2d_wheel(ivp_contact_pt_t *cp
     axis_bs.k[2] = (float)LVM_E(&wheel->target_position_bs, 2, solver->x_idx);
     ivp_vec3f_t axis_ws;
     const ivp_transform_r_t *m_world_f_core = &body_core->m_world_f_core_last_psi;
-    lvm_vmult3_f(m_world_f_core, &axis_bs, &axis_ws);
+    lvm_rotate_direction_f(m_world_f_core, &axis_bs, &axis_ws, false);
 
     /* new span system for which one axis.dot(axis_ws) == 0 */
     ivp_vec3f_t span_v_0; /* orthogonal to any car body influences */

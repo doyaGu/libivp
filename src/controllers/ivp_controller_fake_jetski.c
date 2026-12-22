@@ -356,7 +356,7 @@ static void jetski_setup_raycasts(const ivp_jetski_state_t *s, ivp_ray_solver_te
         const ivp_jetski_wheel_t *w = &s->wheels[i];
         ivp_ray_solver_template_t *r = &rays[i];
         lvm_vmult4_fp(m, &w->raycast_start_cs, &r->ray_start_point);
-        lvm_vmult3_f(m, &w->spring_direction_cs, &t[i].spring_direction_ws);
+        lvm_rotate_direction_f(m, &w->spring_direction_cs, &t[i].spring_direction_ws, false);
         lvp_set_f(&r->ray_normized_direction, &t[i].spring_direction_ws);
         const float flHeightDelta = w->hp_cs.k[s->index_y] - w->raycast_start_cs.k[s->index_y];
         r->ray_length = (ivp_real_t)(w->spring_len + w->wheel_radius + flHeightDelta);
@@ -378,7 +378,7 @@ static bool jetski_wheels(ivp_jetski_state_t *s, const ivp_transform_r_t *m, jet
             ivp_vec3f_t n_os;
             lvf_set_p(&n_os, &hit->hit_normal);
             ivp_transform_r_t tmp;
-            lvm_vmult3_f(ivp_ctl_cache_m_world_f_object(hit->hit_object, &tmp), &n_os, &tw->ground_normal_ws);
+            lvm_rotate_direction_f(ivp_ctl_cache_m_world_f_object(hit->hit_object, &tmp), &n_os, &tw->ground_normal_ws, false);
             const float flHeightDelta = w->hp_cs.k[s->index_y] - w->raycast_start_cs.k[s->index_y];
             w->raycast_dist = (float)hit->hit_distance - flHeightDelta;
             tw->inv_normal_dot_dir = (float)((double)1.1f /
@@ -417,7 +417,7 @@ static bool jetski_wheels(ivp_jetski_state_t *s, const ivp_transform_r_t *m, jet
         lvf_set_orthogonal_part(&tw->projected_surface_speed_wheel_ws, &tw->surface_speed_wheel_ws,
                                 &tw->ground_normal_ws);
 
-        lvm_vmult3_f(m, &w->axis_direction_cs, &tw->axis_direction_ws);
+        lvm_rotate_direction_f(m, &w->axis_direction_cs, &tw->axis_direction_ws, false);
         lvf_set_orthogonal_part(&tw->projected_axis_direction_ws, &tw->axis_direction_ws, &tw->ground_normal_ws);
         if (!lvf_normize(&tw->projected_axis_direction_ws)) {
             ivp_debug_printf("IVP_Controller_Raycast_Fake_Jetski::do_simulation_controller projected_axis_direction_ws.normize failed\n");

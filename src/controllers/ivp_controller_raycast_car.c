@@ -493,7 +493,7 @@ static void car_setup_raycasts(const ivp_car_state_t *s, ivp_ray_solver_template
         const ivp_car_wheel_t *w = &s->wheels[i];
         ivp_ray_solver_template_t *r = &rays[i];
         lvm_vmult4_fp(m, &w->hp_cs, &r->ray_start_point);
-        lvm_vmult3_f(m, &w->spring_direction_cs, &t[i].spring_direction_ws);
+        lvm_rotate_direction_f(m, &w->spring_direction_cs, &t[i].spring_direction_ws, false);
         lvp_set_f(&r->ray_normized_direction, &t[i].spring_direction_ws);
         r->ray_length = (ivp_real_t)(w->spring_len + w->wheel_radius); /* IVP_FLOAT */
         r->ray_flags = IVP_RAY_SOLVER_ALL;
@@ -514,7 +514,7 @@ static bool car_wheels(ivp_car_state_t *s, const ivp_ray_solver_template_t *rays
             ivp_vec3f_t n_os;
             lvf_set_p(&n_os, &hit->hit_normal);
             ivp_transform_r_t tmp;
-            lvm_vmult3_f(ivp_ctl_cache_m_world_f_object(hit->hit_object, &tmp), &n_os, &tw->ground_normal_ws);
+            lvm_rotate_direction_f(ivp_ctl_cache_m_world_f_object(hit->hit_object, &tmp), &n_os, &tw->ground_normal_ws, false);
             /* distance to move along the ray to reach the impact surface */
             w->raycast_dist = (float)hit->hit_distance;
             tw->inv_normal_dot_dir = (float)((double)1.1f /
@@ -543,7 +543,7 @@ static bool car_wheels(ivp_car_state_t *s, const ivp_ray_solver_template_t *rays
         lvf_set_orthogonal_part(&tw->projected_surface_speed_wheel_ws, &tw->surface_speed_wheel_ws,
                                 &tw->ground_normal_ws);
 
-        lvm_vmult3_f(m, &w->axis_direction_cs, &tw->axis_direction_ws);
+        lvm_rotate_direction_f(m, &w->axis_direction_cs, &tw->axis_direction_ws, false);
         lvf_set_orthogonal_part(&tw->projected_axis_direction_ws, &tw->axis_direction_ws, &tw->ground_normal_ws);
 
         /* libivp: ray result of this PSI */

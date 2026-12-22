@@ -668,15 +668,6 @@ static inline void lvq_set_matrix(const ivp_quatr_t *q, ivp_transform_r_t *m) {
     ivp_quat_to_mat3(q, &m->rot);
 }
 
-/* IVP_U_Quat::inline_set_mult_quat (ivu_linear_software.hxx order) */
-static inline void lvq_mult(ivp_quatr_t *res, const ivp_quatr_t *q1, const ivp_quatr_t *q2) {
-    D xx = q1->w * q2->x + q1->x * q2->w + q1->y * q2->z - q1->z * q2->y;
-    D yy = q1->w * q2->y + q1->y * q2->w + q1->z * q2->x - q1->x * q2->z;
-    D zz = q1->w * q2->z + q1->z * q2->w + q1->x * q2->y - q1->y * q2->x;
-    D ww = q1->w * q2->w - q1->x * q2->x - q1->y * q2->y - q1->z * q2->z;
-    res->x = xx; res->y = yy; res->z = zz; res->w = ww;
-}
-
 /* IVP_U_Quat::inline_estimate_q_diff_to (reference argument is a float quat) */
 static inline D lvq_estimate_q_diff_to(const ivp_quatr_t *a, const ivp_quatf_t *to) {
     return ivp_quat_estimate_qdiff(a, to);
