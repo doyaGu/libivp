@@ -127,7 +127,7 @@ and redistributed under the following conditions:
 ## libx87
 
 - Not vendored.  Fetched at configure time from
-  [libx87 at `ef3aec2`](https://github.com/doyaGu/libx87/commit/ef3aec27c7aab9f9a02d5810af2e9dd68249e803)
+  [libx87 at `432f9c6`](https://github.com/doyaGu/libx87/commit/432f9c67e0b3165d62de4c2c64e0cfdd389a3389)
   or resolved via `find_package(libx87)` / `IVP_LIBX87_SOURCE_DIR` only when
   x87 emulation is enabled
   (`IVP_ENABLE_X87_EMULATION=ON` or `IVP_X87_ARITHMETIC` /

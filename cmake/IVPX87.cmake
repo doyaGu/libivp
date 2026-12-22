@@ -88,7 +88,7 @@ function(ivp_configure_x87 target)
                 FetchContent_Declare(
                         libx87
                         GIT_REPOSITORY https://github.com/doyaGu/libx87.git
-                        GIT_TAG ef3aec27c7aab9f9a02d5810af2e9dd68249e803
+                        GIT_TAG 432f9c67e0b3165d62de4c2c64e0cfdd389a3389
                 )
                 FetchContent_MakeAvailable(libx87)
             endif ()
