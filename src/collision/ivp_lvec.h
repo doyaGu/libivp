@@ -89,13 +89,11 @@ static inline void lvf_set_p(ivp_vec3f_t *a, const ivp_vec3r_t *b) {
 #endif
 }
 static inline D lvf_quad_length(const ivp_vec3f_t *a) {
-#if IVP_ARM64_NEON
-    float32x2_t products = vmul_f32(vld1_f32(a->k), vld1_f32(a->k));
-    float sum = vget_lane_f32(products, 0) + vget_lane_f32(products, 1);
-    sum += a->k[2] * a->k[2];
-    return (D)sum;
+#if IVP_X87_ARITHMETIC
+    return (D)ivp_x87_length_squared3f(a->k);
 #else
-    return (D)(a->k[0] * a->k[0] + a->k[1] * a->k[1] + a->k[2] * a->k[2]);
+    const double x = a->k[0], y = a->k[1], z = a->k[2];
+    return (D)(x * x + y * y + z * z);
 #endif
 }
 /* IVP_U_Float_Point::dot_product: double products summed z, y, x */
@@ -145,7 +143,9 @@ static inline void lvf_subtract2_p(ivp_vec3f_t *r, const ivp_vec3r_t *a, const i
 }
 /* this = v1 + v2 * f */
 static inline void lvf_add_multiple2(ivp_vec3f_t *r, const ivp_vec3f_t *v1, const ivp_vec3f_t *v2, D f) {
-#if IVP_ARM64_NEON && defined(IVP_REAL_DOUBLE)
+#if IVP_X87_ARITHMETIC
+    ivp_x87_add_scaled3f(v1, v2, f, r);
+#elif IVP_ARM64_NEON && defined(IVP_REAL_DOUBLE)
     float64x2_t values = vcvt_f64_f32(vld1_f32(v2->k));
     values = vmulq_f64(values, vdupq_n_f64(f));
     values = vaddq_f64(values, vcvt_f64_f32(vld1_f32(v1->k)));
@@ -201,14 +201,27 @@ static inline void lvf_subtract_and_mult(ivp_vec3f_t *r, const ivp_vec3f_t *v1, 
     r->k[0] = (float)a; r->k[1] = (float)b; r->k[2] = (float)c;
 #endif
 }
-static inline void lvf_cross(ivp_vec3f_t *r, const ivp_vec3f_t *v1, const ivp_vec3f_t *v2) {
+static inline void lvf_cross_float_products(ivp_vec3f_t *r, const ivp_vec3f_t *v1, const ivp_vec3f_t *v2) {
     D a = (D)(v1->k[1] * v2->k[2]); D a2 = (D)(v2->k[1] * v1->k[2]);
     D b = (D)(v1->k[2] * v2->k[0]); D b2 = (D)(v2->k[2] * v1->k[0]);
     D c = (D)(v1->k[0] * v2->k[1]); D c2 = (D)(v2->k[0] * v1->k[1]);
     a -= a2; b -= b2; c -= c2;
     r->k[0] = (float)a; r->k[1] = (float)b; r->k[2] = (float)c;
 }
-static inline D lvf_real_length(const ivp_vec3f_t *a) { return LV_SQRT(lvf_quad_length(a)); }
+static inline void lvf_cross(ivp_vec3f_t *r, const ivp_vec3f_t *v1, const ivp_vec3f_t *v2) {
+#if IVP_X87_ARITHMETIC
+    ivp_x87_cross3f(v1, v2, r);
+#else
+    lvf_cross_float_products(r, v1, v2);
+#endif
+}
+static inline D lvf_real_length(const ivp_vec3f_t *a) {
+#if IVP_X87_ARITHMETIC
+    return (D)ivp_x87_length3f(a->k);
+#else
+    return LV_SQRT(lvf_quad_length(a));
+#endif
+}
 static inline bool lvf_normize(ivp_vec3f_t *a) {
 #if IVP_X87_ARITHMETIC
     return ivp_x87_normalize3f(a->k, 2, P_DOUBLE_EPS, NULL);
@@ -233,7 +246,8 @@ static inline D lvf_real_length_plus_normize(ivp_vec3f_t *a) {
 #endif
 }
 static inline void lvf_cross_and_normize(ivp_vec3f_t *r, const ivp_vec3f_t *v1, const ivp_vec3f_t *v2) {
-    lvf_cross(r, v1, v2);
+    /* inline_calc_cross_product_and_normize rounds both products before subtraction. */
+    lvf_cross_float_products(r, v1, v2);
     (void)lvf_normize(r);
 }
 static inline void lvf_set_orthogonal_part(ivp_vec3f_t *r, const ivp_vec3f_t *v, const ivp_vec3f_t *n) {
@@ -294,19 +308,23 @@ static inline void lvp_add2(ivp_vec3r_t *r, const ivp_vec3r_t *a, const ivp_vec3
 static inline void lvp_add2_ff(ivp_vec3r_t *r, const ivp_vec3f_t *a, const ivp_vec3f_t *b) {
     r->k[0] = (D)(a->k[0] + b->k[0]); r->k[1] = (D)(a->k[1] + b->k[1]); r->k[2] = (D)(a->k[2] + b->k[2]);
 }
-static inline void lvp_add_multiple(ivp_vec3r_t *a, const ivp_vec3r_t *v, D f) {
-    a->k[0] = v->k[0] * f + a->k[0]; a->k[1] = v->k[1] * f + a->k[1]; a->k[2] = v->k[2] * f + a->k[2];
-}
-static inline void lvp_add_multiple_f(ivp_vec3r_t *a, const ivp_vec3f_t *v, D f) {
-    a->k[0] = (D)v->k[0] * f + a->k[0]; a->k[1] = (D)v->k[1] * f + a->k[1]; a->k[2] = (D)v->k[2] * f + a->k[2];
-}
 static inline void lvp_add_multiple2(ivp_vec3r_t *r, const ivp_vec3r_t *v1, const ivp_vec3r_t *v2, D f) {
+#if IVP_X87_ARITHMETIC
+    ivp_x87_advance_position(v1, v2, f, r);
+#else
     D a = v2->k[0] * f + v1->k[0], b = v2->k[1] * f + v1->k[1], c = v2->k[2] * f + v1->k[2];
     r->k[0] = a; r->k[1] = b; r->k[2] = c;
+#endif
 }
 static inline void lvp_add_multiple2_pf(ivp_vec3r_t *r, const ivp_vec3r_t *v1, const ivp_vec3f_t *v2, D f) {
-    D a = (D)v2->k[0] * f + v1->k[0], b = (D)v2->k[1] * f + v1->k[1], c = (D)v2->k[2] * f + v1->k[2];
-    r->k[0] = a; r->k[1] = b; r->k[2] = c;
+    const ivp_vec3r_t delta = ivp_vec3r_from_f(v2);
+    lvp_add_multiple2(r, v1, &delta, f);
+}
+static inline void lvp_add_multiple(ivp_vec3r_t *a, const ivp_vec3r_t *v, D f) {
+    lvp_add_multiple2(a, a, v, f);
+}
+static inline void lvp_add_multiple_f(ivp_vec3r_t *a, const ivp_vec3f_t *v, D f) {
+    lvp_add_multiple2_pf(a, a, v, f);
 }
 static inline void lvp_subtract2(ivp_vec3r_t *r, const ivp_vec3r_t *a, const ivp_vec3r_t *b) {
     r->k[0] = a->k[0] - b->k[0]; r->k[1] = a->k[1] - b->k[1]; r->k[2] = a->k[2] - b->k[2];
@@ -354,10 +372,7 @@ static inline void lvp_set_pairwise_mult_f(ivp_vec3r_t *r, const ivp_vec3r_t *a,
     r->k[0] = a->k[0] * (D)b->k[0]; r->k[1] = a->k[1] * (D)b->k[1]; r->k[2] = a->k[2] * (D)b->k[2];
 }
 static inline void lvp_cross(ivp_vec3r_t *r, const ivp_vec3r_t *v1, const ivp_vec3r_t *v2) {
-    D a = v1->k[1] * v2->k[2] - v2->k[1] * v1->k[2];
-    D b = v1->k[2] * v2->k[0] - v2->k[2] * v1->k[0];
-    D c = v1->k[0] * v2->k[1] - v2->k[0] * v1->k[1];
-    r->k[0] = a; r->k[1] = b; r->k[2] = c;
+    ivp_vec3r_cross(r, v1, v2);
 }
 static inline D lvp_real_length(const ivp_vec3r_t *a) { return LV_SQRT(lvp_quad_length(a)); }
 static inline D lvp_fast_real_length(const ivp_vec3r_t *a) { return LV_SQRT(lvp_quad_length(a)); }

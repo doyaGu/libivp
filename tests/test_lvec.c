@@ -5,6 +5,9 @@
 #include "dynamics/ivp_sim_internal.h"
 #include "solver/ivp_scr_internal.h"
 #include <ivp/solver/ivp_great_matrix.h>
+#if IVP_X87_ARITHMETIC
+#include <libx87/x87.h>
+#endif
 #include <fenv.h>
 #include <float.h>
 #include <stdint.h>
@@ -290,16 +293,25 @@ IVP_TEST(float_inverse_point_transform_matches_scalar_rounding)
     IVP_ASSERT_TRUE(exercise_inverse_point_transforms());
 }
 
-/* The reference multiplies floats, subtracts in D, then rounds to float.
- * Replacing this with an all-float cross product changes the rounding. */
+/* Evaluate the reference directly, independently of the certified fast paths. */
 static void scalar_cross(ivp_vec3f_t *out, const ivp_vec3f_t *lhs,
                          const ivp_vec3f_t *rhs)
 {
+#if IVP_X87_ARITHMETIC
+    const x87_ctx_t fp = x87_ctx_from_fenv();
+    for (int i = 0; i < 3; ++i) {
+        const int y = (i + 1) % 3, z = (i + 2) % 3;
+        const x87_float80_t a = x87_mul(fp, x87_load(lhs->k[y]), x87_load(rhs->k[z]));
+        const x87_float80_t b = x87_mul(fp, x87_load(lhs->k[z]), x87_load(rhs->k[y]));
+        out->k[i] = x87_to_f32(fp, x87_sub(fp, a, b));
+    }
+#else
     D a = (D)(lhs->k[1] * rhs->k[2]), a2 = (D)(rhs->k[1] * lhs->k[2]);
     D b = (D)(lhs->k[2] * rhs->k[0]), b2 = (D)(rhs->k[2] * lhs->k[0]);
     D c = (D)(lhs->k[0] * rhs->k[1]), c2 = (D)(rhs->k[0] * lhs->k[1]);
     a -= a2; b -= b2; c -= c2;
     out->k[0] = (float)a; out->k[1] = (float)b; out->k[2] = (float)c;
+#endif
 }
 
 static bool exercise_cross_products(void)
@@ -337,6 +349,17 @@ static bool exercise_cross_products(void)
     return fesetenv(&saved) == 0 && ok;
 }
 
+IVP_TEST(normalized_cross_rounds_float_products_before_subtraction)
+{
+    const ivp_vec3f_t a = {{1.0f, 0x1.000002p+0f, 1.0f}};
+    const ivp_vec3f_t b = {{0.0f, 1.0f, 0x1.fffffcp-1f}};
+    ivp_vec3f_t result;
+    lvf_cross_and_normize(&result, &a, &b);
+    IVP_ASSERT_EQ(result.k[0], 0.0f);
+    IVP_ASSERT_TRUE(result.k[1] < 0.0f);
+    IVP_ASSERT_TRUE(result.k[2] > 0.0f);
+}
+
 IVP_TEST(float_cross_products_match_scalar_rounding_and_aliases)
 {
     IVP_ASSERT_TRUE(exercise_cross_products());
@@ -345,10 +368,18 @@ IVP_TEST(float_cross_products_match_scalar_rounding_and_aliases)
 static void scalar_add_multiple(ivp_vec3f_t *out, const ivp_vec3f_t *lhs,
                                 const ivp_vec3f_t *rhs, D factor)
 {
+#if IVP_X87_ARITHMETIC
+    const x87_ctx_t fp = x87_ctx_from_fenv();
+    for (int i = 0; i < 3; ++i) {
+        const x87_float80_t product = x87_mul(fp, x87_load(rhs->k[i]), x87_load(factor));
+        out->k[i] = x87_to_f32(fp, x87_add(fp, x87_load(lhs->k[i]), product));
+    }
+#else
     D x = (D)rhs->k[0] * factor + (D)lhs->k[0];
     D y = (D)rhs->k[1] * factor + (D)lhs->k[1];
     D z = (D)rhs->k[2] * factor + (D)lhs->k[2];
     out->k[0] = (float)x; out->k[1] = (float)y; out->k[2] = (float)z;
+#endif
 }
 
 static void scalar_subtract_and_mult(ivp_vec3f_t *out,
@@ -392,8 +423,15 @@ static bool exercise_vector_arithmetic(void)
             D actual_dot = vector_dot(&lhs, &rhs);
             ok = ok && same_real_result(actual_dot, expected_dot);
 
-            D expected_length = (D)(lhs.k[0] * lhs.k[0] + lhs.k[1] * lhs.k[1] +
-                                    lhs.k[2] * lhs.k[2]);
+#if IVP_X87_ARITHMETIC
+            const x87_ctx_t fp = x87_ctx_from_fenv();
+            const x87_vec3_t p = x87_load3(lhs.k);
+            const x87_float80_t xy = x87_add(fp, x87_mul(fp, p.k[0], p.k[0]), x87_mul(fp, p.k[1], p.k[1]));
+            D expected_length = (D)x87_to_f64(fp, x87_add(fp, xy, x87_mul(fp, p.k[2], p.k[2])));
+#else
+            D expected_length = (D)((double)lhs.k[0] * lhs.k[0] + (double)lhs.k[1] * lhs.k[1] +
+                                    (double)lhs.k[2] * lhs.k[2]);
+#endif
             D actual_length = vector_quad_length(&lhs);
             ok = ok && same_real_result(actual_length, expected_length);
 
@@ -1147,6 +1185,7 @@ int main(void)
     IVP_REGISTER(float_matrix_products_allow_inplace_input);
     IVP_REGISTER(real_matrix_products_match_scalar_rounding_and_aliases);
     IVP_REGISTER(float_inverse_point_transform_matches_scalar_rounding);
+    IVP_REGISTER(normalized_cross_rounds_float_products_before_subtraction);
     IVP_REGISTER(float_cross_products_match_scalar_rounding_and_aliases);
     IVP_REGISTER(float_vector_arithmetic_matches_scalar_rounding_and_aliases);
     IVP_REGISTER(core_float_views_match_scalar_rounding);

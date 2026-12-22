@@ -115,17 +115,24 @@ static inline void ivp_vec3r_scale(ivp_vec3r_t *out, const ivp_vec3r_t *a,
 }
 
 /* out += v * factor */
+#if IVP_X87_ARITHMETIC
+void ivp_vec3r_add_scaled(ivp_vec3r_t *out, const ivp_vec3r_t *v, ivp_real_t factor);
+#else
 static inline void ivp_vec3r_add_scaled(ivp_vec3r_t *out, const ivp_vec3r_t *v,
                                          ivp_real_t factor) {
     out->k[0] += v->k[0] * factor;
     out->k[1] += v->k[1] * factor;
     out->k[2] += v->k[2] * factor;
 }
+#endif
 
 static inline ivp_real_t ivp_vec3r_dot(const ivp_vec3r_t *a, const ivp_vec3r_t *b) {
     return a->k[0]*b->k[0] + a->k[1]*b->k[1] + a->k[2]*b->k[2];
 }
 
+#if IVP_X87_ARITHMETIC
+void ivp_vec3r_cross(ivp_vec3r_t *out, const ivp_vec3r_t *a, const ivp_vec3r_t *b);
+#else
 static inline void ivp_vec3r_cross(ivp_vec3r_t *out, const ivp_vec3r_t *a,
                                     const ivp_vec3r_t *b) {
     ivp_real_t x = a->k[1]*b->k[2] - a->k[2]*b->k[1];
@@ -133,9 +140,11 @@ static inline void ivp_vec3r_cross(ivp_vec3r_t *out, const ivp_vec3r_t *a,
     ivp_real_t z = a->k[0]*b->k[1] - a->k[1]*b->k[0];
     out->k[0] = x; out->k[1] = y; out->k[2] = z;
 }
+#endif
 
 static inline ivp_real_t ivp_vec3r_quad_length(const ivp_vec3r_t *v) {
-    return v->k[0]*v->k[0] + v->k[1]*v->k[1] + v->k[2]*v->k[2];
+    const double x = v->k[0], y = v->k[1], z = v->k[2];
+    return (ivp_real_t)(x * x + y * y + z * z);
 }
 
 static inline ivp_real_t ivp_vec3r_quad_distance(const ivp_vec3r_t *a,
@@ -176,9 +185,8 @@ static inline void ivp_vec3r_lerp(ivp_vec3r_t *out, const ivp_vec3r_t *a,
  * (float) build and IVP_U_Point semantics with IVP_REAL_DOUBLE.  The
  * explicit ivp_vec3f_* (IVP_U_Float_Point) and ivp_vec3d_* (IVP_U_Point)
  * variants below always use the respective reference class semantics.
- * The two classes differ in:
- *   quad_length  float arithmetic (Float_Point) vs double (Point)
- *   normize      isqrt(ql, 2)     (Float_Point) vs isqrt(ql, 3) (Point)
+ * Both square the components in double precision or wider.
+ * normize uses isqrt(ql, 2) for Float_Point and isqrt(ql, 3) for Point.
  * fast_normize uses isqrt(ql, 2), real_length_plus_normize isqrt(ql, 3)
  * and real_length / fast_real_length an exact sqrt in both classes. */
 
@@ -258,7 +266,7 @@ void ivp_vec3r_line_sqrt(ivp_vec3r_t *v);
 
 /* ── IVP_U_Float_Point (always float) ───────────────────────────────────── */
 
-double       ivp_vec3f_quad_length(const ivp_vec3f_t *v);   /* float arithmetic */
+double       ivp_vec3f_quad_length(const ivp_vec3f_t *v);
 double       ivp_vec3f_real_length(const ivp_vec3f_t *v);
 double       ivp_vec3f_fast_real_length(const ivp_vec3f_t *v);
 ivp_result_t ivp_vec3f_normize(ivp_vec3f_t *v);              /* isqrt(ql, 2) */

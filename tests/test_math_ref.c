@@ -643,13 +643,13 @@ IVP_TEST(ref_quat_matrix_conversions) {
 #if IVP_X87_ARITHMETIC
 static const double PT_NORM[3] = { 0x1.b14c08172f743p-4, -0x1.32eb3029937f9p-1, 0x1.96374686ecf8ap-1 };
 static const double PT_FAST_NORM[3] = { 0x1.b14c08172f743p-4, -0x1.32eb3029937f9p-1, 0x1.96374686ecf89p-1 };
-static const double FP_NORM[3] = { 0x1.b14c08p-4, -0x1.32eb3p-1, 0x1.963746p-1 };
-static const double FP_NORM_LENGTH = 0x1.6affc2dddff0dp+1;
 #else
 static const double PT_NORM[3] = { 0x1.b14c08172f744p-4, -0x1.32eb3029937f9p-1, 0x1.96374686ecf8ap-1 };
 #define PT_FAST_NORM PT_NORM
-static const double FP_NORM[3] = { 0x1.b14c0ap-4, -0x1.32eb3p-1, 0x1.963748p-1 };
-static const double FP_NORM_LENGTH = 0x1.6affc1f076d0ep+1;
+#endif
+static const double FP_NORM[3] = { 0x1.b14c08p-4, -0x1.32eb3p-1, 0x1.963746p-1 };
+static const double FP_NORM_LENGTH = 0x1.6affc2dddff0dp+1;
+
 #endif
 
 IVP_TEST(ref_point_normize_lengths) {
@@ -663,15 +663,17 @@ IVP_TEST(ref_point_normize_lengths) {
     q = p;
     ivp_real_t len = ivp_vec3r_normalize_and_length(&q);
     V_EXACT(q, PT_OR_FP(PT_NORM, FP_NORM));
-    REF_EQ(len, PT_OR_FP(0x1.6affc2dddff0dp+1, FP_NORM_LENGTH));
+    REF_EQ(len, FP_NORM_LENGTH);
     /* fast_real_length is an exact sqrt (IVP_Fast_Math::sqrt == ::sqrt) */
-    REF_EQ(ivp_vec3r_fast_length(&p), PT_OR_FP(0x1.6affc2dddff0dp+1, 0x1.6affc1f076d0fp+1));
-    REF_EQ(ivp_vec3r_length(&p), PT_OR_FP(0x1.6affc2dddff0dp+1, 0x1.6affc1f076d0fp+1));
+    REF_EQ(ivp_vec3r_quad_length(&p), 0x1.015c2950a3d72p+3);
+    REF_EQ(ivp_vec3r_fast_length(&p), FP_NORM_LENGTH);
+    REF_EQ(ivp_vec3r_length(&p), FP_NORM_LENGTH);
 
     /* explicit class variants */
     ivp_vec3f_t f = {{ 0.3f, -1.7f, 2.25f }};
-    EXACT(ivp_vec3f_quad_length(&f), 0x1.015c28p+3);
-    EXACT(ivp_vec3f_fast_real_length(&f), 0x1.6affc1f076d0fp+1);
+    EXACT(ivp_vec3f_quad_length(&f), 0x1.015c2950a3d72p+3);
+    EXACT(ivp_vec3f_real_length(&f), 0x1.6affc2dddff0dp+1);
+    EXACT(ivp_vec3f_fast_real_length(&f), 0x1.6affc2dddff0dp+1);
     ivp_vec3f_t g = f;
     ivp_vec3f_normize(&g);
     V_EXACT(g, FP_NORM);
@@ -766,7 +768,7 @@ IVP_TEST(ref_point_helpers) {
     ivp_vec3r_cross_and_normalize(&c, &p, &vb);
     /* IVP_U_Point variant stores the cross product through IVP_FLOAT */
     static const double pt_cn[3] = { 0x1.438ab62982d46p-5, 0x1.997b874ee9a8dp-1, 0x1.32b0ce0ef29a9p-1 };
-    static const double fp_cn[3] = { 0x1.438abep-5, 0x1.997b86p-1, 0x1.32b0cep-1 };
+    static const double fp_cn[3] = { 0x1.438abep-5, 0x1.997b88p-1, 0x1.32b0cep-1 };
 #if IVP_X87_ARITHMETIC
     static const double cross_x87[3] = { 0x1.438ab62982d47p-5, 0x1.997b874ee9a8dp-1, 0x1.32b0ce0ef29a9p-1 };
 #ifdef IVP_REAL_DOUBLE

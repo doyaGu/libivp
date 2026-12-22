@@ -867,6 +867,17 @@ void ivp_x87_quat_mult(ivp_real_t out[4], const ivp_real_t left[4],
 }
 
 
+void ivp_x87_add_scaled3f(const ivp_vec3f_t *base, const ivp_vec3f_t *delta, double factor,
+                           ivp_vec3f_t *out)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t scale = x87_load(factor);
+    for (int i = 0; i < 3; ++i) {
+        const x87_t product = x87_mul(fp, x87_load(delta->k[i]), scale);
+        out->k[i] = x87_to_f32(fp, x87_add(fp, x87_load(base->k[i]), product));
+    }
+}
+
 void ivp_x87_cross3f(const ivp_vec3f_t *left, const ivp_vec3f_t *right, ivp_vec3f_t *cross)
 {
 #if IVP_X87_CERT_FAST

@@ -827,22 +827,16 @@ static void p_calc_friction_ss_KK(ivp_contact_pt_t *cp, const ivp_compact_edge_t
     (void)lvp_fast_normize(&Lvec);
     lvp_subtract2(&Kvec, &Kp_next, &Kp);
     (void)lvp_fast_normize(&Kvec);
-#if IVP_X87_ARITHMETIC
-    ivp_x87_cross3r(&Kvec, &Lvec, &norm);
-#else
     lvp_cross(&norm, &Kvec, &Lvec);
-#endif
     D quad_dist = lvp_quad_length(&norm);
     if (quad_dist > (P_DOUBLE_RES * P_DOUBLE_RES)) {
         ivp_vec3r_t K_area, L_area;
+        lvp_cross(&K_area, &Kvec, &norm);
+        lvp_cross(&L_area, &Lvec, &norm);
 #if IVP_X87_ARITHMETIC
-        ivp_x87_cross3r(&Kvec, &norm, &K_area);
-        ivp_x87_cross3r(&Lvec, &norm, &L_area);
         sl = ivp_x87_edge_contact_fraction(&K_area, &Lp, &Lp_next, &Kp);
         sk = ivp_x87_edge_contact_fraction(&L_area, &Kp, &Kp_next, &Lp);
 #else
-        lvp_cross(&K_area, &Kvec, &norm);
-        lvp_cross(&L_area, &Lvec, &norm);
         /* ivp_kk_contact_fraction: the retail build divides without the
          * later SDK's zero guard */
         D a = lvp_dot(&K_area, &Lp);
@@ -977,11 +971,7 @@ void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
         ivp_cache_ledge_point_remove_reference(&m_cache_1);
     }
     (void)lvf_normize(&info->span_friction_v[0]);
-#if IVP_X87_ARITHMETIC
-    ivp_x87_cross3f(&info->surf_normal, &info->span_friction_v[0], &info->span_friction_v[1]);
-#else
     lvf_cross(&info->span_friction_v[1], &info->surf_normal, &info->span_friction_v[0]);
-#endif
 
     ivp_vec3f_t delta_velocity_ws;
     {

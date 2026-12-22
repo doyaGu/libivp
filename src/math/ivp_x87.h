@@ -25,6 +25,8 @@ void ivp_x87_add_gyroscopic_velocity(ivp_vec3f_t *angular_velocity, const double
 void ivp_x87_damp_velocity(ivp_vec3f_t *linear, ivp_vec3f_t *angular,
                            const ivp_vec3f_t *angular_damping,
                            double linear_damping, double step);
+void ivp_x87_add_scaled3f(const ivp_vec3f_t *base, const ivp_vec3f_t *delta, double factor,
+                           ivp_vec3f_t *out);
 void ivp_x87_cross3f(const ivp_vec3f_t *left, const ivp_vec3f_t *right, ivp_vec3f_t *cross);
 void ivp_x87_accumulate_world_impulse(const ivp_transform_r_t *transform, const ivp_vec3r_t *point,
                                       const ivp_vec3f_t *impulse, float inverse_mass,

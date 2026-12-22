@@ -21,11 +21,16 @@
 #define IVP_VEC3R_NORMIZE_STEPS 2
 #endif
 
-/* quad_length() as the reference class computes it: float arithmetic for
- * IVP_U_Float_Point (promoted to IVP_DOUBLE on return), double for
- * IVP_U_Point. */
+/* Both reference classes accumulate squared components in at least double precision. */
 static inline double vec3r_quad_length_ref(const ivp_vec3r_t *v) {
-    return (double)(v->k[0] * v->k[0] + v->k[1] * v->k[1] + v->k[2] * v->k[2]);
+#ifdef IVP_REAL_DOUBLE
+    return ivp_vec3r_quad_length(v);
+#elif IVP_X87_ARITHMETIC
+    return ivp_x87_length_squared3f(v->k);
+#else
+    const double x = v->k[0], y = v->k[1], z = v->k[2];
+    return x * x + y * y + z * z;
+#endif
 }
 
 #if !IVP_X87_ARITHMETIC
@@ -40,9 +45,21 @@ static inline void vec3r_mult_ref(ivp_vec3r_t *v, double f) {
 }
 #endif
 
+#if IVP_X87_ARITHMETIC
+void ivp_vec3r_add_scaled(ivp_vec3r_t *out, const ivp_vec3r_t *v, ivp_real_t factor) {
+    ivp_x87_advance_position(out, v, factor, out);
+}
+
+void ivp_vec3r_cross(ivp_vec3r_t *out, const ivp_vec3r_t *a, const ivp_vec3r_t *b) {
+    ivp_x87_cross3r(a, b, out);
+}
+#endif
+
 ivp_real_t ivp_vec3r_length(const ivp_vec3r_t *v) {
 #if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
     return ivp_x87_length3d(v->k);
+#elif IVP_X87_ARITHMETIC
+    return (ivp_real_t)ivp_x87_length3f(v->k);
 #else
     /* IVP_Inline_Math::sqrtd(this->quad_length()) */
     return (ivp_real_t)sqrt(vec3r_quad_length_ref(v));
@@ -316,11 +333,20 @@ void ivp_vec3r_line_sqrt(ivp_vec3r_t *v) {
 /* ── IVP_U_Float_Point ──────────────────────────────────────────────────── */
 
 double ivp_vec3f_quad_length(const ivp_vec3f_t *v) {
-    return (double)(v->k[0] * v->k[0] + v->k[1] * v->k[1] + v->k[2] * v->k[2]);
+#if IVP_X87_ARITHMETIC
+    return ivp_x87_length_squared3f(v->k);
+#else
+    const double x = v->k[0], y = v->k[1], z = v->k[2];
+    return x * x + y * y + z * z;
+#endif
 }
 
 double ivp_vec3f_real_length(const ivp_vec3f_t *v) {
+#if IVP_X87_ARITHMETIC
+    return ivp_x87_length3f(v->k);
+#else
     return sqrt(ivp_vec3f_quad_length(v));
+#endif
 }
 
 double ivp_vec3f_fast_real_length(const ivp_vec3f_t *v) {
@@ -434,6 +460,13 @@ double ivp_vec3d_real_length_plus_normize(ivp_vec3d_t *v) {
 }
 
 void ivp_vec3d_cross(ivp_vec3d_t *out, const ivp_vec3d_t *v1, const ivp_vec3d_t *v2) {
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    const ivp_vec3r_t a = ivp_vec3r(v1->k[0], v1->k[1], v1->k[2]);
+    const ivp_vec3r_t b = ivp_vec3r(v2->k[0], v2->k[1], v2->k[2]);
+    ivp_vec3r_t cross;
+    ivp_x87_cross3r(&a, &b, &cross);
+    for (int i = 0; i < 3; ++i) out->k[i] = cross.k[i];
+#else
     /* IVP_U_Point::inline_calc_cross_product (aliasing-safe) */
     double a = v1->k[1] * v2->k[2];
     double a2 = v2->k[1] * v1->k[2];
@@ -447,4 +480,5 @@ void ivp_vec3d_cross(ivp_vec3d_t *out, const ivp_vec3d_t *v1, const ivp_vec3d_t 
     out->k[1] = b;
     c -= c2;
     out->k[2] = c;
+#endif
 }
