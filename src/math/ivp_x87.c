@@ -553,6 +553,22 @@ bool ivp_x87_better_vertex_walk_gradient(const ivp_vec3r_t *offset, const ivp_ve
 #endif
 
 
+float ivp_x87_hull_at(float base, float gradient, float dt)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t advance = x87_mul(fp, x87_load(gradient), x87_load(dt));
+    return x87_to_f32(fp, x87_add(fp, x87_load(base), advance));
+}
+
+float ivp_x87_angular_hull_time(float hull, float center, float gradient, float center_gradient,
+                                double elapsed)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_t base = x87_sub(fp, x87_load(hull), x87_load(center));
+    const x87_t rate = x87_sub(fp, x87_load(gradient), x87_load(center_gradient));
+    return x87_to_f32(fp, x87_add(fp, base, x87_mul(fp, rate, x87_load(elapsed))));
+}
+
 static x87_t ivp_x87_determinant2(x87_fp_t fp, double a, double b, double c, double d)
 {
     return x87_sub(fp, x87_mul(fp, x87_load(a), x87_load(d)), x87_mul(fp, x87_load(b), x87_load(c)));

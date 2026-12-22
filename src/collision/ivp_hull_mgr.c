@@ -3,6 +3,24 @@
 #include <ivp/base/ivp_assert.h>
 #include "collision/ivp_recheck_diagnostics.h"
 #include "dynamics/ivp_env_internal.h"
+#include "math/ivp_x87.h"
+
+static float hull_at(float base, float gradient, float dt)
+{
+#if IVP_X87_ARITHMETIC
+    return ivp_x87_hull_at(base, gradient, dt);
+#else
+    return base + gradient * dt;
+#endif
+}
+
+#if IVP_X87_ARITHMETIC
+float ivp_hull_mgr_get_angular_hull_time(const ivp_hull_mgr_t *hm, ivp_time_t current_time)
+{
+    return ivp_x87_angular_hull_time(hm->hull_value_last_vpsi, hm->hull_center_value_last_vpsi,
+                                     hm->gradient, hm->center_gradient, ivp_time_diff(current_time, hm->last_vpsi_time));
+}
+#endif
 
 ivp_result_t ivp_hull_mgr_init(ivp_hull_mgr_t *hm, const ivp_allocator_t *alloc)
 {
@@ -39,9 +57,14 @@ float ivp_hull_mgr_insert_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *syn,
     ivp_recheck_diagnostics_mutable()->hull_synapse_inserts++;
 #endif
     float dt = (float)ivp_time_diff(t_now, hm->last_vpsi_time);
-    float val = hm->hull_value_last_vpsi + hm->gradient * dt;
+    const float val = hull_at(hm->hull_value_last_vpsi, hm->gradient, dt);
     syn->minlist_index = ivp_minlist_add(&hm->sorted_synapses, syn, (float)((double)val + delta_valid_hull_time));
+#if IVP_X87_ARITHMETIC
+    return ivp_x87_angular_hull_time(hm->hull_value_last_vpsi, hm->hull_center_value_last_vpsi,
+                                     hm->gradient, hm->center_gradient, dt);
+#else
     return (hm->hull_value_last_vpsi - hm->hull_center_value_last_vpsi) + (hm->gradient - hm->center_gradient) * dt;
+#endif
 }
 
 float ivp_hull_mgr_insert_lazy_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *syn,
@@ -72,7 +95,7 @@ void ivp_hull_mgr_update_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *syn,
 #endif
     ivp_minlist_remove(&hm->sorted_synapses, (ivp_minlist_index_t)syn->minlist_index);
     float dt = (float)ivp_time_diff(t_now, hm->last_vpsi_time);
-    float val = hm->hull_value_last_vpsi + hm->gradient * dt;
+    const float val = hull_at(hm->hull_value_last_vpsi, hm->gradient, dt);
     syn->minlist_index = ivp_minlist_add(&hm->sorted_synapses, syn, (float)((double)val + delta_valid_hull_time));
 }
 
@@ -91,20 +114,13 @@ void ivp_hull_mgr_update_lazy_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *s
 void ivp_hull_mgr_increase_hull_by_x(ivp_hull_mgr_t *hm, ivp_time_t t_now, float delta_time,
                                      float gradient_, float center_gradient_)
 {
-    /* The time step is binary32. In extended mode the swept distances stay
-     * wide until accumulation, preserving the order of simultaneous contacts. */
-#if IVP_X87_ARITHMETIC
-    const double dt = (float)ivp_time_diff(t_now, hm->last_vpsi_time);
-#else
     const float dt = (float)ivp_time_diff(t_now, hm->last_vpsi_time);
-#endif
-    hm->hull_value_last_vpsi = (float)(hm->hull_value_last_vpsi + hm->gradient * dt);
-    hm->hull_center_value_last_vpsi = (float)(hm->hull_center_value_last_vpsi + hm->center_gradient * dt);
+    hm->hull_value_last_vpsi = hull_at(hm->hull_value_last_vpsi, hm->gradient, dt);
+    hm->hull_center_value_last_vpsi = hull_at(hm->hull_center_value_last_vpsi, hm->center_gradient, dt);
     hm->last_vpsi_time = t_now;
     hm->gradient = gradient_ * IVP_HULL_MANAGER_GRADIENT_FACTOR;
     hm->center_gradient = center_gradient_;
-    float delta = delta_time * hm->gradient;
-    hm->hull_value_next_psi = hm->hull_value_last_vpsi + delta;
+    hm->hull_value_next_psi = hull_at(hm->hull_value_last_vpsi, hm->gradient, delta_time);
     IVP_ASSERT(hm->hull_value_next_psi >= 0.0f);
 }
 

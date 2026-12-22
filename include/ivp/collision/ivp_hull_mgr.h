@@ -83,10 +83,14 @@ static inline float ivp_hull_mgr_get_current_center_hull_time(const ivp_hull_mgr
     return hm->hull_center_value_last_vpsi;
 }
 
+#if IVP_X87_ARITHMETIC
+float ivp_hull_mgr_get_angular_hull_time(const ivp_hull_mgr_t *hm, ivp_time_t current_time);
+#else
 static inline float ivp_hull_mgr_get_angular_hull_time(const ivp_hull_mgr_t *hm, ivp_time_t current_time) {
     return (float)(ivp_time_diff(current_time, hm->last_vpsi_time) * (double)(hm->gradient - hm->center_gradient) +
                    (double)(hm->hull_value_last_vpsi - hm->hull_center_value_last_vpsi));
 }
+#endif
 
 /* returns (hull - center) value at t_now */
 float ivp_hull_mgr_insert_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *syn,

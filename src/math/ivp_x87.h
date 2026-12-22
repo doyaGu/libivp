@@ -141,6 +141,9 @@ float ivp_x87_point_face_distance(const ivp_vec3r_t *normal, const ivp_vec3r_t *
 double ivp_x87_rotational_separation_speed(const ivp_vec3f_t *angular_speed,
                                            double radius, double inverse_step);
 double ivp_x87_impact_iteration_impulse(const double masses[2], double speed);
+float ivp_x87_hull_at(float base, float gradient, float dt);
+float ivp_x87_angular_hull_time(float hull, float center, float gradient, float center_gradient,
+                                double elapsed);
 double ivp_x87_hull_determinant(double *const rows[], int dimension);
 int ivp_x87_hull_determinant_exceeds(double *const rows[], int dimension, double maximum);
 bool ivp_x87_set_hull_plane_offset(double *const vertices[3], const double origin[3],

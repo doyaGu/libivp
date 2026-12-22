@@ -290,6 +290,20 @@ static const ivp_listener_hull_vt_t recording_hull_vt = {
     IVP_HULL_ELEM_POLYGON, recording_hull_limit_exceeded, recording_hull_deleted, NULL
 };
 
+IVP_TEST(hull_prediction_matches_next_accumulation) {
+    ivp_hull_mgr_t hm;
+    IVP_ASSERT_EQ(ivp_hull_mgr_init(&hm, NULL), IVP_OK);
+    const float dt = 0.0151515156f;
+    hm.hull_value_last_vpsi = hm.hull_center_value_last_vpsi = 3.36657453f;
+    ivp_hull_mgr_increase_hull_by_x(&hm, 0.0, dt, 3.3984127044677734f, 3.398446798324585f);
+    const float expected = IVP_X87_ARITHMETIC ? 3.4180662631988525f : 3.4180660247802734f;
+    IVP_ASSERT_EQ(hm.hull_value_next_psi, expected);
+    ivp_hull_mgr_increase_hull_by_x(&hm, dt, dt, 0.0f, 0.0f);
+    IVP_ASSERT_EQ(hm.hull_value_last_vpsi, expected);
+    IVP_ASSERT_EQ(hm.hull_center_value_last_vpsi, expected);
+    ivp_hull_mgr_destroy(&hm);
+}
+
 IVP_TEST(hull_swept_distance_rounding) {
     ivp_hull_mgr_t hm;
     IVP_ASSERT_EQ(ivp_hull_mgr_init(&hm, NULL), IVP_OK);
@@ -353,6 +367,7 @@ int main(void) {
     IVP_REGISTER(anomaly_auto_correct_zeros_nan);
     IVP_REGISTER(anomaly_auto_correct_clamps_speed);
     IVP_REGISTER(anomaly_collision_cap_per_object);
+    IVP_REGISTER(hull_prediction_matches_next_accumulation);
     IVP_REGISTER(hull_swept_distance_rounding);
     IVP_REGISTER(anomaly_hull_check_budget);
 
