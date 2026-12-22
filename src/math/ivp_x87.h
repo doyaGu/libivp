@@ -168,6 +168,8 @@ void ivp_x87_inertia_edge_integral(float p0_x, float p0_y, float p0_z, float p1_
                                    double vector_x, double vector_y, double vector_z,
                                    bool triangle_area, double fzdy, double fydz, double area[3]);
 
+void ivp_x87_rotate_direction3f(const double rotation[3][3], bool transpose,
+                                 const double input[3], double output[3]);
 void ivp_x87_rotate3d(const double rotation[3][3], const double local[3], double world[3]);
 void ivp_x87_inverse_rotate3d(const double rotation[3][3], const double world[3], double local[3]);
 void ivp_x87_inverse_transform_point3d(const double rotation[3][3], const double origin[3],

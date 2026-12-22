@@ -453,7 +453,7 @@ void ivp_core_set_pinned(ivp_core_t *core, bool pinned) { core->pinned = pinned;
 void ivp_core_get_surface_speed_ws(const ivp_core_t *core, const ivp_vec3r_t *position_ws_in, ivp_vec3r_t *speed_ws_out)
 {
     ivp_vec3f_t av_ws;
-    lvm_vmult3_f(&core->m_world_f_core_last_psi, &core->rot_speed, &av_ws);
+    lvm_rotate_direction_f(&core->m_world_f_core_last_psi, &core->rot_speed, &av_ws, false);
     ivp_vec3f_t pos_rel;
     lvf_subtract2_p(&pos_rel, position_ws_in, &core->m_world_f_core_last_psi.pos);
     ivp_vec3f_t cross;

@@ -69,6 +69,9 @@ void ivp_mat3r_imult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *
 /* ── Matrix × Vector ───────────────────────────────────────────────────── */
 
 /* out = m * v */
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+void ivp_mat3r_vmult(ivp_vec3r_t *out, const ivp_mat3r_t *m, const ivp_vec3r_t *v);
+#else
 static inline void ivp_mat3r_vmult(ivp_vec3r_t *out, const ivp_mat3r_t *m,
                                     const ivp_vec3r_t *v) {
     ivp_real_t x = m->rows[0].k[0]*v->k[0] + m->rows[0].k[1]*v->k[1] + m->rows[0].k[2]*v->k[2];
@@ -76,8 +79,12 @@ static inline void ivp_mat3r_vmult(ivp_vec3r_t *out, const ivp_mat3r_t *m,
     ivp_real_t z = m->rows[2].k[0]*v->k[0] + m->rows[2].k[1]*v->k[1] + m->rows[2].k[2]*v->k[2];
     out->k[0] = x; out->k[1] = y; out->k[2] = z;
 }
+#endif
 
 /* out = transpose(m) * v  (inverse rotation) */
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+void ivp_mat3r_vimult(ivp_vec3r_t *out, const ivp_mat3r_t *m, const ivp_vec3r_t *v);
+#else
 static inline void ivp_mat3r_vimult(ivp_vec3r_t *out, const ivp_mat3r_t *m,
                                      const ivp_vec3r_t *v) {
     ivp_real_t x = m->rows[0].k[0]*v->k[0] + m->rows[1].k[0]*v->k[1] + m->rows[2].k[0]*v->k[2];
@@ -85,6 +92,7 @@ static inline void ivp_mat3r_vimult(ivp_vec3r_t *out, const ivp_mat3r_t *m,
     ivp_real_t z = m->rows[0].k[2]*v->k[0] + m->rows[1].k[2]*v->k[1] + m->rows[2].k[2]*v->k[2];
     out->k[0] = x; out->k[1] = y; out->k[2] = z;
 }
+#endif
 
 /* ── Transpose ──────────────────────────────────────────────────────────── */
 

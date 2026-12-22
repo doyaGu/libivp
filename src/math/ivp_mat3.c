@@ -5,9 +5,11 @@
  * below evaluate in double and round to ivp_real_t on store.
  */
 #include <ivp/math/ivp_mat3.h>
+#include <ivp/math/ivp_transform.h>
 #include <ivp/math/ivp_fast_math.h>
 #include <ivp/base/ivp_assert.h>
 #include <ivp/base/ivp_message.h>
+#include "math/ivp_x87.h"
 #include <string.h>
 
 void ivp_mat3r_identity(ivp_mat3r_t *m) {
@@ -30,33 +32,6 @@ void ivp_mat3r_get_col(const ivp_mat3r_t *m, int col, ivp_vec3r_t *out) {
     out->k[0] = m->rows[0].k[col];
     out->k[1] = m->rows[1].k[col];
     out->k[2] = m->rows[2].k[col];
-}
-
-void ivp_mat3r_mult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b) {
-    ivp_mat3r_t tmp;
-    for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 3; c++) {
-            tmp.rows[r].k[c] =
-                a->rows[r].k[0] * b->rows[0].k[c] +
-                a->rows[r].k[1] * b->rows[1].k[c] +
-                a->rows[r].k[2] * b->rows[2].k[c];
-        }
-    }
-    *out = tmp;
-}
-
-void ivp_mat3r_imult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b) {
-    /* out = transpose(a) * b */
-    ivp_mat3r_t tmp;
-    for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 3; c++) {
-            tmp.rows[r].k[c] =
-                a->rows[0].k[r] * b->rows[0].k[c] +
-                a->rows[1].k[r] * b->rows[1].k[c] +
-                a->rows[2].k[r] * b->rows[2].k[c];
-        }
-    }
-    *out = tmp;
 }
 
 void ivp_mat3r_transpose(ivp_mat3r_t *out, const ivp_mat3r_t *m) {
@@ -217,6 +192,86 @@ ivp_result_t ivp_mat3r_orthonormalize(ivp_mat3r_t *m) {
     return res;
 }
 
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+/* ivp_vec3r_t rows are aligned. Pack the three coefficients of each row
+ * before passing them to the dense rotation kernels. */
+void ivp_mat3r_vmult(ivp_vec3r_t *out, const ivp_mat3r_t *m, const ivp_vec3r_t *v) {
+    mat3d_t rotation;
+    m3d_load(&rotation, m);
+    ivp_x87_rotate3d((const double (*)[3])rotation.m, v->k, out->k);
+}
+
+void ivp_mat3r_vimult(ivp_vec3r_t *out, const ivp_mat3r_t *m, const ivp_vec3r_t *v) {
+    mat3d_t rotation;
+    m3d_load(&rotation, m);
+    ivp_x87_inverse_rotate3d((const double (*)[3])rotation.m, v->k, out->k);
+}
+
+void ivp_transform_point(ivp_vec3r_t *out, const ivp_transform_r_t *t, const ivp_vec3r_t *p) {
+    mat3d_t rotation;
+    m3d_load(&rotation, &t->rot);
+    ivp_x87_transform_point3d((const double (*)[3])rotation.m, t->pos.k, p->k, out->k);
+}
+
+void ivp_transform_inv_point(ivp_vec3r_t *out, const ivp_transform_r_t *t, const ivp_vec3r_t *p) {
+    mat3d_t rotation;
+    m3d_load(&rotation, &t->rot);
+    ivp_x87_inverse_transform_point3d((const double (*)[3])rotation.m, t->pos.k, p->k, out->k);
+}
+
+static void m3d_product(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b,
+                        bool transpose_left, bool transpose_right) {
+    mat3d_t left, right, product;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            left.m[r][c] = transpose_left ? a->rows[c].k[r] : a->rows[r].k[c];
+    m3d_load(&right, b);
+    if (transpose_right)
+        ivp_x87_multiply_transposed_rotation3d((const double (*)[3])left.m, (const double (*)[3])right.m, product.m);
+    else
+        ivp_x87_multiply_rotation3d((const double (*)[3])left.m, (const double (*)[3])right.m, product.m);
+    m3d_store(out, &product);
+}
+
+void ivp_mat3r_mult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b) {
+    m3d_product(out, a, b, false, false);
+}
+
+void ivp_mat3r_imult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b) {
+    m3d_product(out, a, b, true, false);
+}
+
+void ivp_mat3r_mi2mult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b) {
+    m3d_product(out, a, b, false, true);
+}
+#else
+void ivp_mat3r_mult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b) {
+    ivp_mat3r_t tmp;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            tmp.rows[r].k[c] =
+                a->rows[r].k[0] * b->rows[0].k[c] +
+                a->rows[r].k[1] * b->rows[1].k[c] +
+                a->rows[r].k[2] * b->rows[2].k[c];
+        }
+    }
+    *out = tmp;
+}
+
+void ivp_mat3r_imult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b) {
+    /* out = transpose(a) * b */
+    ivp_mat3r_t tmp;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            tmp.rows[r].k[c] =
+                a->rows[0].k[r] * b->rows[0].k[c] +
+                a->rows[1].k[r] * b->rows[1].k[c] +
+                a->rows[2].k[r] * b->rows[2].k[c];
+        }
+    }
+    *out = tmp;
+}
+
 void ivp_mat3r_mi2mult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t *b) {
     /* IVP_U_Matrix3::mi2mult3: row[r] = mb->inline_vmult3(rows[r]) */
     mat3d_t da, db, r;
@@ -233,6 +288,7 @@ void ivp_mat3r_mi2mult(ivp_mat3r_t *out, const ivp_mat3r_t *a, const ivp_mat3r_t
     }
     m3d_store(out, &r);
 }
+#endif
 
 int ivp_mat3r_calc_eigen_vector(const ivp_mat3r_t *mat, double eigen_value,
                                 ivp_vec3r_t *eigen_vector_out) {

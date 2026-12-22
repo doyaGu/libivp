@@ -92,10 +92,10 @@ static inline void co_pos_to_object(const ivp_cache_obj_t *co, const ivp_vec3r_t
     lvm_vimult4(&co->m_world_f_object, p_ws, out);
 }
 static inline void co_vec_to_world(const ivp_cache_obj_t *co, const ivp_vec3r_t *v_os, ivp_vec3r_t *out) {
-    lvm_vmult3(&co->m_world_f_object, v_os, out);
+    ivp_mat3r_vmult(out, &co->m_world_f_object.rot, v_os);
 }
 static inline void co_vec_to_object(const ivp_cache_obj_t *co, const ivp_vec3r_t *v_ws, ivp_vec3r_t *out) {
-    lvm_vimult3(&co->m_world_f_object, v_ws, out);
+    ivp_mat3r_vimult(out, &co->m_world_f_object.rot, v_ws);
 }
 
 static inline void cls_give_world_coords_AT(const ivp_compact_edge_t *edge, ivp_cache_ledge_point_t *clp, ivp_vec3r_t *out)

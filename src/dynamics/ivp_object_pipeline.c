@@ -112,7 +112,7 @@ void ivp_cache_obj_update(ivp_cache_obj_t *co)
     ivp_quat_to_mat3(&co->q_world_f_object, &co->m_world_f_object.rot);
     if (!object->shift_core_f_object_is_zero) {
         ivp_vec3r_t p;
-        lvm_vmult4(&co->m_world_f_object, &object->shift_core_f_object, &p);
+        ivp_transform_point(&p, &co->m_world_f_object, &object->shift_core_f_object);
         co->m_world_f_object.pos = p;
     }
     if (object->q_core_f_object) {
@@ -270,7 +270,7 @@ void ivp_object_calc_at_matrix(const ivp_object_t *obj, ivp_time_t current_time,
     ivp_quat_to_mat3(&q_world_f_object, &out->rot);
     if (!obj->shift_core_f_object_is_zero) {
         ivp_vec3r_t p;
-        lvm_vmult4(out, &obj->shift_core_f_object, &p);
+        ivp_transform_point(&p, out, &obj->shift_core_f_object);
         out->pos = p;
     }
     if (obj->q_core_f_object) {
@@ -467,7 +467,7 @@ void ivp_object_beam_object_to_new_position(ivp_object_t *obj, const ivp_quatr_t
         lvf_set_p(&s, &obj->shift_core_f_object);
         lvf_set_negative(&s, &s);
         lvp_set_f(&inv_shift, &s);
-        lvm_vmult4(&m_world_f_object, &inv_shift, &position_w_f_c);
+        ivp_transform_point(&position_w_f_c, &m_world_f_object, &inv_shift);
     }
     if (obj->q_core_f_object) {
         ivp_quat_set_div_unit_quat(&rotation_world_f_core, rotation_world_f_object, obj->q_core_f_object);
@@ -547,7 +547,7 @@ void ivp_object_set_new_m_object_f_core(ivp_object_t *obj, const ivp_transform_r
     }
     ivp_vec3r_t neg;
     lvp_set_negative(&neg, &new_m_object_f_core->pos);
-    lvm_vmult3(&m, &neg, &m.pos);
+    ivp_mat3r_vmult(&m.pos, &m.rot, &neg);
     /* new_m_core_f_object.vmult4(&a->object_pos, &a->core_pos) */
     for (ivp_anchor_t *a = obj->anchors; a; a = a->anchor_next_in_object) {
         ivp_vec3f_t core_pos;
@@ -581,15 +581,7 @@ void ivp_object_set_new_m_object_f_core(ivp_object_t *obj, const ivp_transform_r
 void ivp_core_transform_psi_matrizes_core(ivp_core_t *core, const ivp_transform_r_t *m_core_f_core)
 {
     ivp_transform_r_t res;
-    /* m_world_f_core_last_psi.mmult4(m_core_f_core, &m_world_f_core_last_psi) */
-    for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 3; c++) {
-            res.rot.rows[r].k[c] = core->m_world_f_core_last_psi.rot.rows[r].k[0] * m_core_f_core->rot.rows[0].k[c] +
-                                   core->m_world_f_core_last_psi.rot.rows[r].k[1] * m_core_f_core->rot.rows[1].k[c] +
-                                   core->m_world_f_core_last_psi.rot.rows[r].k[2] * m_core_f_core->rot.rows[2].k[c];
-        }
-    }
-    lvm_vmult4(&core->m_world_f_core_last_psi, &m_core_f_core->pos, &res.pos);
+    ivp_transform_compose(&res, &core->m_world_f_core_last_psi, m_core_f_core);
     core->m_world_f_core_last_psi = res;
     core->pos_world_f_core_last_psi = res.pos;
     ivp_quat_from_mat3(&core->q_world_f_core_last_psi, &res.rot);
@@ -831,7 +823,7 @@ void ivp_object_get_at_position(const ivp_object_t *obj, ivp_time_t t, ivp_vec3r
         ivp_transform_r_t m;
         ivp_quat_to_mat3(&q, &m.rot);
         m.pos = *position_out;
-        lvm_vmult4(&m, &obj->shift_core_f_object, position_out);
+        ivp_transform_point(position_out, &m, &obj->shift_core_f_object);
     }
 }
 

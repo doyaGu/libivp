@@ -543,6 +543,26 @@ static inline void lvm_vimult3_f(const ivp_transform_r_t *m, const ivp_vec3f_t *
     out->k[0] = (float)a; out->k[1] = (float)b; out->k[2] = (float)c;
 #endif
 }
+
+/* Non-inline IVP_U_Matrix3 direction transforms store float components. */
+static inline void lvm_rotate_direction_f(const ivp_transform_r_t *m, const ivp_vec3f_t *in,
+                                           ivp_vec3f_t *out, bool inverse)
+{
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    double rotation[3][3], result[3];
+    const double input[3] = { in->k[0], in->k[1], in->k[2] };
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            rotation[i][j] = m->rot.rows[i].k[j];
+    ivp_x87_rotate_direction3f((const double (*)[3])rotation, inverse, input, result);
+    for (int i = 0; i < 3; ++i)
+        out->k[i] = (float)result[i];
+#else
+    if (inverse) lvm_vimult3_f(m, in, out);
+    else lvm_vmult3_f(m, in, out);
+#endif
+}
+
 /* vimult3 point in -> float out */
 static inline void lvm_vimult3_pf(const ivp_transform_r_t *m, const ivp_vec3r_t *in, ivp_vec3f_t *out) {
     ivp_vec3r_t t; lvm_vimult3(m, in, &t);
@@ -577,8 +597,12 @@ static inline void lvm_vmult4(const ivp_transform_r_t *m, const ivp_vec3r_t *in,
 #endif
 }
 static inline void lvm_vmult4_fp(const ivp_transform_r_t *m, const ivp_vec3f_t *in, ivp_vec3r_t *out) {
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+    ivp_x87_transform_mesh_vertex(m, in, out);
+#else
     ivp_vec3r_t p; lvp_set_f(&p, in);
     lvm_vmult4(m, &p, out);
+#endif
 }
 static inline void lvm_vmult4_ff(const ivp_transform_r_t *m, const ivp_vec3f_t *in, ivp_vec3f_t *out) {
     ivp_vec3r_t p, o; lvp_set_f(&p, in);

@@ -38,14 +38,21 @@ static inline void ivp_transform_set(ivp_transform_r_t *t,
 /* ── Point transformation ───────────────────────────────────────────────── */
 
 /* out = rot * p + pos */
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+void ivp_transform_point(ivp_vec3r_t *out, const ivp_transform_r_t *t, const ivp_vec3r_t *p);
+#else
 static inline void ivp_transform_point(ivp_vec3r_t *out,
                                         const ivp_transform_r_t *t,
                                         const ivp_vec3r_t *p) {
     ivp_mat3r_vmult(out, &t->rot, p);
     ivp_vec3r_add(out, out, &t->pos);
 }
+#endif
 
 /* out = transpose(rot) * (p - pos) */
+#if IVP_X87_ARITHMETIC && defined(IVP_REAL_DOUBLE)
+void ivp_transform_inv_point(ivp_vec3r_t *out, const ivp_transform_r_t *t, const ivp_vec3r_t *p);
+#else
 static inline void ivp_transform_inv_point(ivp_vec3r_t *out,
                                             const ivp_transform_r_t *t,
                                             const ivp_vec3r_t *p) {
@@ -53,6 +60,7 @@ static inline void ivp_transform_inv_point(ivp_vec3r_t *out,
     ivp_vec3r_sub(&tmp, p, &t->pos);
     ivp_mat3r_vimult(out, &t->rot, &tmp);
 }
+#endif
 
 /* ── Direction transformation (no translation) ──────────────────────────── */
 

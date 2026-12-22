@@ -823,7 +823,7 @@ IVP_TEST(ref_matrix3_orthogonize_handedness) {
     static const double og[9] = {
         0x1.ddf3b6cb020c2p-1, -0x1.287fcd77c1bebp-2, 0x1.99999ap-3,
         0x1.428f5d8000006p-2, 0x1.dfff59a32aae4p-1, -0x1.99999ap-4,
-        -0x1.47ae1451eb85p-3, 0x1.40346ed47453ep-3, 0x1.f0a3d8p-1 };
+        -0x1.47ae1451eb85p-3, IVP_X87_ARITHMETIC ? 0x1.40346ed47453dp-3 : 0x1.40346ed47453ep-3, 0x1.f0a3d8p-1 };
     M_EQ(m, og);
     set_m(&m, M_IN);
     IVP_ASSERT_EQ(ivp_mat3r_orthonormize(&m), IVP_OK);

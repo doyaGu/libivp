@@ -2677,6 +2677,22 @@ static void ivp_x87_rotate3d_impl(x87_fp_t fp, const double rotation[3][3], bool
     }
 }
 
+void ivp_x87_rotate_direction3f(const double rotation[3][3], bool transpose,
+                                 const double input[3], double output[3])
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    const x87_vec3_t v = x87_load3(input);
+    for (int axis = 0; axis < 3; ++axis) {
+        const x87_t x = x87_mul(fp, x87_load(transpose ? rotation[0][axis] : rotation[axis][0]), v.k[0]);
+        const x87_t y = x87_mul(fp, x87_load(transpose ? rotation[1][axis] : rotation[axis][1]), v.k[1]);
+        const x87_t z = x87_mul(fp, x87_load(transpose ? rotation[2][axis] : rotation[axis][2]), v.k[2]);
+        /* IVP_U_Float_Point spills the third projection to double before storing it. */
+        const x87_t sum = axis == 0 ? x87_add(fp, x87_add(fp, y, z), x)
+                                    : x87_add(fp, x87_add(fp, x, y), z);
+        output[axis] = x87_to_f32(fp, axis == 2 ? x87_round_f64(fp, sum) : sum);
+    }
+}
+
 void ivp_x87_rotate3d(const double rotation[3][3], const double local[3], double world[3])
 {
 #if IVP_X87_CERT_FAST
@@ -2795,7 +2811,11 @@ void ivp_x87_inverse_transform_point3d(const double rotation[3][3], const double
         x87_sub(fp, x87_load(world[1]), x87_load(origin[1])),
         x87_sub(fp, x87_load(world[2]), x87_load(origin[2]))
     }};
-    ivp_x87_rotate3d_impl(fp, rotation, true, offset, local);
+    /* vimult4 accumulates Z, Y, X on every axis, unlike vimult3. */
+    for (int i = 0; i < 3; ++i) {
+        const x87_vec3_t column = {{x87_load(rotation[0][i]), x87_load(rotation[1][i]), x87_load(rotation[2][i])}};
+        local[i] = x87_to_f64(fp, ivp_x87_point_dot(fp, column, offset));
+    }
 }
 
 static void ivp_x87_rotation_product(const double left[3][3], const double right[3][3], bool transpose,
