@@ -2681,9 +2681,15 @@ ivp_environment_t *ivp_environment_create(const ivp_environment_config_t *config
      * once from it (retail RVA 0x12A60); later steps do not change it */
     env_set_delta_psi_time_d(env, 1.0 / 66.0);
 #if IVP_X87_ARITHMETIC
-    pl->integrated_energy_damp = ivp_x87_contact_decay(pl->delta_psi_time);
+    const double contact_decay = ivp_x87_contact_decay(pl->delta_psi_time);
 #else
-    pl->integrated_energy_damp = exp((double)logf(0.9f) * pl->delta_psi_time);
+    const double contact_decay = exp((double)logf(0.9f) * pl->delta_psi_time);
+#endif
+#if IVP_REFERENCE_NATIVE
+    pl->integrated_energy_damp = contact_decay;
+#else
+    /* Retail stores the decay as binary32 before the friction solver reads it. */
+    pl->integrated_energy_damp = (double)(float)contact_decay;
 #endif
     /* Apply a valid configured step after initializing the contact energy decay. */
     double dt = (double)cfg.delta_psi_time;

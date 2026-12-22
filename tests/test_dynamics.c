@@ -289,6 +289,13 @@ IVP_TEST(env_create_with_config) {
 
     IVP_ASSERT_NEAR(env->gravity.k[1], -9.81, 1e-5);
     IVP_ASSERT_NEAR(env->delta_psi_time, 0.01, 1e-6);
+    /* The constructor computes contact damping at 66 Hz before applying the configured step. */
+    const double decay = ivp_env_get_integrated_energy_damp(env);
+#if IVP_REFERENCE_NATIVE
+    IVP_ASSERT_NEAR(decay, exp(log((double)0.9f) / 66.0), 1e-10);
+#else
+    IVP_ASSERT_TRUE(decay == (double)(float)exp(log((double)0.9f) / 66.0));
+#endif
 
     ivp_environment_destroy(env);
 }
