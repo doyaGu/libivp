@@ -711,41 +711,48 @@ IVP_TEST(internal_edge_voronoi_welding)
     IVP_ASSERT_TRUE(sled_max_vy < 0.15);
     IVP_ASSERT_TRUE(sled_max_w2 < 0.15);
 
-    /* Direct unwelded vs welded comparison on a grazing seam impact at x = -2.0:
-     * on a zero-friction flat floor, any tilted ghost normal steals horizontal vx! */
+    /* Direct unwelded vs welded comparison on grazing seam impacts at x = -2.0:
+     * on a zero-friction flat floor, any tilted ghost normal steals horizontal vx!
+     * Only a ball landing within about a millimeter of the seam is sure to meet
+     * the edge, and the exact window depends on the arithmetic (binary64 or
+     * software x87), so take the worst of several starts. */
     double graze_dvx[2] = { 0.0, 0.0 };
-    for (int mode = 0; mode < 2; ++mode) {
-        ivp_world_t *gw = ivp_world_create(&wcfg, &res);
-        ivp_compact_surface_t *gsurf = make_shifted_box_soup(centers, halfs, 4);
-        ivp_shape_t *gfloor = ivp_shape_create_polygon_rounded(
-            gsurf, IVP_REAL(0.0), true, true, mode == 1, &res);
-        ivp_body_desc_init(&bd);
-        bd.shape = gfloor;
-        bd.unmovable = true;
-        bd.material.friction = IVP_REAL(0.0);
-        bd.material.elasticity = IVP_REAL(0.8);
-        (void)ivp_world_create_body(gw, &bd, &res);
+    for (int start = 0; start < 10; ++start) {
+        const double start_x = -2.1164 + 0.0002 * (double)start;
+        for (int mode = 0; mode < 2; ++mode) {
+            ivp_world_t *gw = ivp_world_create(&wcfg, &res);
+            ivp_compact_surface_t *gsurf = make_shifted_box_soup(centers, halfs, 4);
+            ivp_shape_t *gfloor = ivp_shape_create_polygon_rounded(
+                gsurf, IVP_REAL(0.0), true, true, mode == 1, &res);
+            ivp_body_desc_init(&bd);
+            bd.shape = gfloor;
+            bd.unmovable = true;
+            bd.material.friction = IVP_REAL(0.0);
+            bd.material.elasticity = IVP_REAL(0.8);
+            (void)ivp_world_create_body(gw, &bd, &res);
 
-        ivp_shape_t *gball = ivp_shape_create_ball(IVP_REAL(0.10), &res);
-        ivp_body_desc_init(&bd);
-        bd.shape = gball;
-        bd.mass = IVP_REAL(2.0);
-        bd.speed_damp_factor = IVP_REAL(0.0);
-        bd.position = ivp_vec3r(IVP_REAL(-2.115), IVP_REAL(0.16), IVP_REAL(0.0));
-        bd.material.friction = IVP_REAL(0.0);
-        bd.material.elasticity = IVP_REAL(0.8);
-        ivp_body_h_t gb = ivp_world_create_body(gw, &bd, &res);
-        ivp_vec3r_t gv = ivp_vec3r(IVP_REAL(12.0), IVP_REAL(-5.0), IVP_REAL(0.0));
-        IVP_ASSERT_EQ(ivp_world_body_add_velocity(gw, gb, &gv), IVP_OK);
+            ivp_shape_t *gball = ivp_shape_create_ball(IVP_REAL(0.10), &res);
+            ivp_body_desc_init(&bd);
+            bd.shape = gball;
+            bd.mass = IVP_REAL(2.0);
+            bd.speed_damp_factor = IVP_REAL(0.0);
+            bd.position = ivp_vec3r((ivp_real_t)start_x, IVP_REAL(0.16), IVP_REAL(0.0));
+            bd.material.friction = IVP_REAL(0.0);
+            bd.material.elasticity = IVP_REAL(0.8);
+            ivp_body_h_t gb = ivp_world_create_body(gw, &bd, &res);
+            ivp_vec3r_t gv = ivp_vec3r(IVP_REAL(12.0), IVP_REAL(-5.0), IVP_REAL(0.0));
+            IVP_ASSERT_EQ(ivp_world_body_add_velocity(gw, gb, &gv), IVP_OK);
 
-        for (int s = 0; s < 8; ++s) IVP_ASSERT_EQ(ivp_world_step_psi(gw), IVP_OK);
-        ivp_world_body_state_t gst;
-        IVP_ASSERT_EQ(ivp_world_body_get_state(gw, gb, &gst), IVP_OK);
-        graze_dvx[mode] = fabs((double)gst.linear_velocity.k[0] - 12.0);
+            for (int s = 0; s < 8; ++s) IVP_ASSERT_EQ(ivp_world_step_psi(gw), IVP_OK);
+            ivp_world_body_state_t gst;
+            IVP_ASSERT_EQ(ivp_world_body_get_state(gw, gb, &gst), IVP_OK);
+            const double dvx = fabs((double)gst.linear_velocity.k[0] - 12.0);
+            if (dvx > graze_dvx[mode]) graze_dvx[mode] = dvx;
 
-        ivp_world_destroy(gw);
-        ivp_shape_release(gball);
-        ivp_shape_release(gfloor);
+            ivp_world_destroy(gw);
+            ivp_shape_release(gball);
+            ivp_shape_release(gfloor);
+        }
     }
     /* Unwelded suffers a measurable ghost horizontal kick; welded eliminates it! */
     IVP_ASSERT_TRUE(graze_dvx[0] > 0.05);
