@@ -315,9 +315,13 @@ IVP_TEST(neohookean_constitutive_and_inversion)
     }
     ivp_softbody_stats_t sm1;
     IVP_ASSERT_EQ(ivp_softbody_get_stats(env, h, &sm1), IVP_OK);
-    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[0] - (double)sm0.linear_momentum_ws.k[0]) < 1.0e-3);
-    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[1] - (double)sm0.linear_momentum_ws.k[1]) < 1.0e-3);
-    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[2] - (double)sm0.linear_momentum_ws.k[2]) < 1.0e-3);
+    /* Velocities come from position differences over a substep, so with float
+     * positions each substep rounds the momentum (about 500 kg m/s here) by up
+     * to about 0.01; binary64 positions leave only the float velocities. */
+    const double mom_tol = sizeof(ivp_real_t) == sizeof(double) ? 1.0e-3 : 0.05;
+    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[0] - (double)sm0.linear_momentum_ws.k[0]) < mom_tol);
+    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[1] - (double)sm0.linear_momentum_ws.k[1]) < mom_tol);
+    IVP_ASSERT_TRUE(fabs((double)sm1.linear_momentum_ws.k[2] - (double)sm0.linear_momentum_ws.k[2]) < mom_tol);
 
     /* 3. Mirror inversion recovery (det(F) == -1 -> self-heals to positive V_rest) */
     ivp_softbody_handle_t h_inv = ivp_softbody_handle_invalid();
@@ -907,6 +911,7 @@ IVP_TEST(cow_snapshot_cross_world_determinism)
     ivp_world_destroy(wb);
 }
 
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__) /* needs worker threads */
 static void run_parallel_scene(int workers, uint64_t *out_hash, int *_fail_count)
 {
     ivp_environment_config_t ecfg;
@@ -952,6 +957,7 @@ IVP_TEST(multithread_determinism_1_vs_4)
     if (*_fail_count > 0) return;
     IVP_ASSERT_EQ(h1, h4);
 }
+#endif
 
 IVP_TEST(soft_vs_soft_and_concave_compound)
 {
@@ -1569,7 +1575,9 @@ int main(void)
     IVP_REGISTER(bridge_with_rigid_hinge_coupling);
     IVP_REGISTER(cosserat_fracture_embedding_and_at_raycast);
     IVP_REGISTER(cow_snapshot_cross_world_determinism);
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
     IVP_REGISTER(multithread_determinism_1_vs_4);
+#endif
     IVP_REGISTER(soft_vs_soft_and_concave_compound);
     IVP_REGISTER(cow_mesh_refcount_and_rewind_safety);
     IVP_REGISTER(world_anchor_handles_events_and_not_found);
