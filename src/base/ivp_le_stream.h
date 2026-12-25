@@ -106,21 +106,25 @@ typedef struct ivp_le_reader {
     bool           failed;
 } ivp_le_reader_t;
 
+/* Claim the next n bytes and return where to write them.  NULL when there is
+ * nothing to write: the writer only measures, or it failed (w->failed). */
+static inline uint8_t *ivp_le_claim(ivp_le_writer_t *w, size_t n)
+{
+    if (w->failed) return NULL;
+    if (n > SIZE_MAX - w->pos ||
+        (!w->measure_only && !ivp_span_in_bounds(w->pos, n, w->cap))) {
+        w->failed = true;
+        return NULL;
+    }
+    uint8_t *dst = w->measure_only ? NULL : w->buf + w->pos;
+    w->pos += n;
+    return dst;
+}
+
 static inline void ivp_le_write_bytes(ivp_le_writer_t *w, const void *src, size_t n)
 {
-    if (w->failed) return;
-    if (n > SIZE_MAX - w->pos) {
-        w->failed = true;
-        return;
-    }
-    if (!w->measure_only) {
-        if (!ivp_span_in_bounds(w->pos, n, w->cap)) {
-            w->failed = true;
-            return;
-        }
-        if (n > 0u) memcpy(w->buf + w->pos, src, n);
-    }
-    w->pos += n;
+    uint8_t *dst = ivp_le_claim(w, n);
+    if (dst && n > 0u) memcpy(dst, src, n);
 }
 
 static inline void ivp_le_write_u8(ivp_le_writer_t *w, uint8_t v)

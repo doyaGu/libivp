@@ -149,16 +149,8 @@ static bool write_shape_payload(ivp_le_writer_t *w, const ivp_shape_t *shape)
         const size_t qbvh_bytes = ivp_qbvh_serialized_bytes(qbvh);
         if (qbvh_bytes > UINT32_MAX) return false;
         ivp_le_write_u32(w, (uint32_t)qbvh_bytes);
-        if (w->measure_only) {
-            ivp_le_write_bytes(w, NULL, qbvh_bytes);
-        } else {
-            if (!ivp_span_in_bounds(w->pos, qbvh_bytes, w->cap)) {
-                w->failed = true;
-                return false;
-            }
-            if (!ivp_qbvh_write_le(qbvh, w->buf + w->pos, qbvh_bytes)) return false;
-            w->pos += qbvh_bytes;
-        }
+        uint8_t *dst = ivp_le_claim(w, qbvh_bytes);
+        if (dst && !ivp_qbvh_write_le(qbvh, dst, qbvh_bytes)) return false;
     }
 
     if (weld) {
