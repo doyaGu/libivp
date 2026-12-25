@@ -43,6 +43,7 @@
       "test_lcs_four_column_parity",
       "test_lcs_parity",
       "test_lvec",
+      "test_m1_geometry",
       "test_math",
       "test_math_ext",
       "test_math_ref",
@@ -56,6 +57,7 @@
       "test_qhull_concurrency",
       "test_ray_solver",
       "test_replay_equivalence",
+      "test_softbody",
       "test_solver",
       "test_utility",
       "test_utility_ref",
@@ -350,10 +352,12 @@
         "tests": [
           "test_internal_parallel",
           "test_internal_state_stability",
+          "test_m1_geometry",
           "test_parallel_worlds",
           "test_qhull_concurrency",
           "test_qhull_overlap",
           "test_replay_equivalence",
+          "test_softbody",
           "test_world_cow"
         ]
       }
