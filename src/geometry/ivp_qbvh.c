@@ -1190,14 +1190,16 @@ ivp_qbvh_t *ivp_qbvh_read_le(const ivp_compact_surface_t *surface,
                 ok = false;
             }
             const uint8_t flags = n->lane_meta[0];
-            if ((flags & (uint8_t)~(QBVH_MID_MASK | QBVH_FLAG_HAS_MID | QBVH_FLAG_ALL_LEAVES)) != 0u) {
+            const unsigned known_flags =
+                QBVH_MID_MASK | QBVH_FLAG_HAS_MID | QBVH_FLAG_ALL_LEAVES;
+            if ((flags & ~known_flags) != 0u) {
                 ok = false;
             }
             const bool has_mid = (flags & QBVH_FLAG_HAS_MID) != 0u;
             const bool all_leaves = (flags & QBVH_FLAG_ALL_LEAVES) != 0u;
 
             for (int k = 0; ok && k < 4; ++k) {
-                if (k > 0 && (n->lane_meta[k] & (uint8_t)~QBVH_MID_MASK) != 0u) {
+                if (k > 0 && (n->lane_meta[k] & ~(unsigned)QBVH_MID_MASK) != 0u) {
                     ok = false;
                     break;
                 }
