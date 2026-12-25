@@ -389,12 +389,18 @@ static void soft_compute_raycast_aabb(ivp_softbody_inst_t *sb)
         const double x1 = (double)sb->nodes.pos_x[i];
         const double y1 = (double)sb->nodes.pos_y[i];
         const double z1 = (double)sb->nodes.pos_z[i];
-        if (x0 < mn[0]) mn[0] = x0; if (x1 < mn[0]) mn[0] = x1;
-        if (y0 < mn[1]) mn[1] = y0; if (y1 < mn[1]) mn[1] = y1;
-        if (z0 < mn[2]) mn[2] = z0; if (z1 < mn[2]) mn[2] = z1;
-        if (x0 > mx[0]) mx[0] = x0; if (x1 > mx[0]) mx[0] = x1;
-        if (y0 > mx[1]) mx[1] = y0; if (y1 > mx[1]) mx[1] = y1;
-        if (z0 > mx[2]) mx[2] = z0; if (z1 > mx[2]) mx[2] = z1;
+        if (x0 < mn[0]) mn[0] = x0;
+        if (x1 < mn[0]) mn[0] = x1;
+        if (y0 < mn[1]) mn[1] = y0;
+        if (y1 < mn[1]) mn[1] = y1;
+        if (z0 < mn[2]) mn[2] = z0;
+        if (z1 < mn[2]) mn[2] = z1;
+        if (x0 > mx[0]) mx[0] = x0;
+        if (x1 > mx[0]) mx[0] = x1;
+        if (y0 > mx[1]) mx[1] = y0;
+        if (y1 > mx[1]) mx[1] = y1;
+        if (z0 > mx[2]) mx[2] = z0;
+        if (z1 > mx[2]) mx[2] = z1;
     }
     if (sb->nodes.count == 0u) {
         mn[0] = mn[1] = mn[2] = 0.0;

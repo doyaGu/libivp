@@ -1187,8 +1187,10 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
         /* For 2D cloth shells, also test cloth triangle centroids & edge midpoints
          * against the convex ledge so sharp rigid corners cannot poke between vertices. */
         if (sb->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && sb->active_tri_count > 0u) {
+            /* 1/3 is written out: under /fp:strict MSVC does not fold an
+             * inexact division in a static initializer. */
             static const double k_sample_bary[4][3] = {
-                { 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0 },
+                { 0.3333333333333333, 0.3333333333333333, 0.3333333333333333 },
                 { 0.5,       0.5,       0.0       },
                 { 0.0,       0.5,       0.5       },
                 { 0.5,       0.0,       0.5       }
