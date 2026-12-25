@@ -1136,6 +1136,8 @@ void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
         if (stat0 == IVP_ST_BALL) {
             /* Spheres only need the center. Still lock the cache in the
              * same order and release it with the other endpoint below. */
+            m_cache_0.compact_poly_points = NULL;
+            m_cache_0.compact_ledge = NULL;
             m_cache_0.clp_cache_object = ivp_object_get_cache_object(syn0->l_obj);
         } else {
             ivp_cache_ledge_point_init(&m_cache_0, syn0->l_obj,
