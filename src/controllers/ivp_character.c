@@ -1831,7 +1831,7 @@ void ivp_char_system_begin_psi(ivp_environment_t *env)
                 ssys->bodies[n->support_softbody.slot].is_sleeping = false;
                 ssys->bodies[n->support_softbody.slot].calm_time = 0.0f;
             }
-            for (uint32_t s = 0u; s < ssys->body_cap; ++s) {
+            for (uint32_t s = ssys->first_live; s != UINT32_MAX; s = ssys->bodies[s].next_live) {
                 ivp_softbody_inst_t *sb = &ssys->bodies[s];
                 if (!sb->alive) continue;
                 if ((sb->layer_mask & n->layer_mask) == 0u) continue;

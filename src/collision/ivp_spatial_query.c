@@ -3030,7 +3030,8 @@ size_t ivp_environment_collide_shape_at(const struct ivp_environment *env,
         env->pl && env->pl->soft_system && env->pl->soft_system->body_count > 0u) {
         const ivp_soft_system_t *sys = env->pl->soft_system;
         const double alpha = sq_soft_eval_alpha(env, at_time, &filter);
-        for (uint32_t s = 0u; s < sys->body_cap; ++s) {
+        /* KCC projects contacts in this order and may only request a prefix. */
+        for (uint32_t s = sys->first_live; s != UINT32_MAX; s = sys->bodies[s].next_live) {
             const ivp_softbody_inst_t *sb = &sys->bodies[s];
             if (!sq_soft_passes_filter(sb, &filter)) continue;
             const bool has_anc = sq_soft_has_hard_rigid_anchors(sys, sb);

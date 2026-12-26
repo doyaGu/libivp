@@ -18,6 +18,9 @@
 
 #include "dynamics/ivp_env_pipeline.h"
 #include "softbody/ivp_soft_internal.h"
+#if IVP_ENABLE_CHARACTER
+#include "controllers/ivp_character_internal.h"
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -1796,6 +1799,93 @@ IVP_TEST(soft_shapecast_equal_hits_follow_creation_order)
     ivp_soft_mesh_release(mesh);
 }
 
+#if IVP_ENABLE_CHARACTER
+IVP_TEST(character_depenetration_ignores_recycled_soft_slots)
+{
+    ivp_vec3r_t positions[2];
+    for (int recycle = 0; recycle < 2; ++recycle) {
+        ivp_environment_config_t cfg;
+        ivp_environment_config_init(&cfg);
+        cfg.gravity = ivp_vec3r(0, 0, 0);
+        ivp_environment_t *env = ivp_environment_create(&cfg);
+        IVP_ASSERT_NOT_NULL(env);
+        ivp_softbody_desc_t sd;
+        ivp_softbody_desc_init(&sd);
+        sd.mesh = make_cloth_grid_mesh(1, 1, 6, 6, false);
+        IVP_ASSERT_NOT_NULL(sd.mesh);
+        ivp_softbody_handle_t spare, a, b;
+        if (recycle) IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &spare), IVP_OK);
+        /* Two sheets with normals 60 degrees apart. Only the handle order changes. */
+        sd.world_from_mesh.pos = ivp_vec3r(0, -2, IVP_REAL(-0.2));
+        IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &a), IVP_OK);
+        if (recycle) IVP_ASSERT_EQ(ivp_softbody_destroy(env, spare), IVP_OK);
+        const ivp_real_t sin60 = IVP_REAL(0.8660254037844386);
+        sd.world_from_mesh.rot.rows[0] = ivp_vec3r(IVP_REAL(0.5), 0, sin60);
+        sd.world_from_mesh.rot.rows[2] = ivp_vec3r(-sin60, 0, IVP_REAL(0.5));
+        sd.world_from_mesh.pos = ivp_vec3r(-sin60 * IVP_REAL(0.2), -2, IVP_REAL(-0.1));
+        IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &b), IVP_OK);
+        IVP_ASSERT_EQ(b.slot < a.slot, recycle);
+        ivp_character_desc_t cd;
+        ivp_character_desc_init(&cd);
+        ivp_character_handle_t ch;
+        IVP_ASSERT_EQ(ivp_character_create(env, &cd, &ch), IVP_OK);
+        ivp_char_system_begin_psi(env);
+        ivp_char_step_substep(env, ch.slot, 1.0 / 66.0, true, NULL, NULL);
+        ivp_character_state_t state;
+        IVP_ASSERT_EQ(ivp_character_get_state(env, ch, &state), IVP_OK);
+        positions[recycle] = state.position_ws;
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(sd.mesh);
+    }
+    IVP_ASSERT_TRUE(positions[0].k[0] > 0 && positions[0].k[2] > 0);
+    for (int k = 0; k < 3; ++k) IVP_ASSERT_EQ(positions[0].k[k], positions[1].k[k]);
+}
+
+IVP_TEST(character_soft_contact_prefix_follows_creation_order)
+{
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    IVP_ASSERT_NOT_NULL(env);
+    ivp_softbody_desc_t sd;
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = make_cloth_grid_mesh(1, 1, 6, 6, false);
+    IVP_ASSERT_NOT_NULL(sd.mesh);
+    sd.world_from_mesh.pos = ivp_vec3r(0, -2, IVP_REAL(-0.2));
+    ivp_softbody_handle_t spare, bodies[34];
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &spare), IVP_OK);
+    for (int i = 0; i < 34; ++i) {
+        if (i == 33) IVP_ASSERT_EQ(ivp_softbody_destroy(env, spare), IVP_OK);
+        IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &bodies[i]), IVP_OK);
+    }
+    IVP_ASSERT_TRUE(bodies[33].slot < bodies[0].slot);
+    ivp_character_desc_t cd;
+    ivp_character_desc_init(&cd);
+    ivp_character_handle_t ch;
+    IVP_ASSERT_EQ(ivp_character_create(env, &cd, &ch), IVP_OK);
+    ivp_char_system_begin_psi(env);
+    const ivp_char_numeric_t *n = &env->pl->char_system->chars[ch.slot].num;
+    IVP_ASSERT_EQ(n->overlap_soft_count, IVP_CHAR_MAX_OVERLAP_SOFTS);
+    for (uint32_t i = 0; i < n->overlap_soft_count; ++i)
+        IVP_ASSERT_EQ(n->overlap_soft_slots[i], bodies[i].slot);
+
+    ivp_spatial_filter_t filter;
+    ivp_spatial_filter_init(&filter);
+    filter.flags = IVP_SPATIAL_INCLUDE_SOFTBODIES;
+    ivp_transform_r_t pose;
+    ivp_transform_identity(&pose);
+    const ivp_query_shape_t shape = ivp_query_shape_capsule(cd.radius, cd.half_height);
+    ivp_collide_shape_hit_t hits[32];
+    const size_t count = ivp_environment_collide_shape_at(env, 0, &shape, &pose, &filter, hits, 32);
+    IVP_ASSERT_TRUE(count > 32);
+    IVP_ASSERT_EQ(hits[0].soft_handle.slot, bodies[0].slot);
+    for (size_t i = 0; i < 32; ++i)
+        IVP_ASSERT_NE(hits[i].soft_handle.slot, bodies[33].slot);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(sd.mesh);
+}
+#endif
+
 IVP_TEST(static_overlap_conserves_two_way_momentum)
 {
     const ivp_real_t xyz[] = { 0, 0, 0, 1, 0, 0 };
@@ -1888,6 +1978,10 @@ int main(void)
 {
     IVP_REGISTER(capsule_pierces_oblique_cloth_face);
     IVP_REGISTER(soft_shapecast_equal_hits_follow_creation_order);
+#if IVP_ENABLE_CHARACTER
+    IVP_REGISTER(character_depenetration_ignores_recycled_soft_slots);
+    IVP_REGISTER(character_soft_contact_prefix_follows_creation_order);
+#endif
     IVP_REGISTER(static_overlap_conserves_two_way_momentum);
     IVP_REGISTER(fractured_tet_support_and_impulse);
     IVP_REGISTER(zero_perturbation_and_locality);

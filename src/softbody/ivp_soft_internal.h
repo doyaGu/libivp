@@ -380,6 +380,7 @@ typedef struct ivp_softbody_inst {
     uint32_t              slot;
     uint32_t              generation;
     uint64_t              create_seq;      /* monotonic creation order (slot-independent!) */
+    uint32_t              prev_live, next_live; /* creation order across slot reuse and realloc */
     ivp_soft_mesh_t      *mesh;            /* immutable refcounted mesh asset */
     ivp_soft_material_t   material;
     const char           *name;
@@ -513,6 +514,7 @@ typedef struct ivp_soft_system {
     ivp_softbody_inst_t   *bodies;
     uint32_t               body_cap;
     uint32_t               body_count;
+    uint32_t               first_live, last_live;
     uint64_t               next_body_seq;
 
     ivp_soft_anchor_t     *anchors;

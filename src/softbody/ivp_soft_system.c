@@ -32,6 +32,7 @@ static ivp_soft_system_t *soft_system_ensure(ivp_environment_t *env)
     if (!sys) return NULL;
     memset(sys, 0, sizeof(*sys));
     sys->env = env;
+    sys->first_live = sys->last_live = UINT32_MAX;
     sys->allocator = env->allocator;
     if (ivp_arena_init(&sys->soft_arena, env->allocator) != IVP_OK) {
         ivp_free(env->allocator, sys, sizeof(*sys));
@@ -575,6 +576,13 @@ ivp_result_t ivp_softbody_create(ivp_environment_t *env,
     ivp_dqbvh_build(sb);
     ivp_soft_update_embedded_mesh(sb, false);
 
+    /* Publish only fully constructed bodies. Bounded queries must visit
+     * them in creation order before deciding which contacts fit. */
+    sb->next_live = UINT32_MAX;
+    sb->prev_live = sys->last_live;
+    if (sb->prev_live != UINT32_MAX) sys->bodies[sb->prev_live].next_live = slot;
+    else sys->first_live = slot;
+    sys->last_live = slot;
     sys->body_count++;
     out_handle->slot = sb->slot;
     out_handle->generation = sb->generation;
@@ -611,6 +619,10 @@ ivp_result_t ivp_softbody_destroy(ivp_environment_t *env, ivp_softbody_handle_t 
 #if IVP_ENABLE_CHARACTER
     ivp_char_system_on_softbody_deleted(env, handle);
 #endif
+    if (sb->prev_live != UINT32_MAX) sys->bodies[sb->prev_live].next_live = sb->next_live;
+    else sys->first_live = sb->next_live;
+    if (sb->next_live != UINT32_MAX) sys->bodies[sb->next_live].prev_live = sb->prev_live;
+    else sys->last_live = sb->prev_live;
     softbody_release_resources(sys, sb);
     if (sys->body_count > 0u) sys->body_count--;
     return IVP_OK;
@@ -1182,12 +1194,8 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
         return;
     }
     uint32_t active_count = 0u;
-    for (uint32_t i = 0u; i < sys->body_cap && active_count < sys->body_count; ++i) {
-        if (sys->bodies[i].alive) {
-            active_slots[active_count++] = i;
-        }
-    }
-    soft_sort_slots_by_seq(sys, active_slots, active_count);
+    for (uint32_t i = sys->first_live; i != UINT32_MAX; i = sys->bodies[i].next_live)
+        active_slots[active_count++] = i;
 
     /* 2. Backup last_psi, refit QBVH, gather arena-backed overlap_objs & active_anchors */
     uint32_t total_rigid_refs = 0u;
@@ -1650,10 +1658,8 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
         &sys->soft_arena, (size_t)sys->body_count * sizeof(uint32_t));
     uint32_t all_count = 0u;
     if (all_slots) {
-        for (uint32_t i = 0u; i < sys->body_cap && all_count < sys->body_count; ++i) {
-            if (sys->bodies[i].alive) all_slots[all_count++] = i;
-        }
-        soft_sort_slots_by_seq(sys, all_slots, all_count);
+        for (uint32_t i = sys->first_live; i != UINT32_MAX; i = sys->bodies[i].next_live)
+            all_slots[all_count++] = i;
     }
 
     /* Collect free / static-only live softbodies not stepped inside a bus (in create_seq order) */
