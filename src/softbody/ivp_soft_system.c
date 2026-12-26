@@ -1955,6 +1955,194 @@ static uint64_t soft_fnv_float(uint64_t h, float v)
     return soft_fnv_bytes(h, &bits, sizeof(bits));
 }
 
+bool ivp_soft_system_query_element_support(const ivp_environment_t *env,
+                                           ivp_softbody_handle_t handle,
+                                           uint32_t element_index,
+                                           const double query_pt_ws[3],
+                                           double out_bary[3],
+                                           double out_pos_ws[3],
+                                           double out_vel_ws[3])
+{
+    const ivp_softbody_inst_t *sb = soft_lookup(env, handle);
+    if (!sb || !sb->mesh || !query_pt_ws) return false;
+
+    if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+        if (element_index >= sb->mesh->edge_count || !sb->rod_edge_alive[element_index]) {
+            return false;
+        }
+        const uint32_t ia = sb->mesh->edge_indices[(size_t)element_index * 2u + 0u];
+        const uint32_t ib = sb->mesh->edge_indices[(size_t)element_index * 2u + 1u];
+        const double pa[3] = { (double)sb->nodes.pos_x[ia], (double)sb->nodes.pos_y[ia], (double)sb->nodes.pos_z[ia] };
+        const double pb[3] = { (double)sb->nodes.pos_x[ib], (double)sb->nodes.pos_y[ib], (double)sb->nodes.pos_z[ib] };
+        const double ab[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] };
+        const double ap[3] = { query_pt_ws[0] - pa[0], query_pt_ws[1] - pa[1], query_pt_ws[2] - pa[2] };
+        const double len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        double t = len2 > 1.0e-12 ? ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / len2) : 0.0;
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        const double w0 = 1.0 - t;
+        const double w1 = t;
+        if (out_bary) { out_bary[0] = w0; out_bary[1] = w1; out_bary[2] = 0.0; }
+        if (out_pos_ws) {
+            out_pos_ws[0] = w0 * pa[0] + w1 * pb[0];
+            out_pos_ws[1] = w0 * pa[1] + w1 * pb[1];
+            out_pos_ws[2] = w0 * pa[2] + w1 * pb[2];
+        }
+        if (out_vel_ws) {
+            out_vel_ws[0] = w0 * (double)sb->nodes.vel_x[ia] + w1 * (double)sb->nodes.vel_x[ib];
+            out_vel_ws[1] = w0 * (double)sb->nodes.vel_y[ia] + w1 * (double)sb->nodes.vel_y[ib];
+            out_vel_ws[2] = w0 * (double)sb->nodes.vel_z[ia] + w1 * (double)sb->nodes.vel_z[ib];
+        }
+        return true;
+    }
+
+    if (element_index >= sb->active_tri_count) return false;
+    if (sb->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && !sb->tri_alive[element_index]) return false;
+    const uint32_t v0 = sb->tri_nodes[(size_t)element_index * 3u + 0u];
+    const uint32_t v1 = sb->tri_nodes[(size_t)element_index * 3u + 1u];
+    const uint32_t v2 = sb->tri_nodes[(size_t)element_index * 3u + 2u];
+    if (v0 >= sb->nodes.count || v1 >= sb->nodes.count || v2 >= sb->nodes.count) return false;
+
+    const double p0[3] = { (double)sb->nodes.pos_x[v0], (double)sb->nodes.pos_y[v0], (double)sb->nodes.pos_z[v0] };
+    const double p1[3] = { (double)sb->nodes.pos_x[v1], (double)sb->nodes.pos_y[v1], (double)sb->nodes.pos_z[v1] };
+    const double p2[3] = { (double)sb->nodes.pos_x[v2], (double)sb->nodes.pos_y[v2], (double)sb->nodes.pos_z[v2] };
+    double bary[3], pt[3];
+    ivp_soft_closest_pt_tri_d(query_pt_ws, p0, p1, p2, bary, pt);
+    if (out_bary) { out_bary[0] = bary[0]; out_bary[1] = bary[1]; out_bary[2] = bary[2]; }
+    if (out_pos_ws) { out_pos_ws[0] = pt[0]; out_pos_ws[1] = pt[1]; out_pos_ws[2] = pt[2]; }
+    if (out_vel_ws) {
+        out_vel_ws[0] = bary[0] * (double)sb->nodes.vel_x[v0] +
+                        bary[1] * (double)sb->nodes.vel_x[v1] +
+                        bary[2] * (double)sb->nodes.vel_x[v2];
+        out_vel_ws[1] = bary[0] * (double)sb->nodes.vel_y[v0] +
+                        bary[1] * (double)sb->nodes.vel_y[v1] +
+                        bary[2] * (double)sb->nodes.vel_y[v2];
+        out_vel_ws[2] = bary[0] * (double)sb->nodes.vel_z[v0] +
+                        bary[1] * (double)sb->nodes.vel_z[v1] +
+                        bary[2] * (double)sb->nodes.vel_z[v2];
+    }
+    return true;
+}
+
+bool ivp_soft_system_eval_element_bary(const ivp_environment_t *env,
+                                       ivp_softbody_handle_t handle,
+                                       uint32_t element_index,
+                                       const double bary[3],
+                                       double out_pos_ws[3],
+                                       double out_vel_ws[3])
+{
+    const ivp_softbody_inst_t *sb = soft_lookup(env, handle);
+    if (!sb || !sb->mesh || !bary) return false;
+
+    if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+        if (element_index >= sb->mesh->edge_count || !sb->rod_edge_alive[element_index]) {
+            return false;
+        }
+        const uint32_t ia = sb->mesh->edge_indices[(size_t)element_index * 2u + 0u];
+        const uint32_t ib = sb->mesh->edge_indices[(size_t)element_index * 2u + 1u];
+        const double w0 = bary[0], w1 = bary[1];
+        if (out_pos_ws) {
+            out_pos_ws[0] = w0 * (double)sb->nodes.pos_x[ia] + w1 * (double)sb->nodes.pos_x[ib];
+            out_pos_ws[1] = w0 * (double)sb->nodes.pos_y[ia] + w1 * (double)sb->nodes.pos_y[ib];
+            out_pos_ws[2] = w0 * (double)sb->nodes.pos_z[ia] + w1 * (double)sb->nodes.pos_z[ib];
+        }
+        if (out_vel_ws) {
+            out_vel_ws[0] = w0 * (double)sb->nodes.vel_x[ia] + w1 * (double)sb->nodes.vel_x[ib];
+            out_vel_ws[1] = w0 * (double)sb->nodes.vel_y[ia] + w1 * (double)sb->nodes.vel_y[ib];
+            out_vel_ws[2] = w0 * (double)sb->nodes.vel_z[ia] + w1 * (double)sb->nodes.vel_z[ib];
+        }
+        return true;
+    }
+
+    if (element_index >= sb->active_tri_count) return false;
+    if (sb->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && !sb->tri_alive[element_index]) return false;
+    const uint32_t v0 = sb->tri_nodes[(size_t)element_index * 3u + 0u];
+    const uint32_t v1 = sb->tri_nodes[(size_t)element_index * 3u + 1u];
+    const uint32_t v2 = sb->tri_nodes[(size_t)element_index * 3u + 2u];
+    if (v0 >= sb->nodes.count || v1 >= sb->nodes.count || v2 >= sb->nodes.count) return false;
+
+    if (out_pos_ws) {
+        out_pos_ws[0] = bary[0] * (double)sb->nodes.pos_x[v0] +
+                        bary[1] * (double)sb->nodes.pos_x[v1] +
+                        bary[2] * (double)sb->nodes.pos_x[v2];
+        out_pos_ws[1] = bary[0] * (double)sb->nodes.pos_y[v0] +
+                        bary[1] * (double)sb->nodes.pos_y[v1] +
+                        bary[2] * (double)sb->nodes.pos_y[v2];
+        out_pos_ws[2] = bary[0] * (double)sb->nodes.pos_z[v0] +
+                        bary[1] * (double)sb->nodes.pos_z[v1] +
+                        bary[2] * (double)sb->nodes.pos_z[v2];
+    }
+    if (out_vel_ws) {
+        out_vel_ws[0] = bary[0] * (double)sb->nodes.vel_x[v0] +
+                        bary[1] * (double)sb->nodes.vel_x[v1] +
+                        bary[2] * (double)sb->nodes.vel_x[v2];
+        out_vel_ws[1] = bary[0] * (double)sb->nodes.vel_y[v0] +
+                        bary[1] * (double)sb->nodes.vel_y[v1] +
+                        bary[2] * (double)sb->nodes.vel_y[v2];
+        out_vel_ws[2] = bary[0] * (double)sb->nodes.vel_z[v0] +
+                        bary[1] * (double)sb->nodes.vel_z[v1] +
+                        bary[2] * (double)sb->nodes.vel_z[v2];
+    }
+    return true;
+}
+
+void ivp_soft_system_apply_element_impulse(ivp_environment_t *env,
+                                           ivp_softbody_handle_t handle,
+                                           uint32_t element_index,
+                                           const double bary[3],
+                                           const double impulse_ws[3])
+{
+    ivp_softbody_inst_t *sb = soft_lookup(env, handle);
+    if (!sb || !sb->mesh || !bary || !impulse_ws) return;
+
+    uint32_t nodes[3] = { 0u, 0u, 0u };
+    double weights[3] = { 0.0, 0.0, 0.0 };
+    uint32_t count = 0u;
+
+    if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+        if (element_index >= sb->mesh->edge_count || !sb->rod_edge_alive[element_index]) return;
+        nodes[0] = sb->mesh->edge_indices[(size_t)element_index * 2u + 0u];
+        nodes[1] = sb->mesh->edge_indices[(size_t)element_index * 2u + 1u];
+        weights[0] = bary[0];
+        weights[1] = bary[1];
+        count = 2u;
+    } else {
+        if (element_index >= sb->active_tri_count) return;
+        if (sb->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && !sb->tri_alive[element_index]) return;
+        nodes[0] = sb->tri_nodes[(size_t)element_index * 3u + 0u];
+        nodes[1] = sb->tri_nodes[(size_t)element_index * 3u + 1u];
+        nodes[2] = sb->tri_nodes[(size_t)element_index * 3u + 2u];
+        weights[0] = bary[0];
+        weights[1] = bary[1];
+        weights[2] = bary[2];
+        count = 3u;
+    }
+
+    sb->is_sleeping = false;
+    sb->calm_time = 0.0f;
+
+    const double max_dv = 25.0;
+    for (uint32_t k = 0u; k < count; ++k) {
+        const uint32_t ni = nodes[k];
+        if (ni >= sb->nodes.count) continue;
+        const double inv_m = (double)sb->nodes.inv_mass[ni];
+        if (!(inv_m > 0.0) || !(weights[k] > 0.0)) continue;
+        double dv[3] = {
+            impulse_ws[0] * weights[k] * inv_m,
+            impulse_ws[1] * weights[k] * inv_m,
+            impulse_ws[2] * weights[k] * inv_m
+        };
+        const double dv_mag = sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]);
+        if (dv_mag > max_dv) {
+            const double s = max_dv / dv_mag;
+            dv[0] *= s; dv[1] *= s; dv[2] *= s;
+        }
+        sb->nodes.vel_x[ni] = ivp_soft_canon_f32(sb->nodes.vel_x[ni] + (float)dv[0]);
+        sb->nodes.vel_y[ni] = ivp_soft_canon_f32(sb->nodes.vel_y[ni] + (float)dv[1]);
+        sb->nodes.vel_z[ni] = ivp_soft_canon_f32(sb->nodes.vel_z[ni] + (float)dv[2]);
+    }
+}
+
 uint64_t ivp_soft_system_hash_body(const ivp_environment_t *env,
                                    ivp_softbody_handle_t handle,
                                    uint64_t seed)

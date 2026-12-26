@@ -416,7 +416,7 @@ IVP_TEST(cloth_fast_ball_ccd_and_wind)
 
 /* ── Phase 2 Gate: Coulomb static friction lock on inclined plane ───────── */
 
-IVP_TEST(slope_coulomb_static_friction)
+static void check_slope_friction(int *_fail_count, bool parallel)
 {
     for (int high_friction = 0; high_friction <= 1; ++high_friction) {
         ivp_world_config_t wcfg;
@@ -450,6 +450,11 @@ IVP_TEST(slope_coulomb_static_friction)
         sd.material.youngs_modulus = IVP_REAL(3.0e5);
         sd.material.strain_rate_damping = IVP_REAL(0.25);
         sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.22), IVP_REAL(0.0));
+        if (parallel) {
+            /* Also exercise clean initial clearance, without corner penetration. */
+            sd.world_from_mesh.pos.k[1] = IVP_REAL(0.20);
+            ivp_quat_to_mat3(&bd.orientation, &sd.world_from_mesh.rot);
+        }
         ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, NULL);
         IVP_ASSERT_TRUE(ivp_soft_h_is_valid(soft));
 
@@ -478,6 +483,16 @@ IVP_TEST(slope_coulomb_static_friction)
         ivp_shape_release(ramp_sh);
         ivp_world_destroy(world);
     }
+}
+
+IVP_TEST(slope_coulomb_static_friction)
+{
+    check_slope_friction(_fail_count, false);
+}
+
+IVP_TEST(slope_coulomb_initial_clearance)
+{
+    check_slope_friction(_fail_count, true);
 }
 
 /* ── Phase 2 Gate: 1000:1 heavy rigid on soft cushion + flagpole anchor release ─ */
@@ -1565,12 +1580,321 @@ IVP_TEST(fast_at_raycast_slot_order_and_single_bus_per_island)
     ivp_environment_destroy(env2);
 }
 
+/* ── Regression Gate: Split-impulse XPBD depenetration prevents overlap launch ─ */
+
+IVP_TEST(split_impulse_embedded_depenetration_no_explosion)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    wcfg.gravity = ivp_vec3r(IVP_REAL(-9.81), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    /* Static timber beam x in [0.70, 2.45], y in [5.25, 5.60], z in [4.55, 5.25] */
+    ivp_shape_t *beam_sh = make_box_shape(0.875f, 0.175f, 0.35f);
+    IVP_ASSERT_NOT_NULL(beam_sh);
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.client_id = 910u;
+    bd.shape = beam_sh;
+    bd.unmovable = true;
+    bd.position = ivp_vec3r(IVP_REAL(1.575), IVP_REAL(5.425), IVP_REAL(4.90));
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(ivp_world_create_body(world, &bd, NULL)));
+
+    /* Deliberately embed a Cosserat rope 17cm deep inside the static beam (matching
+     * the former Scene 13 overlap explosion that launched nodes 20m at 50+ m/s). */
+    ivp_soft_mesh_t *rope_mesh = make_rod_mesh(10u, IVP_REAL(0.135), true);
+    IVP_ASSERT_NOT_NULL(rope_mesh);
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.client_id = 911u;
+    sd.mesh = rope_mesh;
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(2.40), IVP_REAL(5.42), IVP_REAL(4.90));
+    /* Orient rod along -X (inside beam [1.05..2.40]) */
+    sd.world_from_mesh.rot.rows[0].k[0] = IVP_REAL(-1.0);
+    sd.world_from_mesh.rot.rows[2].k[2] = IVP_REAL(-1.0);
+    sd.material.thickness = IVP_REAL(0.055);
+    sd.material.youngs_modulus = IVP_REAL(1.8e6);
+    sd.material.strain_rate_damping = IVP_REAL(0.18);
+    sd.substeps_per_psi = 6;
+    ivp_soft_h_t rope = ivp_world_create_softbody(world, &sd, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(rope));
+
+    double max_step_disp = 0.0;
+    double prev_x[11], prev_y[11], prev_z[11];
+    ivp_softbody_render_view_t rv;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_render_view_at(world, rope, ivp_world_time(world), &rv), IVP_OK);
+    for (uint32_t i = 0u; i < rv.node_count && i < 11u; ++i) {
+        prev_x[i] = (double)rv.interp_pos_x[i];
+        prev_y[i] = (double)rv.interp_pos_y[i];
+        prev_z[i] = (double)rv.interp_pos_z[i];
+    }
+
+    for (int step = 0; step < 45; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_softbody_get_render_view_at(world, rope, ivp_world_time(world), &rv), IVP_OK);
+        for (uint32_t i = 0u; i < rv.node_count && i < 11u; ++i) {
+            const double x = (double)rv.interp_pos_x[i];
+            const double y = (double)rv.interp_pos_y[i];
+            const double z = (double)rv.interp_pos_z[i];
+            IVP_ASSERT_TRUE(isfinite(x) && isfinite(y) && isfinite(z));
+            /* Never launch 15-20m away from the beam */
+            IVP_ASSERT_TRUE(fabs(y - 5.42) < 2.5);
+            const double dx = x - prev_x[i];
+            const double dy = y - prev_y[i];
+            const double dz = z - prev_z[i];
+            const double d = sqrt(dx * dx + dy * dy + dz * dz);
+            if (d > max_step_disp) max_step_disp = d;
+            prev_x[i] = x; prev_y[i] = y; prev_z[i] = z;
+        }
+    }
+    /* Per-PSI displacement stays gently bounded (previously > 1.60m / 96 m/s!). */
+    IVP_ASSERT_TRUE(max_step_disp < 0.35);
+
+    ivp_soft_mesh_release(rope_mesh);
+    ivp_shape_release(beam_sh);
+    ivp_world_destroy(world);
+}
+
+/* 17. Thin dynamic analytic capsule (e.g. ragdoll limb) resting on a coarse
+ *     triangulated softbody cloth must collide against triangles rather than
+ *     falling through the interior between vertices. */
+IVP_TEST(thin_capsule_rests_on_softbody_triangles)
+{
+    ivp_world_config_t wcfg;
+    ivp_world_config_init(&wcfg);
+    wcfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(-9.81), IVP_REAL(0.0));
+    ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+    IVP_ASSERT_NOT_NULL(world);
+
+    /* Coarse horizontal 2x2 quad cloth sheet spanning x in [-1.2, +1.2], z in [0, 2.4] at y = 2.0 */
+    ivp_soft_mesh_t *cloth_mesh = make_cloth_grid_mesh(2, 2, IVP_REAL(1.2), IVP_REAL(1.2), false);
+    IVP_ASSERT_NOT_NULL(cloth_mesh);
+    ivp_world_soft_desc_t sdesc;
+    ivp_world_soft_desc_init(&sdesc);
+    sdesc.client_id = 920u;
+    sdesc.mesh = cloth_mesh;
+    sdesc.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
+    /* Rotate XY cloth +90 deg around X -> horizontal XZ sheet (y_os -> +z_ws) */
+    sdesc.world_from_mesh.rot.rows[1].k[1] = IVP_REAL(0.0);
+    sdesc.world_from_mesh.rot.rows[1].k[2] = IVP_REAL(-1.0);
+    sdesc.world_from_mesh.rot.rows[2].k[1] = IVP_REAL(1.0);
+    sdesc.world_from_mesh.rot.rows[2].k[2] = IVP_REAL(0.0);
+    sdesc.material.density = IVP_REAL(80.0);
+    sdesc.material.youngs_modulus = IVP_REAL(8.0e5);
+    sdesc.material.thickness = IVP_REAL(0.03);
+    sdesc.substeps_per_psi = 6;
+    sdesc.two_way_rigid = true;
+    ivp_soft_h_t cloth = ivp_world_create_softbody(world, &sdesc, NULL);
+    IVP_ASSERT_TRUE(ivp_soft_h_is_valid(cloth));
+
+    /* Pin all 4 corners (0, 2, 6, 8) to world */
+    const uint32_t corners[4] = { 0u, 2u, 6u, 8u };
+    const ivp_body_h_t no_body = { 0u, 0u };
+    for (int i = 0; i < 4; ++i) {
+        ivp_soft_anchor_h_t anc = ivp_world_attach_soft_node(
+            world, cloth, corners[i], no_body,
+            NULL, IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+        IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(anc));
+    }
+
+    /* Drop a slender r=0.06m, hh=0.06m capsule right over the center of one 1.2m quad! */
+    ivp_result_t sres = IVP_OK;
+    ivp_shape_t *cap_sh = ivp_shape_create_capsule(IVP_REAL(0.06), IVP_REAL(0.06), &sres);
+    IVP_ASSERT_NOT_NULL(cap_sh);
+    ivp_body_desc_t bdesc;
+    ivp_body_desc_init(&bdesc);
+    bdesc.client_id = 921u;
+    bdesc.shape = cap_sh;
+    bdesc.mass = IVP_REAL(3.0);
+    bdesc.position = ivp_vec3r(IVP_REAL(0.60), IVP_REAL(2.25), IVP_REAL(0.60));
+    ivp_body_h_t cap = ivp_world_create_body(world, &bdesc, NULL);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(cap));
+
+    for (int step = 0; step < 60; ++step) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    }
+
+    ivp_vec3r_t cap_pos;
+    IVP_ASSERT_EQ(ivp_world_body_get_pose(world, cap, &cap_pos, NULL), IVP_OK);
+    /* Must be caught cleanly by the cloth triangles (not plummeting to y < 0)! */
+    IVP_ASSERT_TRUE(cap_pos.k[1] > IVP_REAL(1.1));
+
+    ivp_shape_release(cap_sh);
+    ivp_soft_mesh_release(cloth_mesh);
+    ivp_world_destroy(world);
+}
+
+IVP_TEST(capsule_pierces_oblique_cloth_face)
+{
+    /* The axis crosses the interior at y=.5. Its ends, midpoint and all
+     * three cloth vertices are farther away than the contact radius. */
+    const ivp_real_t xyz[] = {-3.5, -3, -3, -3.5, -3, 3, 5.5, 6, 0};
+    const uint32_t tri[] = {0, 1, 2};
+    ivp_soft_mesh_desc_t md;
+    ivp_soft_mesh_desc_init(&md);
+    md.kind = IVP_SOFTBODY_CLOTH_SHELL;
+    md.node_count = 3;
+    md.rest_positions_os = xyz;
+    md.tri_count = 1;
+    md.tri_indices = tri;
+    ivp_soft_mesh_t *mesh = ivp_soft_mesh_create(&md, NULL);
+    IVP_ASSERT_NOT_NULL(mesh);
+    ivp_world_config_t cfg;
+    ivp_world_config_init(&cfg);
+    cfg.gravity = ivp_vec3r(0, 0, 0);
+    ivp_world_t *w = ivp_world_create(&cfg, NULL);
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    ivp_shape_t *capsule = ivp_shape_create_capsule(IVP_REAL(0.1), 1, NULL);
+    bd.shape = capsule;
+    bd.unmovable = true;
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(ivp_world_create_body(w, &bd, NULL)));
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.mesh = mesh;
+    sd.substeps_per_psi = 1;
+    sd.material.thickness = IVP_REAL(0.01);
+    ivp_soft_h_t cloth = ivp_world_create_softbody(w, &sd, NULL);
+    ivp_softbody_stats_t before, after;
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(w, cloth, &before), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_softbody_get_stats(w, cloth, &after), IVP_OK);
+    IVP_ASSERT_TRUE(fabs(after.center_of_mass_ws.k[0] - before.center_of_mass_ws.k[0]) > 1e-3);
+    ivp_world_destroy(w);
+    ivp_shape_release(capsule);
+    ivp_soft_mesh_release(mesh);
+}
+
+IVP_TEST(soft_shapecast_equal_hits_follow_creation_order)
+{
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(1, 1, 2, 2, false);
+    ivp_softbody_desc_t sd;
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = mesh;
+    ivp_softbody_handle_t spare, first, second;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &spare), IVP_OK);
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &first), IVP_OK);
+    IVP_ASSERT_EQ(ivp_softbody_destroy(env, spare), IVP_OK);
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &second), IVP_OK);
+    IVP_ASSERT_TRUE(second.slot < first.slot);
+    ivp_transform_r_t pose;
+    ivp_transform_identity(&pose);
+    pose.pos = ivp_vec3r(0, IVP_REAL(0.5), -1);
+    const ivp_query_shape_t shape = ivp_query_shape_sphere(IVP_REAL(0.1));
+    const ivp_vec3r_t dir = ivp_vec3r(0, 0, 1);
+    ivp_spatial_filter_t filter;
+    ivp_spatial_filter_init(&filter);
+    filter.flags = IVP_SPATIAL_INCLUDE_SOFTBODIES;
+    ivp_shapecast_hit_t hit;
+    IVP_ASSERT_TRUE(ivp_environment_shapecast_at(env, 0, &shape, &pose, &dir, 2, &filter, &hit));
+    IVP_ASSERT_EQ(hit.soft_handle.slot, first.slot);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+}
+
+IVP_TEST(static_overlap_conserves_two_way_momentum)
+{
+    const ivp_real_t xyz[] = { 0, 0, 0, 1, 0, 0 };
+    const uint32_t edges[] = { 0, 1 };
+    ivp_soft_mesh_desc_t md;
+    ivp_soft_mesh_desc_init(&md);
+    md.kind = IVP_SOFTBODY_COSSERAT_ROD;
+    md.node_count = 2;
+    md.rest_positions_os = xyz;
+    md.edge_count = 1;
+    md.edge_indices = edges;
+    ivp_soft_mesh_t *rod = ivp_soft_mesh_create(&md, NULL);
+    ivp_shape_t *box = make_box_shape(0.5f, 0.5f, 0.5f);
+    IVP_ASSERT_NOT_NULL(rod);
+    IVP_ASSERT_NOT_NULL(box);
+    for (int steps = 1; steps <= 6; steps += 5) {
+        ivp_world_config_t cfg;
+        ivp_world_config_init(&cfg);
+        cfg.gravity = ivp_vec3r(0, 0, 0);
+        cfg.delta_psi_time = IVP_REAL(1.0) / 60;
+        ivp_world_t *w = ivp_world_create(&cfg, NULL);
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = box;
+        bd.mass = 1;
+        bd.position = ivp_vec3r(0, IVP_REAL(-0.53), 0);
+        bd.material.friction = 0;
+        bd.start_in_simulation = true;
+        ivp_body_h_t body = ivp_world_create_body(w, &bd, NULL);
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.mesh = rod;
+        sd.substeps_per_psi = steps;
+        sd.self_collision = false;
+        sd.two_way_rigid = true;
+        sd.material.thickness = IVP_REAL(0.05);
+        sd.material.surface.friction = sd.material.strain_rate_damping = 0;
+        ivp_soft_h_t sh = ivp_world_create_softbody(w, &sd, NULL);
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_body_state_t bs;
+        ivp_softbody_stats_t ss;
+        IVP_ASSERT_EQ(ivp_world_body_get_state(w, body, &bs), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_softbody_get_stats(w, sh, &ss), IVP_OK);
+        IVP_ASSERT_TRUE(ss.center_of_mass_ws.k[1] > 0);
+        IVP_ASSERT_NEAR(bs.linear_velocity.k[1] + ss.linear_momentum_ws.k[1], 0, 1e-5);
+        /* Subsequent substeps can exchange momentum as the bent rod relaxes. */
+        if (steps == 1) IVP_ASSERT_NEAR(bs.linear_velocity.k[1], 0, 1e-6);
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(box);
+    ivp_soft_mesh_release(rod);
+}
+
+IVP_TEST(fractured_tet_support_and_impulse)
+{
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(4, 4, 4, IVP_REAL(0.25), true);
+    IVP_ASSERT_NOT_NULL(mesh);
+    ivp_softbody_desc_t d;
+    ivp_softbody_desc_init(&d);
+    d.mesh = mesh;
+    d.material.youngs_modulus = IVP_REAL(1e5);
+    d.material.fracture_stress = IVP_REAL(1e4);
+    ivp_softbody_handle_t h;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h), IVP_OK);
+    ivp_softbody_inst_t *sb = &env->pl->soft_system->bodies[h.slot];
+    /* Displace one interior vertex to expose the faces around a cavity. */
+    for (uint32_t i = 0; i < sb->nodes.count; ++i) {
+        if (sb->nodes.pos_x[i] == 0 && sb->nodes.pos_y[i] == 0 && sb->nodes.pos_z[i] == 0) {
+            sb->nodes.pos_x[i] += IVP_REAL(0.2);
+            break;
+        }
+    }
+    ivp_soft_evaluate_fracture(sb);
+    IVP_ASSERT_TRUE(sb->active_tri_count > mesh->tri_count);
+    const uint32_t face = mesh->tri_count;
+    const double center[3] = { 0, 0, 0 }, impulse[3] = { 0, 1, 0 };
+    double bary[3], pos[3], vel[3];
+    IVP_ASSERT_TRUE(ivp_soft_system_query_element_support(env, h, face, center, bary, pos, vel));
+    ivp_soft_system_apply_element_impulse(env, h, face, bary, impulse);
+    IVP_ASSERT_TRUE(ivp_soft_system_eval_element_bary(env, h, face, bary, pos, vel));
+    IVP_ASSERT_TRUE(vel[1] > 0);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+}
+
 int main(void)
 {
+    IVP_REGISTER(capsule_pierces_oblique_cloth_face);
+    IVP_REGISTER(soft_shapecast_equal_hits_follow_creation_order);
+    IVP_REGISTER(static_overlap_conserves_two_way_momentum);
+    IVP_REGISTER(fractured_tet_support_and_impulse);
     IVP_REGISTER(zero_perturbation_and_locality);
     IVP_REGISTER(neohookean_constitutive_and_inversion);
     IVP_REGISTER(cloth_fast_ball_ccd_and_wind);
     IVP_REGISTER(slope_coulomb_static_friction);
+    IVP_REGISTER(slope_coulomb_initial_clearance);
     IVP_REGISTER(heavy_mass_ratio_and_flagpole_deletion);
     IVP_REGISTER(bridge_with_rigid_hinge_coupling);
     IVP_REGISTER(cosserat_fracture_embedding_and_at_raycast);
@@ -1584,5 +1908,7 @@ int main(void)
     IVP_REGISTER(zero_alloc_matches_snapshot_many_softbodies);
     IVP_REGISTER(anisotropic_cloth_fem_and_tear_mass_conservation);
     IVP_REGISTER(fast_at_raycast_slot_order_and_single_bus_per_island);
+    IVP_REGISTER(split_impulse_embedded_depenetration_no_explosion);
+    IVP_REGISTER(thin_capsule_rests_on_softbody_triangles);
     IVP_RUN_ALL();
 }

@@ -2405,6 +2405,10 @@ typedef struct sq_sweep_ctx {
     const ivp_spatial_filter_t *filter;
     bool                        has_hit;
     ivp_shapecast_hit_t         best;
+#if IVP_ENABLE_SOFTBODY
+    uint64_t                    soft_seq;
+    double                      soft_toi, soft_pen;
+#endif
 } sq_sweep_ctx_t;
 
 static bool sq_sweep_obj_filter(void *opaque, ivp_object_t *obj)
@@ -2456,7 +2460,7 @@ static void sq_sweep_visit_obj(void *opaque, ivp_object_t *obj)
 static void sq_sweep_test_soft_elem(sq_sweep_ctx_t *ctx,
                                     const sq_convex_t *elem,
                                     ivp_softbody_handle_t sh,
-                                    uint32_t elem_idx)
+                                    uint64_t seq, uint32_t elem_idx)
 {
     double emin[3], emax[3];
     sq_convex_bounds_ws(elem, emin, emax);
@@ -2468,8 +2472,17 @@ static void sq_sweep_test_soft_elem(sq_sweep_ctx_t *ctx,
                                    &toi, pt_ws, n_ws, &init_ov, &pen)) {
         return;
     }
-    if (!ctx->has_hit || toi < (double)ctx->best.toi ||
-        (init_ov && ctx->best.initially_overlapping && pen > (double)ctx->best.penetration_depth)) {
+    /* Compare unrounded sweep results before using creation order to
+     * break soft-body ties. The slot number depends on past removals. */
+    const bool soft = ctx->has_hit && ctx->best.target == IVP_SPATIAL_HIT_SOFTBODY;
+    const double prev_toi = soft ? ctx->soft_toi : (double)ctx->best.toi;
+    const double prev_pen = soft ? ctx->soft_pen : (double)ctx->best.penetration_depth;
+    const bool overlap = init_ov && ctx->best.initially_overlapping;
+    if (!ctx->has_hit || toi < prev_toi || (overlap && pen > prev_pen) ||
+        (soft && toi == prev_toi && (!overlap || pen == prev_pen) && seq < ctx->soft_seq)) {
+        ctx->soft_seq = seq;
+        ctx->soft_toi = toi;
+        ctx->soft_pen = pen;
         ctx->has_hit = true;
         memset(&ctx->best, 0, sizeof(ctx->best));
         ctx->best.target = IVP_SPATIAL_HIT_SOFTBODY;
@@ -2564,7 +2577,7 @@ bool ivp_environment_shapecast_at(const struct ivp_environment *env,
                     seg.tri[2][0] = seg.tri[1][0];
                     seg.tri[2][1] = seg.tri[1][1];
                     seg.tri[2][2] = seg.tri[1][2];
-                    sq_sweep_test_soft_elem(&ctx, &seg, sh, e);
+                    sq_sweep_test_soft_elem(&ctx, &seg, sh, sb->create_seq, e);
                 }
             } else {
                 for (uint32_t t = 0u; t < sb->active_tri_count; ++t) {
@@ -2579,7 +2592,7 @@ bool ivp_environment_shapecast_at(const struct ivp_environment *env,
                     sq_soft_node_pos_at(sys, sb, v0, at_time, alpha, has_anc, tri.tri[0]);
                     sq_soft_node_pos_at(sys, sb, v1, at_time, alpha, has_anc, tri.tri[1]);
                     sq_soft_node_pos_at(sys, sb, v2, at_time, alpha, has_anc, tri.tri[2]);
-                    sq_sweep_test_soft_elem(&ctx, &tri, sh, t);
+                    sq_sweep_test_soft_elem(&ctx, &tri, sh, sb->create_seq, t);
                 }
             }
         }

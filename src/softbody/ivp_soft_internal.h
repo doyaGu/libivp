@@ -651,6 +651,29 @@ static inline void ivp_soft_world_point_to_object_space(
     }
 }
 
+/* KCC <-> Softbody two-way coupling helpers (query barycentric support,
+ * evaluate moving deformed support point, distribute impulse to nodes). */
+bool     ivp_soft_system_query_element_support(const ivp_environment_t *env,
+                                               ivp_softbody_handle_t handle,
+                                               uint32_t element_index,
+                                               const double query_pt_ws[3],
+                                               double out_bary[3],
+                                               double out_pos_ws[3],
+                                               double out_vel_ws[3]);
+
+bool     ivp_soft_system_eval_element_bary(const ivp_environment_t *env,
+                                           ivp_softbody_handle_t handle,
+                                           uint32_t element_index,
+                                           const double bary[3],
+                                           double out_pos_ws[3],
+                                           double out_vel_ws[3]);
+
+void     ivp_soft_system_apply_element_impulse(ivp_environment_t *env,
+                                               ivp_softbody_handle_t handle,
+                                               uint32_t element_index,
+                                               const double bary[3],
+                                               const double impulse_ws[3]);
+
 /* Canonical little-endian .ivpasset payload codec owned by ivp_soft_mesh.c. */
 bool             ivp_soft_mesh_write_le(const ivp_soft_mesh_t *mesh,
                                         ivp_le_writer_t *w);

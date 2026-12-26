@@ -30,7 +30,6 @@
 #include <string.h>
 
 #define MP_BUS_MAX_PROXIES        64u
-#define MP_BUS_MAX_LEDGES        512u
 #define MP_BUS_MAX_LEDGE_FACES    64u
 
 /* ── Stack-resident shadow rigid proxy ──────────────────────────────────── */
@@ -480,7 +479,40 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
     const double w_sum = w_soft + w_rigid;
     if (w_sum <= 1.0e-12) return;
 
-    const double dl_n = pen / w_sum;
+    double c_os[3], c_prev_ws[3];
+    mp_ws_to_os(cf->obj_rot, cf->obj_pos, contact_ws, c_os);
+    mp_os_to_ws(cf->prev_rot, cf->prev_pos, c_os, c_prev_ws);
+    const double rigid_dp[3] = {
+        contact_ws[0] - c_prev_ws[0],
+        contact_ws[1] - c_prev_ws[1],
+        contact_ws[2] - c_prev_ws[2]
+    };
+
+    /* Preserve the surface solver's full XPBD projection and friction
+     * multiplier. A rod node represents a centerline with a thickness
+     * envelope. Correct its pre-existing overlap without turning that
+     * correction into launch velocity on either side of the contact. */
+    double pen_dyn = pen;
+    if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+        double dp_soft_pre[3] = { 0.0, 0.0, 0.0 };
+        for (int k = 0; k < n_verts; ++k) {
+            const uint32_t vk = verts[k];
+            dp_soft_pre[0] += bary[k] * (double)(sb->nodes.pos_x[vk] - sb->nodes.sub_prev_x[vk]);
+            dp_soft_pre[1] += bary[k] * (double)(sb->nodes.pos_y[vk] - sb->nodes.sub_prev_y[vk]);
+            dp_soft_pre[2] += bary[k] * (double)(sb->nodes.pos_z[vk] - sb->nodes.sub_prev_z[vk]);
+        }
+        const double rel_pre_avg[3] = {
+            dp_soft_pre[0] - rigid_dp[0],
+            dp_soft_pre[1] - rigid_dp[1],
+            dp_soft_pre[2] - rigid_dp[2]
+        };
+        const double rel_n_avg = mp_dot3(rel_pre_avg, normal_ws);
+        pen_dyn = fmin(pen, fmax(0.0, -rel_n_avg));
+    }
+    const double pen_static = pen - pen_dyn;
+    const double pen_eff = pen_dyn + 0.25 * pen_static;
+    const double dl_n = pen_eff / w_sum;
+
     for (int k = 0; k < n_verts; ++k) {
         if (ws[k] <= 0.0) continue;
         const uint32_t vk = verts[k];
@@ -488,6 +520,14 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
         sb->nodes.pos_x[vk] = ivp_soft_canon_real(sb->nodes.pos_x[vk] + (ivp_real_t)(s * normal_ws[0]));
         sb->nodes.pos_y[vk] = ivp_soft_canon_real(sb->nodes.pos_y[vk] + (ivp_real_t)(s * normal_ws[1]));
         sb->nodes.pos_z[vk] = ivp_soft_canon_real(sb->nodes.pos_z[vk] + (ivp_real_t)(s * normal_ws[2]));
+        /* Use the same dynamic multiplier on both sides, including
+         * barycentric contacts. Only the static part shifts history. */
+        const double excess = ws[k] * bary[k] * (0.25 * pen_static / w_sum);
+        if (excess > 0.0) {
+            sb->nodes.sub_prev_x[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_x[vk] + (ivp_real_t)(excess * normal_ws[0]));
+            sb->nodes.sub_prev_y[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_y[vk] + (ivp_real_t)(excess * normal_ws[1]));
+            sb->nodes.sub_prev_z[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_z[vk] + (ivp_real_t)(excess * normal_ws[2]));
+        }
     }
     if (two_way) {
         const double imp_r[3] = {
@@ -495,15 +535,14 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
             -dl_n * normal_ws[1],
             -dl_n * normal_ws[2]
         };
-        mp_shadow_apply_xpbd_impulse(cf->proxy, contact_ws, imp_r, cf->inv_h);
+        /* Apply the full pose correction, but derive velocity and spin
+         * only from the impulse that cancelled relative approach. */
+        mp_shadow_apply_xpbd_impulse(cf->proxy, contact_ws, imp_r,
+                                     cf->inv_h * (pen_dyn / pen_eff));
     }
 
     const double mu = mp_combined_friction(env, sb, cf->rigid_obj, contact_ws, normal_ws);
     if (mu <= 0.0) return;
-
-    double c_os[3], c_prev_ws[3];
-    mp_ws_to_os(cf->obj_rot, cf->obj_pos, contact_ws, c_os);
-    mp_os_to_ws(cf->prev_rot, cf->prev_pos, c_os, c_prev_ws);
 
     double dp_soft[3] = { 0.0, 0.0, 0.0 };
     for (int k = 0; k < n_verts; ++k) {
@@ -513,9 +552,9 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
         dp_soft[2] += bary[k] * (double)(sb->nodes.pos_z[vk] - sb->nodes.sub_prev_z[vk]);
     }
     const double dp_rel[3] = {
-        dp_soft[0] - (contact_ws[0] - c_prev_ws[0]),
-        dp_soft[1] - (contact_ws[1] - c_prev_ws[1]),
-        dp_soft[2] - (contact_ws[2] - c_prev_ws[2])
+        dp_soft[0] - rigid_dp[0],
+        dp_soft[1] - rigid_dp[1],
+        dp_soft[2] - rigid_dp[2]
     };
     const double dn = mp_dot3(dp_rel, normal_ws);
     const double dt_vec[3] = {
@@ -808,19 +847,6 @@ static void mp_collide_soft_vs_ball(ivp_environment_t *env,
     }
 }
 
-/* Collect ledges within radius using obj->surman (uses 4-way QBVH automatically) */
-typedef struct mp_ledge_list {
-    const ivp_compact_ledge_t *ledges[MP_BUS_MAX_LEDGES];
-    uint32_t count;
-} mp_ledge_list_t;
-
-static void mp_collect_ledge_cb(void *ctx, const ivp_compact_ledge_t *ledge)
-{
-    mp_ledge_list_t *list = (mp_ledge_list_t *)ctx;
-    if (!ledge || list->count >= MP_BUS_MAX_LEDGES) return;
-    list->ledges[list->count++] = ledge;
-}
-
 typedef struct mp_convex_plane {
     double n[3]; /* outward unit normal in object space */
     double d;    /* dot(n, v0) */
@@ -904,6 +930,31 @@ static uint32_t mp_extract_ledge_planes(const ivp_compact_ledge_t *ledge,
             out_planes[plane_count].n[2] = n[2];
             out_planes[plane_count].d = d;
             plane_count++;
+        }
+    }
+    /* Thin ledges consist of two opposite windings. Complete the
+     * zero-depth prism with its three edge planes so swept clipping
+     * stays bounded and the closest-point test handles rounded edges. */
+    if (n_tris == 2 && plane_count > 0u && max_planes >= 5u) {
+        const double *normal = out_planes[0].n;
+        for (int k = 0; k < 3; ++k) out_planes[1].n[k] = -normal[k];
+        out_planes[1].d = -out_planes[0].d;
+        plane_count = 2u;
+        for (int e = 0; e < 3; ++e) {
+            const ivp_compact_poly_point_t *a = &pts[ivp_edge_get_start_point_index(ivp_tri_get_edge(first_tri, e))];
+            const ivp_compact_poly_point_t *b = &pts[ivp_edge_get_start_point_index(ivp_tri_get_edge(first_tri, (e + 1) % 3))];
+            double edge[3], v[3];
+            for (int k = 0; k < 3; ++k) {
+                v[k] = (double)a->k[k];
+                edge[k] = (double)b->k[k] - v[k];
+            }
+            mp_convex_plane_t *side = &out_planes[plane_count++];
+            mp_cross3(edge, normal, side->n);
+            const double len = sqrt(mp_dot3(side->n, side->n));
+            if (len < 1.0e-12) return 0u;
+            const double sign = mp_dot3(side->n, centroid) > mp_dot3(side->n, v) ? -1.0 : 1.0;
+            for (int k = 0; k < 3; ++k) side->n[k] *= sign / len;
+            side->d = mp_dot3(side->n, v);
         }
     }
     return plane_count;
@@ -990,21 +1041,20 @@ static bool mp_point_vs_convex_ledge(const ivp_compact_ledge_t *ledge,
 /* Collect ONLY terminal ledges overlapping sphere (center_os, query_radius),
  * descending past intermediate convex hulls so concave compound shapes (e.g.
  * voxel chunks and fractured islands) collide against their exact sub-boxes. */
-static void mp_collect_terminal_ledges(const ivp_surman_t *sm,
+static void mp_visit_terminal_ledges(const ivp_surman_t *sm,
                                        const double center_os[3],
                                        double query_radius,
-                                       mp_ledge_list_t *out)
+                                       ivp_surman_ledge_fn visit, void *ctx)
 {
-    out->count = 0u;
     const ivp_compact_ledge_t *single = ivp_surman_get_single_convex(sm);
     if (single && ivp_ledge_is_terminal(single)) {
-        out->ledges[out->count++] = single;
+        visit(ctx, single);
         return;
     }
 
     const ivp_compact_ledgetree_node_t *root = ivp_surman_get_ledgetree_root(sm);
     if (!root) {
-        ivp_surman_get_all_terminal_ledges(sm, mp_collect_ledge_cb, out);
+        ivp_surman_get_all_terminal_ledges(sm, visit, ctx);
         return;
     }
 
@@ -1013,7 +1063,7 @@ static void mp_collect_terminal_ledges(const ivp_surman_t *sm,
     stack[sp++] = root;
     const float work = (float)(1.0 / 250.0);
 
-    while (sp > 0u && out->count < MP_BUS_MAX_LEDGES) {
+    while (sp > 0u) {
         const ivp_compact_ledgetree_node_t *node = stack[--sp];
         const double dx = (double)node->center[0] - center_os[0];
         const double dy = (double)node->center[1] - center_os[1];
@@ -1028,7 +1078,7 @@ static void mp_collect_terminal_ledges(const ivp_surman_t *sm,
         }
         if (ivp_ledgetree_is_terminal(node)) {
             const ivp_compact_ledge_t *ledge = ivp_ledgetree_get_compact_ledge(node);
-            if (ledge) out->ledges[out->count++] = ledge;
+            if (ledge) visit(ctx, ledge);
         } else {
             const ivp_compact_ledgetree_node_t *left = ivp_ledgetree_left_son(node);
             const ivp_compact_ledgetree_node_t *right = ivp_ledgetree_right_son(node);
@@ -1036,6 +1086,206 @@ static void mp_collect_terminal_ledges(const ivp_surman_t *sm,
             if (left && sp < 128u) stack[sp++] = left;
         }
     }
+}
+
+typedef struct mp_ledge_contact {
+    ivp_environment_t *env;
+    ivp_softbody_inst_t *sb;
+    const mp_contact_frame_t *frame;
+    double *rot;
+    double *pos;
+} mp_ledge_contact_t;
+
+static void mp_collide_ledge(void *opaque, const ivp_compact_ledge_t *ledge)
+{
+    if (!ledge) return;
+    mp_ledge_contact_t *contact = opaque;
+    ivp_environment_t *env = contact->env;
+    ivp_softbody_inst_t *sb = contact->sb;
+    const mp_contact_frame_t *cf = contact->frame;
+    ivp_object_t *obj = cf->rigid_obj;
+    mp_shadow_rigid_t *proxy = cf->proxy;
+    double *rot = contact->rot, *pos = contact->pos;
+    const double thick = (double)sb->material.thickness + (double)obj->extra_radius;
+    mp_convex_plane_t planes[MP_BUS_MAX_LEDGE_FACES];
+    double lmin[3], lmax[3];
+    const uint32_t pcnt = mp_extract_ledge_planes(
+        ledge, planes, MP_BUS_MAX_LEDGE_FACES, lmin, lmax);
+    if (pcnt < 4u) return;
+
+    for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+        const double p_ws[3] = {
+            (double)sb->nodes.pos_x[i],
+            (double)sb->nodes.pos_y[i],
+            (double)sb->nodes.pos_z[i]
+        };
+        double p_os[3];
+        mp_ws_to_os(rot, pos, p_ws, p_os);
+
+        if (p_os[0] < lmin[0] - thick || p_os[0] > lmax[0] + thick ||
+            p_os[1] < lmin[1] - thick || p_os[1] > lmax[1] + thick ||
+            p_os[2] < lmin[2] - thick || p_os[2] > lmax[2] + thick) {
+            /* Optional Cyrus-Beck swept check if node moved far in OS */
+            const double p_prev_ws[3] = {
+                (double)sb->nodes.sub_prev_x[i],
+                (double)sb->nodes.sub_prev_y[i],
+                (double)sb->nodes.sub_prev_z[i]
+            };
+            double p_prev_os[3];
+            mp_ws_to_os(cf->prev_rot, cf->prev_pos, p_prev_ws, p_prev_os);
+            const double d_os[3] = {
+                p_os[0] - p_prev_os[0], p_os[1] - p_prev_os[1], p_os[2] - p_prev_os[2]
+            };
+            if (mp_dot3(d_os, d_os) <= thick * thick) continue;
+
+            double t_enter = 0.0, t_exit = 1.0;
+            int32_t enter_plane = -1;
+            bool clipped = false;
+            for (uint32_t k = 0u; k < pcnt; ++k) {
+                const double num = (planes[k].d + thick) - mp_dot3(planes[k].n, p_prev_os);
+                const double den = mp_dot3(planes[k].n, d_os);
+                if (fabs(den) < 1.0e-12) {
+                    if (num < 0.0) { clipped = true; break; }
+                } else {
+                    const double t = num / den;
+                    if (den < 0.0) {
+                        if (t > t_enter) { t_enter = t; enter_plane = (int32_t)k; }
+                    } else {
+                        if (t < t_exit) t_exit = t;
+                    }
+                    if (t_enter > t_exit) { clipped = true; break; }
+                }
+            }
+            if (clipped || enter_plane < 0 || t_enter <= 0.0 || t_enter >= 1.0 || t_exit <= t_enter) {
+                continue;
+            }
+            /* Tunneling through convex ledge detected: project onto entry plane */
+            const uint32_t ep = (uint32_t)enter_plane;
+            const double pen = (planes[ep].d + thick) - mp_dot3(planes[ep].n, p_os);
+            if (pen > 0.0) {
+                double n_ws[3], surf_os[3], surf_ws[3];
+                mp_mat3_mul_vec(rot, planes[ep].n, n_ws);
+                for (int a = 0; a < 3; ++a) {
+                    surf_os[a] = p_os[a] + (pen - thick) * planes[ep].n[a];
+                }
+                mp_os_to_ws(rot, pos, surf_os, surf_ws);
+                mp_resolve_node_contact(env, sb, i, cf, surf_ws, n_ws, pen);
+                if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+            }
+            continue;
+        }
+
+        double n_os[3], surf_os[3], pen = 0.0;
+        if (mp_point_vs_convex_ledge(ledge, planes, pcnt, p_os, thick,
+                                     n_os, surf_os, &pen)) {
+            double n_ws[3], surf_ws[3];
+            mp_mat3_mul_vec(rot, n_os, n_ws);
+            mp_os_to_ws(rot, pos, surf_os, surf_ws);
+            mp_resolve_node_contact(env, sb, i, cf, surf_ws, n_ws, pen);
+            if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+        }
+    }
+
+    /* For 2D cloth shells, also test cloth triangle centroids & edge midpoints
+     * against the convex ledge so sharp rigid corners cannot poke between vertices. */
+    if (sb->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && sb->active_tri_count > 0u) {
+        /* 1/3 is written out: under /fp:strict MSVC does not fold an
+         * inexact division in a static initializer. */
+        static const double k_sample_bary[4][3] = {
+            { 0.3333333333333333, 0.3333333333333333, 0.3333333333333333 },
+            { 0.5,       0.5,       0.0       },
+            { 0.0,       0.5,       0.5       },
+            { 0.5,       0.0,       0.5       }
+        };
+        for (uint32_t ti = 0u; ti < sb->active_tri_count; ++ti) {
+            if (!sb->tri_alive[ti]) continue;
+            const uint32_t *tv = sb->tri_nodes + (size_t)ti * 3u;
+            for (int si = 0; si < 4; ++si) {
+                const double *b = k_sample_bary[si];
+                const double sp_ws[3] = {
+                    b[0] * (double)sb->nodes.pos_x[tv[0]] + b[1] * (double)sb->nodes.pos_x[tv[1]] + b[2] * (double)sb->nodes.pos_x[tv[2]],
+                    b[0] * (double)sb->nodes.pos_y[tv[0]] + b[1] * (double)sb->nodes.pos_y[tv[1]] + b[2] * (double)sb->nodes.pos_y[tv[2]],
+                    b[0] * (double)sb->nodes.pos_z[tv[0]] + b[1] * (double)sb->nodes.pos_z[tv[1]] + b[2] * (double)sb->nodes.pos_z[tv[2]]
+                };
+                double sp_os[3];
+                mp_ws_to_os(rot, pos, sp_ws, sp_os);
+                if (sp_os[0] < lmin[0] - thick || sp_os[0] > lmax[0] + thick ||
+                    sp_os[1] < lmin[1] - thick || sp_os[1] > lmax[1] + thick ||
+                    sp_os[2] < lmin[2] - thick || sp_os[2] > lmax[2] + thick) {
+                    continue;
+                }
+                double n_os[3], surf_os[3], pen = 0.0;
+                if (mp_point_vs_convex_ledge(ledge, planes, pcnt, sp_os, thick,
+                                             n_os, surf_os, &pen)) {
+                    double n_ws[3], surf_ws[3];
+                    mp_mat3_mul_vec(rot, n_os, n_ws);
+                    mp_os_to_ws(rot, pos, surf_os, surf_ws);
+                    mp_resolve_tri_contact(env, sb, tv, b, cf, surf_ws, n_ws, pen);
+                    if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+                }
+            }
+        }
+    }
+}
+
+/* Minimize over the segment endpoints, a possible face crossing, and
+ * the closest point of each edge to the axis. For parallel lines the
+ * endpoint tests or either end of the edge attain the minimum. */
+static double mp_segment_triangle_distance_sq(
+    const double p[3], const double q[3],
+    const double a[3], const double b[3], const double c[3],
+    double axis[3], double face[3], double bary[3])
+{
+    const double *v[] = {a, b, c};
+    double d[3], ab[3], ac[3], ap[3], normal[3];
+    for (int k = 0; k < 3; ++k) {
+        d[k] = q[k] - p[k];
+        ab[k] = b[k] - a[k];
+        ac[k] = c[k] - a[k];
+        ap[k] = a[k] - p[k];
+    }
+    /* Seed the closest pair with the first endpoint so the result is
+     * defined even when the segment has zero length. */
+    memcpy(axis, p, 3 * sizeof(double));
+    ivp_soft_closest_pt_tri_d(p, a, b, c, bary, face);
+    const double initial[3] = {p[0] - face[0], p[1] - face[1], p[2] - face[2]};
+    double best = mp_dot3(initial, initial);
+    double params[5] = {1.0};
+    int count = 1;
+    mp_cross3(ab, ac, normal);
+    const double denom = mp_dot3(d, normal);
+    if (denom != 0.0) {
+        const double t = mp_dot3(ap, normal) / denom;
+        if (t > 0.0 && t < 1.0) params[count++] = t;
+    }
+    const double dd = mp_dot3(d, d);
+    for (int i = 0; dd > 0.0 && i < 3; ++i) {
+        double edge[3], w[3], exd[3], wxd[3];
+        for (int k = 0; k < 3; ++k) {
+            edge[k] = v[(i + 1) % 3][k] - v[i][k];
+            w[k] = v[i][k] - p[k];
+        }
+        mp_cross3(edge, d, exd);
+        mp_cross3(w, d, wxd);
+        const double ee = mp_dot3(exd, exd);
+        const double u = ee > 0.0 ? fmin(1.0, fmax(0.0, -mp_dot3(wxd, exd) / ee)) : 0.0;
+        const double t = (mp_dot3(w, d) + u * mp_dot3(edge, d)) / dd;
+        if (t > 0.0 && t < 1.0) params[count++] = t;
+    }
+    for (int i = 0; i < count; ++i) {
+        double x[3], y[3], weights[3], delta[3];
+        for (int k = 0; k < 3; ++k) x[k] = p[k] + params[i] * d[k];
+        ivp_soft_closest_pt_tri_d(x, a, b, c, weights, y);
+        for (int k = 0; k < 3; ++k) delta[k] = x[k] - y[k];
+        const double d2 = mp_dot3(delta, delta);
+        if (d2 < best) {
+            best = d2;
+            memcpy(axis, x, sizeof(x));
+            memcpy(face, y, sizeof(y));
+            memcpy(bary, weights, sizeof(weights));
+        }
+    }
+    return best;
 }
 
 static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
@@ -1062,6 +1312,8 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
         const double hh_outer = (double)ahh_f + (akind == IVP_ANALYTIC_CYLINDER ? extra_user : 0.0);
         const double cr_outer = (akind == IVP_ANALYTIC_CYLINDER) ? ((double)acr_f + extra_user) : 0.0;
         const double thick = (double)sb->material.thickness;
+
+        /* 1. Softbody node vs analytic capsule / cylinder */
         for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
             const double p_ws[3] = {
                 (double)sb->nodes.pos_x[i],
@@ -1079,6 +1331,107 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
                 mp_os_to_ws(rot, pos, surf_os, surf_ws);
                 mp_resolve_node_contact(env, sb, i, &cf, surf_ws, n_ws, pen);
                 if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+            }
+        }
+
+        /* 2. Active softbody surface triangles vs analytic capsule / cylinder:
+         *    prevents slender dynamic capsules (e.g. ragdoll limbs) and barrels from
+         *    slipping through gaps between coarser softbody surface vertices. */
+        if (sb->mesh->kind != IVP_SOFTBODY_COSSERAT_ROD && sb->active_tri_count > 0u) {
+            const bool is_cloth = (sb->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL);
+            const bool is_tet_vol = (sb->mesh->kind == IVP_SOFTBODY_TET_VOLUME);
+            const double radius_pad = r_outer + thick;
+            const double rpad2 = radius_pad * radius_pad;
+            const double bound_pad = hh_outer + r_outer + thick;
+
+            for (uint32_t t = 0u; t < sb->active_tri_count; ++t) {
+                if (is_cloth && !sb->tri_alive[t]) continue;
+                const uint32_t *tv = sb->tri_nodes + (size_t)t * 3u;
+                const double a[3] = { (double)sb->nodes.pos_x[tv[0]], (double)sb->nodes.pos_y[tv[0]], (double)sb->nodes.pos_z[tv[0]] };
+                const double b[3] = { (double)sb->nodes.pos_x[tv[1]], (double)sb->nodes.pos_y[tv[1]], (double)sb->nodes.pos_z[tv[1]] };
+                const double c[3] = { (double)sb->nodes.pos_x[tv[2]], (double)sb->nodes.pos_y[tv[2]], (double)sb->nodes.pos_z[tv[2]] };
+
+                double mn_x = a[0] < b[0] ? a[0] : b[0]; if (c[0] < mn_x) mn_x = c[0];
+                double mx_x = a[0] > b[0] ? a[0] : b[0]; if (c[0] > mx_x) mx_x = c[0];
+                if (pos[0] < mn_x - bound_pad || pos[0] > mx_x + bound_pad) continue;
+                double mn_y = a[1] < b[1] ? a[1] : b[1]; if (c[1] < mn_y) mn_y = c[1];
+                double mx_y = a[1] > b[1] ? a[1] : b[1]; if (c[1] > mx_y) mx_y = c[1];
+                if (pos[1] < mn_y - bound_pad || pos[1] > mx_y + bound_pad) continue;
+                double mn_z = a[2] < b[2] ? a[2] : b[2]; if (c[2] < mn_z) mn_z = c[2];
+                double mx_z = a[2] > b[2] ? a[2] : b[2]; if (c[2] > mx_z) mx_z = c[2];
+                if (pos[2] < mn_z - bound_pad || pos[2] > mx_z + bound_pad) continue;
+
+                const double ax_y[3] = { rot[1], rot[4], rot[7] };
+                const double seg_a[3] = {
+                    pos[0] - ax_y[0] * hh_outer,
+                    pos[1] - ax_y[1] * hh_outer,
+                    pos[2] - ax_y[2] * hh_outer
+                };
+                const double seg_b[3] = {
+                    pos[0] + ax_y[0] * hh_outer,
+                    pos[1] + ax_y[1] * hh_outer,
+                    pos[2] + ax_y[2] * hh_outer
+                };
+
+                double best_seg[3], best_cl[3], best_bary[3];
+                const double best_d2 = mp_segment_triangle_distance_sq(
+                    seg_a, seg_b, a, b, c, best_seg, best_cl, best_bary);
+
+                if (is_tet_vol) {
+                    const double e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+                    const double e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                    double out_n[3];
+                    mp_cross3(e2, e1, out_n); /* outward normal for inward-CW tet faces */
+                    const double ol = sqrt(mp_dot3(out_n, out_n));
+                    if (ol < 1.0e-12) continue;
+                    out_n[0] /= ol; out_n[1] /= ol; out_n[2] /= ol;
+                    const double from_tri[3] = {
+                        best_seg[0] - best_cl[0],
+                        best_seg[1] - best_cl[1],
+                        best_seg[2] - best_cl[2]
+                    };
+                    if (mp_dot3(from_tri, out_n) < -0.02 * radius_pad) {
+                        continue;
+                    }
+                }
+
+                if (akind == IVP_ANALYTIC_CAPSULE) {
+                    if (best_d2 >= rpad2) continue;
+                    const double dist = sqrt(best_d2);
+                    double n[3];
+                    if (dist > 1.0e-9) {
+                        n[0] = (best_cl[0] - best_seg[0]) / dist;
+                        n[1] = (best_cl[1] - best_seg[1]) / dist;
+                        n[2] = (best_cl[2] - best_seg[2]) / dist;
+                    } else {
+                        const double e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+                        const double e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+                        mp_cross3(e1, e2, n);
+                        const double nl = sqrt(mp_dot3(n, n));
+                        if (nl > 1.0e-12) { n[0] /= nl; n[1] /= nl; n[2] /= nl; }
+                        else { n[0] = 0.0; n[1] = 1.0; n[2] = 0.0; }
+                    }
+                    const double pen = radius_pad - dist;
+                    const double contact[3] = {
+                        best_seg[0] + n[0] * r_outer,
+                        best_seg[1] + n[1] * r_outer,
+                        best_seg[2] + n[2] * r_outer
+                    };
+                    mp_resolve_tri_contact(env, sb, tv, best_bary, &cf, contact, n, pen);
+                    if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+                } else {
+                    double cl_os[3], n_os[3], surf_os[3], pen = 0.0;
+                    mp_ws_to_os(rot, pos, best_cl, cl_os);
+                    if (ivp_sq_analytic_point_contact_os(akind, r_outer, hh_outer, cr_outer,
+                                                         cl_os, thick, surf_os, n_os, &pen) &&
+                        pen > 0.0) {
+                        double n_ws[3], surf_ws[3];
+                        mp_mat3_mul_vec(rot, n_os, n_ws);
+                        mp_os_to_ws(rot, pos, surf_os, surf_ws);
+                        mp_resolve_tri_contact(env, sb, tv, best_bary, &cf, surf_ws, n_ws, pen);
+                        if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+                    }
+                }
             }
         }
         return;
@@ -1099,132 +1452,8 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
     double center_os[3];
     mp_ws_to_os(rot, pos, sb_center_ws, center_os);
 
-    mp_ledge_list_t ledges;
-    mp_collect_terminal_ledges(obj->surman, center_os, query_radius, &ledges);
-
-    const double thick = (double)sb->material.thickness + (double)obj->extra_radius;
-    for (uint32_t li = 0u; li < ledges.count; ++li) {
-        const ivp_compact_ledge_t *ledge = ledges.ledges[li];
-        mp_convex_plane_t planes[MP_BUS_MAX_LEDGE_FACES];
-        double lmin[3], lmax[3];
-        const uint32_t pcnt = mp_extract_ledge_planes(
-            ledge, planes, MP_BUS_MAX_LEDGE_FACES, lmin, lmax);
-        if (pcnt < 4u) continue;
-
-        for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
-            const double p_ws[3] = {
-                (double)sb->nodes.pos_x[i],
-                (double)sb->nodes.pos_y[i],
-                (double)sb->nodes.pos_z[i]
-            };
-            double p_os[3];
-            mp_ws_to_os(rot, pos, p_ws, p_os);
-
-            if (p_os[0] < lmin[0] - thick || p_os[0] > lmax[0] + thick ||
-                p_os[1] < lmin[1] - thick || p_os[1] > lmax[1] + thick ||
-                p_os[2] < lmin[2] - thick || p_os[2] > lmax[2] + thick) {
-                /* Optional Cyrus-Beck swept check if node moved far in OS */
-                const double p_prev_ws[3] = {
-                    (double)sb->nodes.sub_prev_x[i],
-                    (double)sb->nodes.sub_prev_y[i],
-                    (double)sb->nodes.sub_prev_z[i]
-                };
-                double p_prev_os[3];
-                mp_ws_to_os(prev_rot, prev_pos, p_prev_ws, p_prev_os);
-                const double d_os[3] = {
-                    p_os[0] - p_prev_os[0], p_os[1] - p_prev_os[1], p_os[2] - p_prev_os[2]
-                };
-                if (mp_dot3(d_os, d_os) <= thick * thick) continue;
-
-                double t_enter = 0.0, t_exit = 1.0;
-                int32_t enter_plane = -1;
-                bool clipped = false;
-                for (uint32_t k = 0u; k < pcnt; ++k) {
-                    const double num = (planes[k].d + thick) - mp_dot3(planes[k].n, p_prev_os);
-                    const double den = mp_dot3(planes[k].n, d_os);
-                    if (fabs(den) < 1.0e-12) {
-                        if (num < 0.0) { clipped = true; break; }
-                    } else {
-                        const double t = num / den;
-                        if (den < 0.0) {
-                            if (t > t_enter) { t_enter = t; enter_plane = (int32_t)k; }
-                        } else {
-                            if (t < t_exit) t_exit = t;
-                        }
-                        if (t_enter > t_exit) { clipped = true; break; }
-                    }
-                }
-                if (clipped || enter_plane < 0 || t_enter <= 0.0 || t_enter >= 1.0 || t_exit <= t_enter) {
-                    continue;
-                }
-                /* Tunneling through convex ledge detected: project onto entry plane */
-                const uint32_t ep = (uint32_t)enter_plane;
-                const double pen = (planes[ep].d + thick) - mp_dot3(planes[ep].n, p_os);
-                if (pen > 0.0) {
-                    double n_ws[3], surf_os[3], surf_ws[3];
-                    mp_mat3_mul_vec(rot, planes[ep].n, n_ws);
-                    for (int a = 0; a < 3; ++a) {
-                        surf_os[a] = p_os[a] + (pen - thick) * planes[ep].n[a];
-                    }
-                    mp_os_to_ws(rot, pos, surf_os, surf_ws);
-                    mp_resolve_node_contact(env, sb, i, &cf, surf_ws, n_ws, pen);
-                    if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
-                }
-                continue;
-            }
-
-            double n_os[3], surf_os[3], pen = 0.0;
-            if (mp_point_vs_convex_ledge(ledge, planes, pcnt, p_os, thick,
-                                         n_os, surf_os, &pen)) {
-                double n_ws[3], surf_ws[3];
-                mp_mat3_mul_vec(rot, n_os, n_ws);
-                mp_os_to_ws(rot, pos, surf_os, surf_ws);
-                mp_resolve_node_contact(env, sb, i, &cf, surf_ws, n_ws, pen);
-                if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
-            }
-        }
-
-        /* For 2D cloth shells, also test cloth triangle centroids & edge midpoints
-         * against the convex ledge so sharp rigid corners cannot poke between vertices. */
-        if (sb->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && sb->active_tri_count > 0u) {
-            /* 1/3 is written out: under /fp:strict MSVC does not fold an
-             * inexact division in a static initializer. */
-            static const double k_sample_bary[4][3] = {
-                { 0.3333333333333333, 0.3333333333333333, 0.3333333333333333 },
-                { 0.5,       0.5,       0.0       },
-                { 0.0,       0.5,       0.5       },
-                { 0.5,       0.0,       0.5       }
-            };
-            for (uint32_t ti = 0u; ti < sb->active_tri_count; ++ti) {
-                if (!sb->tri_alive[ti]) continue;
-                const uint32_t *tv = sb->tri_nodes + (size_t)ti * 3u;
-                for (int si = 0; si < 4; ++si) {
-                    const double *b = k_sample_bary[si];
-                    const double sp_ws[3] = {
-                        b[0] * (double)sb->nodes.pos_x[tv[0]] + b[1] * (double)sb->nodes.pos_x[tv[1]] + b[2] * (double)sb->nodes.pos_x[tv[2]],
-                        b[0] * (double)sb->nodes.pos_y[tv[0]] + b[1] * (double)sb->nodes.pos_y[tv[1]] + b[2] * (double)sb->nodes.pos_y[tv[2]],
-                        b[0] * (double)sb->nodes.pos_z[tv[0]] + b[1] * (double)sb->nodes.pos_z[tv[1]] + b[2] * (double)sb->nodes.pos_z[tv[2]]
-                    };
-                    double sp_os[3];
-                    mp_ws_to_os(rot, pos, sp_ws, sp_os);
-                    if (sp_os[0] < lmin[0] - thick || sp_os[0] > lmax[0] + thick ||
-                        sp_os[1] < lmin[1] - thick || sp_os[1] > lmax[1] + thick ||
-                        sp_os[2] < lmin[2] - thick || sp_os[2] > lmax[2] + thick) {
-                        continue;
-                    }
-                    double n_os[3], surf_os[3], pen = 0.0;
-                    if (mp_point_vs_convex_ledge(ledge, planes, pcnt, sp_os, thick,
-                                                 n_os, surf_os, &pen)) {
-                        double n_ws[3], surf_ws[3];
-                        mp_mat3_mul_vec(rot, n_os, n_ws);
-                        mp_os_to_ws(rot, pos, surf_os, surf_ws);
-                        mp_resolve_tri_contact(env, sb, tv, b, &cf, surf_ws, n_ws, pen);
-                        if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
-                    }
-                }
-            }
-        }
-    }
+    mp_ledge_contact_t contact = { env, sb, &cf, rot, pos };
+    mp_visit_terminal_ledges(obj->surman, center_os, query_radius, mp_collide_ledge, &contact);
 }
 
 /* ── Bidirectional rigid-soft anchor solver ─────────────────────────────── */
