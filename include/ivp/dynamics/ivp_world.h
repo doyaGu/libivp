@@ -680,9 +680,10 @@ typedef struct ivp_terrain_desc {
  * tile (tx, ty, tz). Returns a newly created or retained immutable tile asset
  * (ownership of 1 ref is consumed by the update call — caller does not release
  * it after returning it), or NULL if the tile is now empty.
- * The world must remain alive. Creating bodies is allowed. Restoring the
- * world or editing, moving or destroying the terrain being built returns
- * IVP_ERR_INVALID_STATE until the callback returns. */
+ * The world must remain alive. Creating bodies and editing unrelated bodies
+ * is allowed. Stepping or restoring this world, or modifying or destroying
+ * any terrain being built (including through its backing body), returns
+ * IVP_ERR_INVALID_STATE until the corresponding callback returns. */
 typedef ivp_terrain_tile_asset_t *(*ivp_terrain_tile_builder_fn)(
     uint32_t tx,
     uint32_t ty,

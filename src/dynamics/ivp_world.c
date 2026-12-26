@@ -1121,6 +1121,9 @@ static ivp_result_t world_step_result(const ivp_world_t *world, size_t failures_
 ivp_result_t ivp_world_step_psi(ivp_world_t *world)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+#if IVP_ENABLE_TERRAIN
+    if (world->tile_build) return IVP_ERR_INVALID_STATE;
+#endif
     const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
@@ -1133,6 +1136,9 @@ ivp_result_t ivp_world_step_psi(ivp_world_t *world)
 ivp_result_t ivp_world_step_dtime(ivp_world_t *world, ivp_real_t elapsed_time)
 {
     if (!world || !(elapsed_time >= IVP_REAL(0.0))) return IVP_ERR_INVALID_ARG;
+#if IVP_ENABLE_TERRAIN
+    if (world->tile_build) return IVP_ERR_INVALID_STATE;
+#endif
     const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
@@ -1634,12 +1640,28 @@ ivp_result_t ivp_world_body_get_velocity(const ivp_world_t *world,
     return IVP_OK;
 }
 
+/* The builder may edit other bodies, even in a nested update. Keep every
+ * active terrain fixed until its saved pose and old contacts have been used. */
+static inline bool world_body_in_tile_build(const ivp_world_t *world, ivp_body_h_t body)
+{
+#if IVP_ENABLE_TERRAIN
+    for (const world_tile_build_t *b = world->tile_build; b; b = b->parent) {
+        if (ivp_body_h_eq(b->terrain->body, body)) return true;
+    }
+#else
+    (void)world;
+    (void)body;
+#endif
+    return false;
+}
+
 ivp_result_t ivp_world_body_set_velocity(ivp_world_t *world,
                                          ivp_body_h_t body,
                                          const ivp_vec3r_t *linear_ws,
                                          const ivp_vec3f_t *angular_cs)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1661,6 +1683,7 @@ ivp_result_t ivp_world_body_add_velocity(ivp_world_t *world,
                                          const ivp_vec3r_t *delta_linear_ws)
 {
     if (!world || !delta_linear_ws) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1677,6 +1700,7 @@ ivp_result_t ivp_world_body_add_rot_velocity(ivp_world_t *world,
                                              const ivp_vec3r_t *delta_angular_cs)
 {
     if (!world || !delta_angular_cs) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1694,6 +1718,7 @@ ivp_result_t ivp_world_body_apply_impulse_ws(ivp_world_t *world,
                                              const ivp_vec3r_t *impulse_ws)
 {
     if (!world || !point_ws || !impulse_ws) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1712,6 +1737,7 @@ ivp_result_t ivp_world_body_apply_impulse_core(ivp_world_t *world,
                                                const ivp_vec3f_t *impulse_ws)
 {
     if (!world || !point_cs || !impulse_cs || !impulse_ws) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1730,6 +1756,7 @@ ivp_result_t ivp_world_body_apply_impulse_core_ws(ivp_world_t *world,
                                                   const ivp_vec3r_t *impulse_ws)
 {
     if (!world || !point_cs || !impulse_ws) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1755,20 +1782,13 @@ ivp_result_t ivp_world_body_beam(ivp_world_t *world,
                                  bool optimize_repeated)
 {
     if (!world || !pos_ws || !quat_ws) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
     }
-#if IVP_ENABLE_TERRAIN
-    for (const world_tile_build_t *b = world->tile_build; b; b = b->parent) {
-        if (b->terrain->body.slot == body.slot) {
-            ivp_world_arena_tls_leave(scope);
-            return IVP_ERR_INVALID_STATE;
-        }
-    }
-#endif
     ivp_object_beam_to_new_position(bs->obj, quat_ws, pos_ws, optimize_repeated);
     ivp_world_arena_tls_leave(scope);
     return IVP_OK;
@@ -1779,6 +1799,7 @@ ivp_result_t ivp_world_body_set_pinned(ivp_world_t *world,
                                        bool pinned)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1795,6 +1816,7 @@ ivp_result_t ivp_world_body_set_unmovable(ivp_world_t *world,
                                           bool unmovable)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
     world_body_slot_t *bs = world_get_body_slot(ws, body);
@@ -1818,6 +1840,7 @@ ivp_result_t ivp_world_body_set_collision_enabled(ivp_world_t *world,
                                                   bool enable)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1834,6 +1857,7 @@ ivp_result_t ivp_world_body_set_collision_group(ivp_world_t *world,
                                                 int group)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1850,6 +1874,7 @@ ivp_result_t ivp_world_body_set_layer_mask(ivp_world_t *world,
                                            uint32_t mask)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -1866,6 +1891,7 @@ ivp_result_t ivp_world_body_set_listen_collisions(ivp_world_t *world,
                                                   bool enable)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) return IVP_NOT_FOUND;
     bs->listen_collisions = enable ? 1u : 0u;
@@ -1883,6 +1909,7 @@ bool ivp_world_body_get_listen_collisions(const ivp_world_t *world,
 ivp_result_t ivp_world_body_wake(ivp_world_t *world, ivp_body_h_t body)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
     world_body_slot_t *bs = world_get_body_slot(ws, body);
@@ -1901,6 +1928,7 @@ ivp_result_t ivp_world_body_wake(ivp_world_t *world, ivp_body_h_t body)
 ivp_result_t ivp_world_body_ensure_in_simulation(ivp_world_t *world, ivp_body_h_t body)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_body_in_tile_build(world, body)) return IVP_ERR_INVALID_STATE;
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
     if (!bs) {
@@ -2381,6 +2409,11 @@ ivp_liquid_h_t ivp_world_create_liquid(ivp_world_t *world,
 {
     if (!world || !desc) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return ivp_liquid_invalid();
+    }
+    /* A phantom liquid converts its backing body in place. */
+    if (world_body_in_tile_build(world, desc->phantom_body)) {
+        ivp_result_set(result, IVP_ERR_INVALID_STATE);
         return ivp_liquid_invalid();
     }
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);

@@ -480,7 +480,8 @@ typedef struct grow_builder_ctx {
     ivp_shape_t *box;
     ivp_body_h_t added;
     ivp_terrain_h_t terrain;
-    ivp_result_t nested_edit, nested_destroy;
+    ivp_result_t nested_edit, nested_destroy, unfreeze, velocity, beam, collision;
+    ivp_result_t phantom, step_psi, step_dtime, edit_added;
 } grow_builder_ctx_t;
 
 static ivp_terrain_tile_asset_t *grow_body_table_builder(
@@ -491,6 +492,20 @@ static ivp_terrain_tile_asset_t *grow_body_table_builder(
     ctx->nested_edit = ivp_world_terrain_set_tile(ctx->world, ctx->terrain, 0, 0, 0, NULL, NULL);
     ctx->nested_destroy = ivp_world_destroy_terrain(ctx->world, ctx->terrain);
     ctx->added = add_box(ctx->world, ctx->box, 3, 50, 0, 0, 1, true, 0.5);
+    ctx->edit_added = ivp_world_body_set_listen_collisions(ctx->world, ctx->added, true);
+    const ivp_body_h_t body = ivp_world_terrain_get_body(ctx->world, ctx->terrain);
+    const ivp_vec3r_t v = ivp_vec3r(5, 0, 0);
+    const ivp_quatr_t q = ivp_quatr_make(0, 0, 0, 1);
+    ctx->unfreeze = ivp_world_body_set_unmovable(ctx->world, body, false);
+    ctx->velocity = ivp_world_body_set_velocity(ctx->world, body, &v, NULL);
+    ctx->beam = ivp_world_body_beam(ctx->world, body, &v, &q, false);
+    ctx->collision = ivp_world_body_set_collision_enabled(ctx->world, body, false);
+    ivp_liquid_desc_t liquid;
+    ivp_liquid_desc_init(&liquid, 0, 1);
+    liquid.phantom_body = body;
+    (void)ivp_world_create_liquid(ctx->world, &liquid, &ctx->phantom);
+    ctx->step_psi = ivp_world_step_psi(ctx->world);
+    ctx->step_dtime = ivp_world_step_dtime(ctx->world, IVP_REAL(0.02));
     return make_flat_voxel_tile(2, 2, 2, 1, 1, lo, false);
 }
 
@@ -513,6 +528,9 @@ IVP_TEST(terrain_builder_can_grow_body_table)
     d.tile_size[0] = d.tile_size[1] = d.tile_size[2] = 2;
     ivp_terrain_h_t th = ivp_world_create_terrain(w, &d, NULL);
     IVP_ASSERT_FALSE(ivp_world_body_is_awake(w, sleeper));
+    const ivp_body_h_t body = ivp_world_terrain_get_body(w, th);
+    ivp_world_body_state_t before, after;
+    IVP_ASSERT_EQ(ivp_world_body_get_state(w, body, &before), IVP_OK);
     grow_builder_ctx_t ctx = { .world = w, .box = box, .terrain = th };
     const ivp_vec3r_t lo = ivp_vec3r(0, 0, 0), hi = ivp_vec3r(2, 2, 2);
     ivp_terrain_update_stats_t stats;
@@ -520,8 +538,25 @@ IVP_TEST(terrain_builder_can_grow_body_table)
                                                   &ctx, &stats), IVP_OK);
     IVP_ASSERT_EQ(ctx.nested_edit, IVP_ERR_INVALID_STATE);
     IVP_ASSERT_EQ(ctx.nested_destroy, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_EQ(ctx.unfreeze, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_EQ(ctx.velocity, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_EQ(ctx.beam, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_EQ(ctx.collision, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_EQ(ctx.phantom, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_FALSE(ivp_world_body_is_phantom(w, body));
+    IVP_ASSERT_EQ(ctx.step_psi, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_EQ(ctx.step_dtime, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_EQ(ivp_world_psi_count(w), 0u);
+    IVP_ASSERT_EQ(ivp_world_body_get_state(w, body, &after), IVP_OK);
+    IVP_ASSERT_TRUE(after.unmovable);
+    for (int k = 0; k < 3; ++k) {
+        IVP_ASSERT_EQ(after.position.k[k], before.position.k[k]);
+        IVP_ASSERT_EQ(after.linear_velocity.k[k], before.linear_velocity.k[k]);
+    }
+    IVP_ASSERT_EQ(ctx.edit_added, IVP_OK);
     IVP_ASSERT_TRUE(ivp_body_h_is_valid(ctx.added));
     IVP_ASSERT_EQ(stats.woken_bodies, 1u);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
     ivp_world_destroy(w);
     ivp_shape_release(box);
 }
