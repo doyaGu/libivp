@@ -941,7 +941,7 @@ static bool kcc_try_step_up(const ivp_environment_t *env,
     const double sin_max_slope = sin2_max > 0.0 ? sqrt(sin2_max) : 0.0;
     const double lip_fwd = n->skin_width + n->radius * (1.0 - sin_max_slope) + 0.02;
     double actual_fwd = fwd_d < hlen ? fwd_d : hlen;
-    ivp_shapecast_hit_t settle_hit;
+    ivp_shapecast_hit_t settle_hit = {0};
     double actual_climb = 0.0;
     bool settled = false;
 
