@@ -120,7 +120,8 @@ typedef enum ivp_mrc_type {
     IVP_MRC_ENDLESS_LOOP       = 2,
     IVP_MRC_BACKSIDE           = 3,
     IVP_MRC_ALREADY_CALCULATED = 4,
-    IVP_MRC_ILLEGAL            = 5
+    IVP_MRC_ILLEGAL            = 5,
+    IVP_MRC_ANALYTIC_INTRUSION = 6  /* analytic core overlap, no face to pierce */
 } ivp_mrc_type_t;
 
 typedef enum ivp_mindist_event_hint {

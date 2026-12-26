@@ -30,7 +30,7 @@ Feature modules: 71 of 96 headers are used by at least one example; the 25 other
 
 | header | used/names | examples |
 |---|---|---|
-| `ivp_collision_core.h` | 0/144 | - (the core data of the collision detection) |
+| `ivp_collision_core.h` | 0/145 | - (the core data of the collision detection) |
 | `ivp_collision_filter.h` | 10/21 | `collision_filter`, `compound` |
 | `ivp_collision_tolerance.h` | 2/5 | `sensors` |
 | `ivp_compact_ledge_solver.h` | 0/5 | - (ledge against ledge queries behind the mindists) |

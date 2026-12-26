@@ -16,6 +16,8 @@
 #include <ivp/builder/ivp_build_ledge_soup.h>
 #include <ivp/builder/ivp_build_surface.h>
 #include <ivp/collision/ivp_spatial_query.h>
+#include <ivp/diagnostics/ivp_statistic_manager.h>
+#include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_world.h>
 #include <ivp/geometry/ivp_edge_weld.h>
 #include <ivp/serialize/ivp_serialize.h>
@@ -1833,9 +1835,126 @@ IVP_TEST(ivpasset_serialization_parity_and_corruption)
     ivp_shape_release(ball_a);
 }
 
+IVP_TEST(analytic_core_intrusion_follows_signed_distance)
+{
+    /* Probe both sides of the unrounded cylinder, including a penetration
+     * smaller than 0.1 mm. The rounded surface overlaps in every case. */
+    for (int scale = 1; scale <= 4; scale *= 4) {
+        ivp_shape_t *cylinder = ivp_shape_create_cylinder(IVP_REAL(0.25) * scale,
+            IVP_REAL(0.25) * scale, IVP_REAL(0.0625) * scale, NULL);
+        ivp_compact_surface_t *wall = ivp_build_box_surface(NULL, 2, 2, 0.5f);
+        IVP_ASSERT_NOT_NULL(cylinder);
+        IVP_ASSERT_NOT_NULL(wall);
+        for (int side = -1; side <= 1; side += 2) {
+            ivp_environment_config_t cfg;
+            ivp_environment_config_init(&cfg);
+            ivp_environment_t *env = ivp_environment_create(&cfg);
+            ivp_surman_polygon_t sm;
+            ivp_surman_polygon_init(&sm, wall);
+            ivp_object_template_t t;
+            ivp_object_template_init(&t);
+            t.type = IVP_OBJECT_POLYGON;
+            t.physical_unmoveable = true;
+            t.start_in_simulation = false;
+            t.position.k[2] = IVP_REAL(0.5) + scale * (IVP_REAL(0.1875) + side * IVP_REAL(0.00005));
+            IVP_ASSERT_NOT_NULL(ivp_environment_create_object(env, &t, &sm.base));
+            ivp_object_template_init(&t);
+            t.type = IVP_OBJECT_POLYGON;
+            t.extra_radius = ivp_shape_convex_radius(cylinder);
+            ivp_object_t *obj = ivp_environment_create_object(env, &t, ivp_shape_surman(cylinder));
+            IVP_ASSERT_NOT_NULL(obj);
+            IVP_ASSERT_EQ(obj->invalid_synapses != NULL, side < 0);
+            ivp_environment_destroy(env);
+        }
+        ivp_compact_surface_free(NULL, wall);
+        ivp_shape_release(cylinder);
+    }
+}
+
+IVP_TEST(analytic_wedged_slot_no_zeno_storm)
+{
+    /* Wedge a 0.52m-diameter analytic Cylinder and Capsule into a 0.35m slot
+     * between two static walls:
+     *  - Cylinder's inner core penetrates -> mms_recalc_analytic reports
+     *    intrusion (moves to invalid_mindists + PSI rescue push, 0 Zeno storm).
+     *  - Capsule's outer radius pinches both walls while spine stays outside ->
+     *    anomaly max_collisions_per_psi cleanly bounds impacts per PSI. */
+    ivp_result_t res = IVP_OK;
+    ivp_shape_t *cyl = ivp_shape_create_cylinder(IVP_REAL(0.26), IVP_REAL(0.30), IVP_REAL(0.045), &res);
+    IVP_ASSERT_EQ(res, IVP_OK);
+    ivp_shape_t *cap = ivp_shape_create_capsule(IVP_REAL(0.26), IVP_REAL(0.30), &res);
+    IVP_ASSERT_EQ(res, IVP_OK);
+    ivp_compact_surface_t *wall_surf = ivp_build_box_surface(NULL, 1.0f, 1.0f, 0.5f);
+    IVP_ASSERT_TRUE(wall_surf != NULL);
+
+    for (int kind = 0; kind < 2; ++kind) {
+        ivp_environment_config_t ecfg;
+        ivp_environment_config_init(&ecfg);
+        ecfg.delta_psi_time = IVP_REAL(1.0) / IVP_REAL(60.0);
+        ivp_vec3r_set(&ecfg.gravity, IVP_REAL(-9.81), IVP_REAL(0.0), IVP_REAL(0.0));
+        ecfg.anomaly_config.max_collisions_per_psi = 256;
+        ivp_environment_t *env = ivp_environment_create(&ecfg);
+        IVP_ASSERT_TRUE(env != NULL);
+
+        ivp_surman_polygon_t sm0, sm1;
+        ivp_surman_polygon_init(&sm0, wall_surf);
+        ivp_surman_polygon_init(&sm1, wall_surf);
+        ivp_object_template_t wt;
+        ivp_object_template_init(&wt);
+        wt.type = IVP_OBJECT_POLYGON;
+        wt.mass = IVP_REAL(1e6);
+        wt.physical_unmoveable = true;
+        wt.start_in_simulation = false;
+        ivp_vec3r_set(&wt.position, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(-0.675));
+        IVP_ASSERT_TRUE(ivp_environment_create_object(env, &wt, &sm0.base) != NULL);
+        ivp_vec3r_set(&wt.position, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.675));
+        IVP_ASSERT_TRUE(ivp_environment_create_object(env, &wt, &sm1.base) != NULL);
+
+        ivp_shape_t *sh = (kind == 0) ? cyl : cap;
+        ivp_object_template_t pt;
+        ivp_object_template_init(&pt);
+        pt.type = IVP_OBJECT_POLYGON;
+        pt.mass = IVP_REAL(2.0);
+        pt.extra_radius = ivp_shape_convex_radius(sh);
+        pt.material.friction = IVP_REAL(0.5);
+        pt.material.elasticity = IVP_REAL(0.3);
+        ivp_vec3r_set(&pt.position, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        pt.orientation = ivp_quatr_make(IVP_REAL(0.0), IVP_REAL(0.0),
+                                        IVP_REAL(0.7071067811865475),
+                                        IVP_REAL(0.7071067811865475));
+        ivp_object_t *obj = ivp_environment_create_object(env, &pt, ivp_shape_surman(sh));
+        IVP_ASSERT_TRUE(obj != NULL);
+        ivp_vec3r_t v0 = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.5));
+        ivp_object_async_add_speed_ws(obj, &v0);
+
+        if (kind == 0) {
+            /* Cylinder inner core penetrates both walls -> moved to invalid_mindists */
+            IVP_ASSERT_TRUE(obj->invalid_synapses != NULL);
+        }
+
+        ivp_statistic_manager_t *sm = ivp_environment_get_statistic_manager(env);
+        for (int step = 0; step < 15; ++step) {
+            ivp_statistic_manager_clear(sm);
+            ivp_environment_simulate_dtime(env, IVP_REAL(1.0) / IVP_REAL(60.0));
+            IVP_ASSERT_TRUE(sm->impact_counter <= 600);
+        }
+
+        ivp_vec3r_t pos;
+        ivp_object_get_position(obj, &pos);
+        IVP_ASSERT_TRUE(isfinite((double)pos.k[0]) && isfinite((double)pos.k[1]) && isfinite((double)pos.k[2]));
+        ivp_environment_destroy(env);
+    }
+
+    ivp_compact_surface_free(NULL, wall_surf);
+    ivp_shape_release(cap);
+    ivp_shape_release(cyl);
+}
+
 int main(void)
 {
     IVP_REGISTER(analytic_capsule_cylinder_and_rounding);
+    IVP_REGISTER(analytic_core_intrusion_follows_signed_distance);
+    IVP_REGISTER(analytic_wedged_slot_no_zeno_storm);
     IVP_REGISTER(internal_edge_voronoi_welding);
     IVP_REGISTER(edge_weld_cliff_step_and_concave_classification);
     IVP_REGISTER(pairwise_gjk_epa_and_shapecast);

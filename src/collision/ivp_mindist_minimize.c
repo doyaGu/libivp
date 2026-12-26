@@ -1611,6 +1611,7 @@ static ivp_mrc_type_t mms_recalc_analytic(mms_t *m)
         syn1->l_obj, syn1->edge, &c1->m_world_f_object,
         &signed_dist, p0_ws, p1_ws, n_1to0_ws);
 
+    ivp_mrc_type_t ret = ok ? IVP_MRC_OK : IVP_MRC_ILLEGAL;
     if (ok) {
         md->len_numerator = (float)signed_dist;
         lvf_set3(&md->contact_plane,
@@ -1646,11 +1647,18 @@ static ivp_mrc_type_t mms_recalc_analytic(mms_t *m)
                 if (e1_new) ivp_md_synapse_update(syn1, e1_new, IVP_ST_TRIANGLE);
             }
         }
+
+        /* The signed GJK/EPA distance includes both Minkowski margins.
+         * As in p_minimize_BF, test the core distance against zero. An
+         * analytic primitive has no backside triangle for the face walk. */
+        if (signed_dist + (double)md->sum_extra_radius < 0.0) {
+            ret = IVP_MRC_ANALYTIC_INTRUSION;
+        }
     }
 
     ivp_cache_obj_remove_reference(c0);
     ivp_cache_obj_remove_reference(c1);
-    return ok ? IVP_MRC_OK : IVP_MRC_ILLEGAL;
+    return ret;
 }
 
 static ivp_mrc_type_t mms_recalc_mindist_sub(mms_t *m)
@@ -1703,7 +1711,7 @@ ivp_mrc_type_t ivp_mindist_recalc_invalid_mindist(ivp_mindist_t *md)
     if (res == IVP_MRC_BACKSIDE) {
         mms_pierce_mindist(&mms);
     }
-    if (res == IVP_MRC_BACKSIDE || res == IVP_MRC_ENDLESS_LOOP) {
+    if (res == IVP_MRC_BACKSIDE || res == IVP_MRC_ENDLESS_LOOP || res == IVP_MRC_ANALYTIC_INTRUSION) {
         if (md->mindist_function == IVP_MF_PHANTOM || md->mindist_status == IVP_MD_HULL_RECURSIVE) return res;
         ivp_mindist_mindist_rescue_push(md);
         return res;
@@ -1738,9 +1746,9 @@ ivp_mrc_type_t ivp_mindist_recalc_mindist(ivp_mindist_t *md)
             mms_pierce_mindist(&mms);
             if (++pierce_counter < IVP_MAX_PIERCINGS) continue;
         }
-        if (res == IVP_MRC_BACKSIDE || res == IVP_MRC_ENDLESS_LOOP) {
+        if (res == IVP_MRC_BACKSIDE || res == IVP_MRC_ENDLESS_LOOP || res == IVP_MRC_ANALYTIC_INTRUSION) {
             if (md->mindist_function == IVP_MF_PHANTOM || md->mindist_status == IVP_MD_HULL_RECURSIVE) return res;
-            IVP_IF(1) {   /* ivp_mindist_minimize.cxx:277 */
+            IVP_IF(res != IVP_MRC_ANALYTIC_INTRUSION) {   /* ivp_mindist_minimize.cxx:277 */
                 const char *name0 = ivp_mindist_get_synapse(md, 0)->l_obj->name;
                 if (!name0) name0 = "(null)";
                 const char *name1 = ivp_mindist_get_synapse(md, 1)->l_obj->name;
