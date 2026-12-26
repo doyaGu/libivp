@@ -63,17 +63,24 @@ macOS arm64 CI 在同一台机器上分别运行 `tools/run_verification.py --su
 
 每个场景的两次运行都必须正常退出并写齐所需文件。比较器检查从第 0 帧到指定
 步数的连续记录、有限的运动数据，以及两端的场景编号、步长和逐帧对象身份。
+对象的 `id` 必须是整数，`type` 必须是字符串。位置和速度必须恰有 `x,y,z`，
+四元数必须恰有 `x,y,z,w`。JSON 键不得重复。逐位比较区分运动分量的正零与
+负零，包括 runner 用 `%g` 输出的 `-0`。发现轨迹分叉后仍校验后续帧的结构。
+任何字段中出现非法 JSON 常量 `NaN`、`Infinity` 或 `-Infinity` 都会使检查失败，
+包括不参与轨迹比较的 `energy` 字段。
 缺帧、损坏的 JSONL 和非零退出码都直接失败，即使两端以相同方式失败。
 
 清单只登记有效轨迹的差异。轨迹分叉时，报告保留随轨迹变化的 stdout 文本差异。
 Release 的 stderr 和 Debug 的断言序列始终独立检查。断言按出现顺序逐条比较，
-保留重复次数。即使场景在清单中，诊断不一致仍会报 `UNEXPECTED_DIAGNOSTIC`
-并使检查失败。
+保留重复次数。文件齐全、退出码正常且 JSONL 有效时，诊断不一致会报
+`UNEXPECTED_DIAGNOSTIC` 并使检查失败，即使场景在清单中。
 
 ### `grid_terrain` 的 Debug 断言基准
 
 标准运行中，另外 48 个场景直接与原版逐条对照。`grid_terrain` 在标准步长
 1/180 秒、480 步时使用[独立的断言基准](grid_terrain_debug_assertions.py)。
+除场景清单外，比较器还检查两端 JSONL 的全部 481 帧，每帧的 `scenario` 必须
+为 203，`dt` 必须等于双精度的 1/180。两端元数据同时出错也不能使用该基准。
 每次比较都分别检查 C++ runner 和当前构建域，两个 Qhull 后端共用以下序列。
 
 | 构建域 | C++ runner | libivp |
@@ -85,7 +92,9 @@ Release 的 stderr 和 Debug 的断言序列始终独立检查。断言按出现
 表中每一项表示同一行 `ASSERTION FAILURE: (intp(res) & 15) == 0`
 连续重复的次数。比较器逐条校验整行内容（含换行），再核对次数。源文件名和行号
 不参与比较。任一侧增加、遗漏或替换报告都失败，即使两端同时发生相同变化。
-成功时逐场景报告会显示例如 `asserts:BASELINE(cpp=20576,mainline=20659)`。
+即使 JSONL 无效，比较器仍会检查断言序列。两者同时出错时，报告保留
+`status:UNEXPECTED_JSON`，并用 `asserts:DIFF(...)` 显示断言差异。
+只有 JSONL 有效且断言匹配时才显示 `asserts:BASELINE(cpp=20576,mainline=20659)` 等成功标记。
 轨迹差异清单、退出码、帧完整性、文本和 Release stderr 仍各自检查。
 
 原版 `8edf734` 中，网格点数组紧跟在 81 个四字节单元之后，点地址模 16 为 4。
@@ -117,7 +126,7 @@ Release 的 stderr 和 Debug 的断言序列始终独立检查。断言按出现
 | `build_reference.sh [release\|debug\|fma]` | 构建原版库（CMake）和 runner，输出 `build/parity/ref_<flavor>/runner/legacy_runner` |
 | `run_scenarios.sh <ref\|lib> <binary> <out_dir> [dt steps]` | 运行全部场景，写出 `<scenario>.{jsonl,out,err,rc}` |
 | `compare.sh [--steps N] [--text] [--stderr] [--asserts [--assert-policy policy]] [--expect-differences file\|--allow-differences file] <ref_dir> <lib_dir>` | 逐场景比较；可要求差异集合等于或包含于清单 |
-| `cmp_jsonl.py <ref.jsonl> <lib.jsonl> [steps]` | 逐位比较两个 JSONL，给出第一个不同的帧 |
+| `cmp_jsonl.py <ref.jsonl> <lib.jsonl> [steps] [--grid-debug]` | 逐位比较两个 JSONL，给出第一个不同的帧。可选标志校验标准网格场景的编号与步长 |
 | `build_override_runner.sh <release\|debug> <out_dir> <file.cxx>...` | 用插桩后的原版源文件替换库中的同名对象，链接新的 runner |
 
 两种场景程序的运行方式：

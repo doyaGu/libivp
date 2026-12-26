@@ -132,8 +132,13 @@ while read -r s _dt _n; do
       artifacts_ok=0; line="$line missing:lib.$suffix";
     }
   done
-  r=$(python3 "$(dirname "$0")/cmp_jsonl.py" "$REF/$s.jsonl" "$LIB/$s.jsonl" \
-       "${STEPS:-$_n}" 2>&1) || json_status=$?
+  json_args=("$REF/$s.jsonl" "$LIB/$s.jsonl" "${STEPS:-$_n}")
+  grid_debug=0
+  if [ "$s" = grid_terrain ] && [ -n "$ASSERT_POLICY" ]; then
+    grid_debug=1
+    json_args+=(--grid-debug)
+  fi
+  r=$(python3 -B "$PARITY_REPO/tools/parity/cmp_jsonl.py" "${json_args[@]}" 2>&1) || json_status=$?
   # Never interpret a failed comparator or a truncated trace as motion drift.
   if [ "$json_status" = 1 ] && [[ "$r" != DIFF\ * ]]; then json_status=2; fi
   if [ "$json_status" != 0 ]; then content_ok=0; fi
@@ -158,15 +163,18 @@ while read -r s _dt _n; do
   fi
   expected=0
   grep -Fqx "$s" "$EXPECTED" && expected=1
-  if [ "$s" = grid_terrain ] && [ -n "$ASSERT_POLICY" ]; then
+  if [ "$grid_debug" = 1 ]; then
     # A diagnostic baseline never authorizes a new trajectory difference.
     [ "$ASSERT_POLICY" = reference ] || [ "$expected" = 1 ] ||
       parity_die "grid_terrain must be registered for $ASSERT_POLICY"
-    if result=$(python3 "$PARITY_REPO/tools/parity/grid_terrain_debug_assertions.py" \
+    # Always check stderr, but only credit a baseline for a valid trace.
+    if ! result=$(python3 "$PARITY_REPO/tools/parity/grid_terrain_debug_assertions.py" \
                   "$ASSERT_POLICY" "$_dt" "$_n" "$REF/$s.err" "$LIB/$s.err" 2>&1); then
-      line="$line asserts:$result"
-    else
       content_ok=0; diagnostics_ok=0; line="$line asserts:DIFF($result)"
+    elif [ "$json_status" -gt 1 ]; then
+      line="$line asserts:INVALID_JSON"
+    else
+      line="$line asserts:$result"
     fi
   elif [ $ASSERTS = 1 ]; then
     grep '^ASSERTION FAILURE: ' "$REF/$s.err" > "$TMP/r" 2>/dev/null; grep '^ASSERTION FAILURE: ' "$LIB/$s.err" > "$TMP/l" 2>/dev/null

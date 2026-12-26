@@ -8,6 +8,8 @@ the same assertion, so each complete sequence fits in a single run.
 import sys
 
 
+SCENARIO = 203
+DT = 1.0 / 180.0
 REPORT = b"ASSERTION FAILURE: (intp(res) & 15) == 0\n"
 COUNTS = {"reference": 20576, "mainline": 20659, "locality": 20695}
 
@@ -26,7 +28,7 @@ def check(path, side, expected):
 
 
 def main(policy, dt, steps, reference, candidate):
-    if float(dt) != 1.0 / 180.0 or int(steps) != 480:
+    if float(dt) != DT or int(steps) != 480:
         raise ValueError("grid_terrain baseline requires 480 steps at 1/180 s")
     # Pin the C++ side too, even if both runners drift identically.
     check(reference, "cpp", COUNTS["reference"])

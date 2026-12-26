@@ -14,10 +14,10 @@ COMPARE = REPO / "tools" / "parity" / "compare.sh"
 SCENARIO = "freefall"
 
 
-def frame(x, step=0):
+def frame(x, step, scenario, dt):
     zero = {"x": 0.0, "y": 0.0, "z": 0.0}
     return {
-        "step": step, "scenario": 1, "dt": 0.01, "time": step * 0.01,
+        "step": step, "scenario": scenario, "dt": dt, "time": step * dt,
         "objects": [{
             "id": 0, "type": "ball",
             "pos": {"x": x, "y": 0.0, "z": 0.0},
@@ -44,9 +44,11 @@ class ParityCompareTest(unittest.TestCase):
 
     @staticmethod
     def write_run(directory, x, return_code, scenario=SCENARIO):
-        steps = next(int(row.split()[2]) for row in (REPO / "tools/scenarios.txt").read_text().splitlines()
-                     if row.split()[:1] == [scenario])
-        payload = "".join(json.dumps(frame(x, i)) + "\n" for i in range(steps + 1))
+        scenario_id = {"freefall": 0, "grid_terrain": 203, "fast_impacts": 206}[scenario]
+        _, dt, steps = next(row.split() for row in (REPO / "tools/scenarios.txt").read_text().splitlines()
+                            if row.split()[:1] == [scenario])
+        payload = "".join(json.dumps(frame(x, i, scenario_id, float(dt))) + "\n"
+                          for i in range(int(steps) + 1))
         (directory / f"{scenario}.jsonl").write_text(payload)
         (directory / f"{scenario}.out").write_text(payload)
         (directory / f"{scenario}.err").write_text("")
@@ -136,6 +138,21 @@ class ParityCompareTest(unittest.TestCase):
                         self.assertIn("status:UNEXPECTED_DIAGNOSTIC", result.stdout)
                     path.write_bytes(saved)
 
+    def test_grid_baseline_requires_actual_standard_frames(self):
+        for field, value in (("scenario", 1), ("dt", 0.01)):
+            with self.subTest(field=field):
+                for directory, count, x in ((self.reference, 20576, 0.0), (self.candidate, 20659, 1.0)):
+                    path = self.grid_run(directory, count, x).with_suffix(".jsonl")
+                    rows = path.read_text().splitlines()
+                    last = json.loads(rows[-1])
+                    last[field] = value
+                    rows[-1] = json.dumps(last)
+                    path.write_text("\n".join(rows) + "\n")
+                result = self.grid_compare("mainline")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("status:UNEXPECTED_JSON", result.stdout)
+                self.assertNotIn("asserts:BASELINE", result.stdout)
+
     def test_grid_matching_drift_and_wrong_policy_fail(self):
         self.grid_run(self.reference, 20659)
         self.grid_run(self.candidate, 20659)
@@ -149,6 +166,18 @@ class ParityCompareTest(unittest.TestCase):
         result = self.compare("--asserts", "--expect-differences",
                               str(self.expectation_file("grid_terrain")), scenario="grid_terrain")
         self.assertIn("status:UNEXPECTED_DIAGNOSTIC", result.stdout)
+
+    def test_invalid_grid_json_does_not_hide_assertion_drift(self):
+        for side in ("cpp", "mainline"):
+            with self.subTest(side=side):
+                self.grid_run(self.reference, 20575 if side == "cpp" else 20576)
+                err = self.grid_run(self.candidate, 20658 if side == "mainline" else 20659, 1.0)
+                err.with_suffix(".jsonl").write_text("{bad}\n")
+                result = self.grid_compare("mainline")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("status:UNEXPECTED_JSON", result.stdout)
+                self.assertIn(f"asserts:DIFF({side} expected", result.stdout)
+                self.assertNotIn("asserts:BASELINE", result.stdout)
 
     def test_grid_baseline_cannot_replace_trajectory_or_artifact_checks(self):
         self.grid_run(self.reference, 20576)
@@ -207,6 +236,46 @@ class ParityCompareTest(unittest.TestCase):
                         "".join(rows).replace('"x": 1.0', '"x": NaN')):
             with self.subTest(size=len(invalid)):
                 path.write_text(invalid)
+                result = self.compare("--expect-differences", str(self.expectation_file()))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("status:UNEXPECTED_JSON", result.stdout)
+
+    def test_invalid_json_constants_outside_motion_fields_fail(self):
+        expected = str(self.expectation_file())
+        for options in ((), ("--expect-differences", expected), ("--allow-differences", expected)):
+            self.write_run(self.candidate, 1.0 if options else 0.0, 0)
+            path = self.candidate / f"{SCENARIO}.jsonl"
+            rows = path.read_text().splitlines(keepends=True)
+            last = json.loads(rows[-1])
+            for token in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(options=options, token=token):
+                    last["objects"][0]["energy"] = float(token)
+                    path.write_text("".join(rows[:-1]) + json.dumps(last) + "\n")
+                    result = self.compare(*options)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("status:UNEXPECTED_JSON", result.stdout)
+
+    def test_motion_preserves_the_sign_of_zero(self):
+        path = self.candidate / f"{SCENARIO}.jsonl"
+        payload = path.read_text()
+        for number in ("-0", "-0.0"):
+            with self.subTest(number=number):
+                path.write_text(payload.replace('"x": 0.0', f'"x": {number}', 1))
+                result = self.compare()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("first_diff=0", result.stdout)
+                self.assertIn("status:UNEXPECTED_DIFF", result.stdout)
+
+    def test_invalid_object_cannot_satisfy_an_expected_difference(self):
+        path = self.candidate / f"{SCENARIO}.jsonl"
+        self.write_run(self.candidate, 1.0, 0)
+        rows = path.read_text().splitlines(keepends=True)
+        # A valid divergence earlier in the trace must not mask a broken last frame.
+        for old, new in (('"id": 0', '"id": false'), ('"type": "ball"', '"type": 0'),
+                         ('"pos": {', '"pos": {"w": 1, '), ('"quat": {', '"quat": {"v": 1, '),
+                         ('"x": 1.0', '"x": 2, "x": 1.0')):
+            with self.subTest(new=new):
+                path.write_text("".join(rows[:-1]) + rows[-1].replace(old, new, 1))
                 result = self.compare("--expect-differences", str(self.expectation_file()))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("status:UNEXPECTED_JSON", result.stdout)
