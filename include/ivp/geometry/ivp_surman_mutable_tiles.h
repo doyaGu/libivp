@@ -10,7 +10,8 @@
  *   - Updating a dirty tile refits only the O(log_4 N) path to the QBVH root
  *     with zero heap allocation and minimal CoW page churn.
  *   - Per-tile QBVH + optional Voronoi internal edge welding (ivp_edge_weld_t)
- *     are queried automatically in O(1) per contact edge.
+ *     use O(1) lookup in the home cell and its neighbours. Outlying edges
+ *     use a point query on the tile QBVH (linear worst case for overlapping bounds).
  */
 #ifndef IVP_SURMAN_MUTABLE_TILES_H
 #define IVP_SURMAN_MUTABLE_TILES_H

@@ -352,6 +352,60 @@ IVP_TEST(terrain_seam_failure_preserves_both_tiles)
     ivp_terrain_tile_release(next);
 }
 
+static ivp_terrain_tile_asset_t *record_empty_tile(uint32_t x, uint32_t y, uint32_t z,
+                                                    const float lo[3], const float hi[3], void *ctx)
+{
+    (void)y; (void)z; (void)lo; (void)hi;
+    *(unsigned *)ctx |= 1u << x;
+    return NULL;
+}
+
+IVP_TEST(terrain_region_distinguishes_boundary_from_one_ulp_overlap)
+{
+    ivp_world_t *w = make_yup_world(16u);
+    ivp_terrain_desc_t d;
+    ivp_terrain_desc_init(&d);
+    d.tiles_x = 2;
+    d.tiles_y = d.tiles_z = 1;
+    d.tile_size[0] = d.tile_size[1] = d.tile_size[2] = 1;
+    ivp_terrain_h_t th = ivp_world_create_terrain(w, &d, NULL);
+    const ivp_vec3r_t lo = ivp_vec3r(IVP_REAL(0.99), IVP_REAL(0.1), IVP_REAL(0.1));
+    ivp_vec3r_t hi = ivp_vec3r(1, IVP_REAL(0.9), IVP_REAL(0.9));
+    unsigned visited = 0;
+    IVP_ASSERT_EQ(ivp_world_terrain_update_region(w, th, &lo, &hi, record_empty_tile,
+                                                  &visited, NULL), IVP_OK);
+    IVP_ASSERT_EQ(visited, 1u);
+    visited = 0;
+    hi.k[0] = (ivp_real_t)(sizeof(ivp_real_t) == sizeof(float)
+                          ? nextafterf(1.0f, 2.0f) : nextafter(1.0, 2.0));
+    IVP_ASSERT_EQ(ivp_world_terrain_update_region(w, th, &lo, &hi, record_empty_tile,
+                                                  &visited, NULL), IVP_OK);
+    IVP_ASSERT_EQ(visited, 3u);
+    ivp_world_destroy(w);
+}
+
+IVP_TEST(terrain_weld_finds_geometry_far_outside_owning_cell)
+{
+    ivp_surman_mutable_tiles_desc_t md;
+    ivp_surman_mutable_tiles_desc_init(&md);
+    md.tiles_x = 8;
+    md.tiles_y = md.tiles_z = 1;
+    md.tile_size[0] = md.tile_size[1] = md.tile_size[2] = 1;
+    ivp_surman_mutable_tiles_t sm;
+    IVP_ASSERT_EQ(ivp_surman_mutable_tiles_init(&sm, &md, NULL), IVP_OK);
+    const float origin[3] = {6, 0, 0};
+    ivp_terrain_tile_asset_t *tile = make_flat_voxel_tile(2, 2, 2, 1, 0.5, origin, true);
+    IVP_ASSERT_NOT_NULL(tile);
+    IVP_ASSERT_EQ(ivp_surman_mutable_tiles_set_tile(&sm, 0, 0, 0, tile), IVP_OK);
+    const ivp_compact_ledge_t *ledge = ivp_surface_get_single_convex(ivp_terrain_tile_surface(tile));
+    IVP_ASSERT_NOT_NULL(ledge);
+    const ivp_compact_edge_t *edge = ivp_tri_get_edge(ivp_ledge_get_first_triangle(ledge), 0);
+    IVP_ASSERT_NOT_NULL(ivp_terrain_tile_edge_weld(tile));
+    IVP_ASSERT_TRUE(ivp_surman_get_edge_weld_for_edge(&sm.base, edge) == ivp_terrain_tile_edge_weld(tile));
+    ivp_terrain_tile_release(tile);
+    ivp_surman_mutable_tiles_destroy(&sm);
+}
+
 IVP_TEST(rotated_region_excludes_bounding_box_corners)
 {
     ivp_world_t *w = make_yup_world(16u);
@@ -2593,6 +2647,8 @@ int main(void)
     IVP_REGISTER(m2_feature_toggle_sanity);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(terrain_seam_failure_preserves_both_tiles);
+    IVP_REGISTER(terrain_region_distinguishes_boundary_from_one_ulp_overlap);
+    IVP_REGISTER(terrain_weld_finds_geometry_far_outside_owning_cell);
     IVP_REGISTER(rotated_region_excludes_bounding_box_corners);
     IVP_REGISTER(sloped_heightfield_has_uniform_vertical_thickness);
     IVP_REGISTER(terrain_builder_can_grow_body_table);

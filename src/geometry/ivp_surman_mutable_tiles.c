@@ -612,6 +612,25 @@ static inline int mt_clamp_cell_coord(double v, uint32_t dim)
     return (int)fl;
 }
 
+typedef void (*mt_visit_id_fn)(void *, uint32_t);
+
+static void mt_visit_aabb(const ivp_surman_mutable_tiles_t *mt,
+                          const double bmin_os[3], const double bmax_os[3],
+                          mt_visit_id_fn visit, void *ctx);
+
+typedef struct mt_edge_query {
+    const ivp_surman_mutable_tiles_t *mt;
+    const ivp_compact_edge_t *edge;
+    uint32_t owner;
+} mt_edge_query_t;
+
+static void mt_find_edge_owner(void *opaque, uint32_t id)
+{
+    mt_edge_query_t *q = opaque;
+    /* Shared assets retain the previous lowest-index fallback order. */
+    if (id < q->owner && ivp_terrain_tile_owns_edge(q->mt->tiles[id], q->edge)) q->owner = id;
+}
+
 static const struct ivp_edge_weld *mt_get_edge_weld_for_edge(const ivp_surman_t *sm,
                                                              const ivp_compact_edge_t *edge)
 {
@@ -656,12 +675,11 @@ static const struct ivp_edge_weld *mt_get_edge_weld_for_edge(const ivp_surman_t 
                     }
                 }
             }
-        }
-    }
-    /* Safe fallback for out-of-cell geometry (e.g. tall sculpted heightfield peaks) */
-    for (uint32_t tid = 0u; tid < mt->tile_count; ++tid) {
-        if (ivp_terrain_tile_owns_edge(mt->tiles[tid], edge)) {
-            return mt_tile_weld_at(mt, tid);
+            /* Out-of-cell geometry is indexed by its actual bounds. */
+            const double p[3] = { (double)pt->k[0], (double)pt->k[1], (double)pt->k[2] };
+            mt_edge_query_t q = { mt, edge, UINT32_MAX };
+            mt_visit_aabb(mt, p, p, mt_find_edge_owner, &q);
+            if (q.owner != UINT32_MAX) return mt_tile_weld_at(mt, q.owner);
         }
     }
     return NULL;
@@ -1080,8 +1098,6 @@ bool ivp_surman_mutable_tiles_tile_dirty_bounds_os(const ivp_surman_mutable_tile
     return true;
 }
 
-typedef void (*mt_visit_id_fn)(void *, uint32_t);
-
 static void mt_visit_aabb(const ivp_surman_mutable_tiles_t *mt,
                           const double bmin_os[3], const double bmax_os[3],
                           mt_visit_id_fn visit, void *ctx)
@@ -1255,7 +1271,7 @@ bool ivp_surman_mutable_tiles_aabb_to_tile_range(const ivp_surman_mutable_tiles_
         double hi_d = floor((max_os[k] - dom_min) / tsize);
         if (max_os[k] > min_os[k] && hi_d > lo_d) {
             const double boundary = dom_min + hi_d * tsize;
-            if (fabs(max_os[k] - boundary) < 1.0e-7) {
+            if (max_os[k] <= boundary) {
                 hi_d -= 1.0;
             }
         }
