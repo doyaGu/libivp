@@ -6,6 +6,9 @@
 #include "softbody/ivp_soft_internal.h"
 #include "base/ivp_task_pool.h"
 #include "collision/ivp_ov_query.h"
+#if IVP_ENABLE_TERRAIN
+#include "collision/ivp_mindist_region_internal.h"
+#endif
 #include "dynamics/ivp_env_pipeline.h"
 #include "math/ivp_finite.h"
 
@@ -1954,6 +1957,45 @@ static uint64_t soft_fnv_float(uint64_t h, float v)
     memcpy(&bits, &v, sizeof(bits));
     return soft_fnv_bytes(h, &bits, sizeof(bits));
 }
+
+#if IVP_ENABLE_TERRAIN
+void ivp_soft_system_wake_region(ivp_environment_t *env,
+                                 const ivp_dirty_region_t *region)
+{
+    if (!env || !env->pl || !env->pl->soft_system || !region) return;
+    ivp_soft_system_t *sys = env->pl->soft_system;
+    for (uint32_t i = 0u; i < sys->body_cap; ++i) {
+        ivp_softbody_inst_t *sb = &sys->bodies[i];
+        if (!sb->alive || !sb->is_sleeping || sb->nodes.count == 0u) continue;
+        /* Apply the existing 0.1 terrain margin on the world axes of
+         * the softbody box, in addition to its own collision padding. */
+        const double pad = (double)sb->material.thickness + 0.05 + 0.1;
+        double bmin[3] = { DBL_MAX, DBL_MAX, DBL_MAX };
+        double bmax[3] = { -DBL_MAX, -DBL_MAX, -DBL_MAX };
+        for (uint32_t n = 0u; n < sb->nodes.count; ++n) {
+            const double x = (double)sb->nodes.pos_x[n];
+            const double y = (double)sb->nodes.pos_y[n];
+            const double z = (double)sb->nodes.pos_z[n];
+            if (x < bmin[0]) bmin[0] = x;
+            if (x > bmax[0]) bmax[0] = x;
+            if (y < bmin[1]) bmin[1] = y;
+            if (y > bmax[1]) bmax[1] = y;
+            if (z < bmin[2]) bmin[2] = z;
+            if (z > bmax[2]) bmax[2] = z;
+        }
+        for (int k = 0; k < 3; ++k) {
+            bmin[k] -= pad;
+            bmax[k] += pad;
+        }
+        for (size_t j = 0; j < region->count; ++j) {
+            if (!ivp_region_tile_overlaps_aabb(region->pose, &region->boxes[j], bmin, bmax)) continue;
+            sb->is_sleeping = false;
+            sb->calm_time = 0.0f;
+            break;
+        }
+    }
+}
+#endif
 
 bool ivp_soft_system_query_element_support(const ivp_environment_t *env,
                                            ivp_softbody_handle_t handle,

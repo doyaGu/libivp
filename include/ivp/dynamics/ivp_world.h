@@ -28,6 +28,10 @@
 #define IVP_ENABLE_SOFTBODY 1
 #endif
 
+#ifndef IVP_ENABLE_TERRAIN
+#define IVP_ENABLE_TERRAIN 1
+#endif
+
 #include <ivp/base/ivp_result.h>
 #include <ivp/base/ivp_time.h>
 #include <ivp/base/ivp_types.h>
@@ -39,6 +43,9 @@
 #include <ivp/geometry/ivp_compact_surface.h>
 #include <ivp/geometry/ivp_edge_weld.h>
 #include <ivp/geometry/ivp_surman.h>
+#if IVP_ENABLE_TERRAIN
+#include <ivp/geometry/ivp_surman_mutable_tiles.h>
+#endif
 #include <ivp/math/ivp_quat.h>
 #include <ivp/math/ivp_transform.h>
 #include <ivp/math/ivp_vec3.h>
@@ -77,6 +84,13 @@ typedef struct ivp_liquid_h {
     uint32_t slot;
     uint32_t gen;
 } ivp_liquid_h_t;
+
+#if IVP_ENABLE_TERRAIN
+typedef struct ivp_terrain_h {
+    uint32_t slot;
+    uint32_t gen;
+} ivp_terrain_h_t;
+#endif
 
 #if IVP_ENABLE_SOFTBODY
 typedef struct ivp_soft_h {
@@ -143,6 +157,26 @@ static inline bool ivp_liquid_h_eq(ivp_liquid_h_t a, ivp_liquid_h_t b)
 {
     return a.slot == b.slot && a.gen == b.gen;
 }
+
+#if IVP_ENABLE_TERRAIN
+static inline ivp_terrain_h_t ivp_terrain_invalid(void)
+{
+    ivp_terrain_h_t h;
+    h.slot = UINT32_MAX;
+    h.gen = 0u;
+    return h;
+}
+
+static inline bool ivp_terrain_h_is_valid(ivp_terrain_h_t h)
+{
+    return h.slot != UINT32_MAX && h.gen != 0u;
+}
+
+static inline bool ivp_terrain_h_eq(ivp_terrain_h_t a, ivp_terrain_h_t b)
+{
+    return a.slot == b.slot && a.gen == b.gen;
+}
+#endif
 
 #if IVP_ENABLE_SOFTBODY
 static inline ivp_soft_h_t ivp_soft_invalid(void)
@@ -589,6 +623,103 @@ ivp_result_t   ivp_world_liquid_remove_body(ivp_world_t *world,
                                             ivp_liquid_h_t liquid,
                                             ivp_body_h_t body);
 
+#if IVP_ENABLE_TERRAIN
+/* ── Mutable tiled terrain (voxel / heightfield, CoW snapshot compatible) ─ */
+
+typedef struct ivp_terrain_desc {
+    uint64_t       client_id;
+    uint32_t       tiles_x;
+    uint32_t       tiles_y;
+    uint32_t       tiles_z;
+    float          origin_os[3];
+    float          tile_size[3];
+    ivp_vec3r_t    position;
+    ivp_quatr_t    orientation;
+    ivp_material_t material;
+    int            collision_group;
+    uint32_t       layer_mask;
+    bool           listen_collisions;
+} ivp_terrain_desc_t;
+
+/* Builder callback invoked by ivp_world_terrain_update_region for each dirty
+ * tile (tx, ty, tz). Returns a newly created or retained immutable tile asset
+ * (ownership of 1 ref is consumed by the update call — caller does not release
+ * it after returning it), or NULL if the tile is now empty.
+ * The world must remain alive. Creating bodies is allowed. Restoring the
+ * world or editing, moving or destroying the terrain being built returns
+ * IVP_ERR_INVALID_STATE until the callback returns. */
+typedef ivp_terrain_tile_asset_t *(*ivp_terrain_tile_builder_fn)(
+    uint32_t tx,
+    uint32_t ty,
+    uint32_t tz,
+    const float tile_min_os[3],
+    const float tile_max_os[3],
+    void *user_ctx);
+
+typedef struct ivp_terrain_update_stats {
+    uint32_t tiles_updated;
+    uint32_t invalidated_contacts;
+    uint32_t invalidated_mindists;
+    uint32_t woken_bodies;
+} ivp_terrain_update_stats_t;
+
+typedef struct ivp_terrain_stats {
+    uint32_t                   tiles_x;
+    uint32_t                   tiles_y;
+    uint32_t                   tiles_z;
+    uint32_t                   populated_tiles;
+    uint32_t                   total_ledges;
+    ivp_terrain_update_stats_t last_update;
+} ivp_terrain_stats_t;
+
+void            ivp_terrain_desc_init(ivp_terrain_desc_t *desc);
+ivp_terrain_h_t ivp_world_create_terrain(ivp_world_t *world,
+                                         const ivp_terrain_desc_t *desc,
+                                         ivp_result_t *result);
+ivp_result_t    ivp_world_destroy_terrain(ivp_world_t *world,
+                                          ivp_terrain_h_t terrain);
+bool            ivp_world_terrain_is_alive(const ivp_world_t *world,
+                                           ivp_terrain_h_t terrain);
+size_t          ivp_world_terrain_count(const ivp_world_t *world);
+ivp_body_h_t    ivp_world_terrain_get_body(const ivp_world_t *world,
+                                           ivp_terrain_h_t terrain);
+
+/* Replace one tile (retained by the world; NULL clears the tile), surgically
+ * invalidating only contacts/mindists touching the old tile and waking only
+ * overlapping bodies. */
+ivp_result_t ivp_world_terrain_set_tile(ivp_world_t *world,
+                                        ivp_terrain_h_t terrain,
+                                        uint32_t tx,
+                                        uint32_t ty,
+                                        uint32_t tz,
+                                        ivp_terrain_tile_asset_t *tile,
+                                        ivp_terrain_update_stats_t *out_stats);
+
+/* Borrowed pointer to the current immutable tile asset at (tx, ty, tz), or NULL. */
+ivp_terrain_tile_asset_t *ivp_world_terrain_get_tile(const ivp_world_t *world,
+                                                     ivp_terrain_h_t terrain,
+                                                     uint32_t tx,
+                                                     uint32_t ty,
+                                                     uint32_t tz);
+
+/* Batch-update all tiles overlapping world-space AABB [dirty_min_ws, dirty_max_ws].
+ * Invokes builder_cb(tx, ty, tz, tile_min_os, tile_max_os, user_ctx) for each
+ * dirty tile (outside the arena lock), then atomically invalidates dirty local
+ * contacts/mindists, swaps all updated tiles, refits the 4-way Tile QBVH, and
+ * wakes ONLY bodies (and softbodies) overlapping the modified region. */
+ivp_result_t ivp_world_terrain_update_region(ivp_world_t *world,
+                                             ivp_terrain_h_t terrain,
+                                             const ivp_vec3r_t *dirty_min_ws,
+                                             const ivp_vec3r_t *dirty_max_ws,
+                                             ivp_terrain_tile_builder_fn builder_cb,
+                                             void *user_ctx,
+                                             ivp_terrain_update_stats_t *out_stats);
+
+ivp_result_t ivp_world_terrain_get_stats(const ivp_world_t *world,
+                                         ivp_terrain_h_t terrain,
+                                         ivp_terrain_stats_t *out_stats);
+#endif /* IVP_ENABLE_TERRAIN */
+
 /* ── Owned event ring buffer (zero raw callbacks) ───────────────────────── */
 
 #define IVP_WORLD_EVENT_FLAG_LISTEN_A 0x01u /* body_a had listen_collisions enabled */
@@ -657,6 +788,9 @@ typedef struct ivp_world_snapshot_stats {
     size_t     unique_bytes;       /* freshly allocated page payload bytes */
     size_t     snapshot_own_bytes; /* host bytes owned uniquely by this snapshot */
     size_t     retained_shapes;    /* immutable shapes pinned by this snapshot */
+#if IVP_ENABLE_TERRAIN
+    size_t     retained_tile_assets; /* immutable terrain tile assets pinned by this snapshot */
+#endif
     uint64_t   psi_count;
     ivp_time_t time;
 } ivp_world_snapshot_stats_t;

@@ -23,10 +23,14 @@
 #include "collision/ivp_lvec.h"
 #include "collision/ivp_mindist_debug.h"
 #include "collision/ivp_mindist_event_internal.h"
+#include "collision/ivp_mindist_region_internal.h"
+#include "collision/ivp_ov_query.h"
+#include "dynamics/ivp_env_pipeline.h"
 #include "collision/ivp_recheck_diagnostics.h"
 #include "collision/ivp_collision_diff.h"
 #include "dynamics/ivp_env_internal.h"
 #include "dynamics/ivp_env_hot.h"
+#include "solver/ivp_friction_internal.h"
 #include "math/ivp_x87.h"
 
 
@@ -2185,3 +2189,407 @@ void ivp_mindist_mgr_enable_collision_detection_for_object(ivp_mindist_mgr_t *mm
     object->ov_element = ivp_ov_element_create(object);
     ivp_mindist_mgr_recheck_ov_element(mm, object);
 }
+
+#if IVP_ENABLE_TERRAIN
+/* ── Surgical local region invalidation for mutable tiled terrain ───────── */
+
+static void region_push_watcher(ivp_region_invalidation_t *inv, ivp_oo_watcher_t *w)
+{
+    for (uint32_t i = 0u; i < inv->watcher_count; ++i) {
+        if (inv->watchers[i] == w) return;
+    }
+    if (inv->watcher_count == inv->watcher_cap) {
+        const ivp_allocator_t *alloc = ivp_default_allocator();
+        const uint32_t new_cap = inv->watcher_cap ? inv->watcher_cap * 2u : 64u;
+        ivp_oo_watcher_t **arr = (ivp_oo_watcher_t **)ivp_alloc(
+            alloc, (size_t)new_cap * sizeof(*arr));
+        if (!arr) {
+            inv->watcher_oom = true;
+            return;
+        }
+        if (inv->watcher_count > 0u) {
+            memcpy(arr, inv->watchers, (size_t)inv->watcher_count * sizeof(*arr));
+        }
+        if (inv->using_heap) {
+            ivp_free(alloc, inv->watchers, (size_t)inv->watcher_cap * sizeof(*arr));
+        }
+        inv->watchers = arr;
+        inv->watcher_cap = new_cap;
+        inv->using_heap = true;
+    }
+    inv->watchers[inv->watcher_count++] = w;
+}
+
+static void region_push_body(ivp_region_invalidation_t *inv, ivp_object_t *obj)
+{
+    if (!obj || obj == inv->terrain_obj || !obj->physical_core ||
+        obj->physical_core->physical_unmoveable) {
+        return;
+    }
+    for (uint32_t i = 0u; i < inv->body_count; ++i) {
+        if (inv->bodies[i] == obj) return;
+    }
+    if (inv->body_count == inv->body_cap) {
+        const ivp_allocator_t *alloc = ivp_default_allocator();
+        const uint32_t new_cap = inv->body_cap ? inv->body_cap * 2u : 64u;
+        ivp_object_t **arr = (ivp_object_t **)ivp_alloc(
+            alloc, (size_t)new_cap * sizeof(*arr));
+        if (!arr) {
+            inv->body_oom = true;
+            return;
+        }
+        if (inv->body_count > 0u) {
+            memcpy(arr, inv->bodies, (size_t)inv->body_count * sizeof(*arr));
+        }
+        if (inv->bodies_using_heap) {
+            ivp_free(alloc, inv->bodies, (size_t)inv->body_cap * sizeof(*arr));
+        }
+        inv->bodies = arr;
+        inv->body_cap = new_cap;
+        inv->bodies_using_heap = true;
+    }
+    inv->bodies[inv->body_count++] = obj;
+}
+
+static uint64_t region_watcher_order_key(const ivp_oo_watcher_t *w,
+                                         const ivp_object_t *terrain_obj)
+{
+    if (!w) return UINT64_MAX;
+    const ivp_object_t *other = (w->synapses[0].object == terrain_obj)
+                                    ? w->synapses[1].object
+                                    : w->synapses[0].object;
+    return other ? ivp_object_order_key(other) : UINT64_MAX;
+}
+
+static void region_sort_watchers(ivp_oo_watcher_t **watchers,
+                                 uint32_t count,
+                                 const ivp_object_t *terrain_obj)
+{
+    for (uint32_t i = 1u; i < count; ++i) {
+        ivp_oo_watcher_t *cur = watchers[i];
+        const uint64_t key = region_watcher_order_key(cur, terrain_obj);
+        uint32_t j = i;
+        while (j > 0u && region_watcher_order_key(watchers[j - 1u], terrain_obj) > key) {
+            watchers[j] = watchers[j - 1u];
+            j--;
+        }
+        watchers[j] = cur;
+    }
+}
+
+static void region_sort_bodies(ivp_object_t **bodies, uint32_t count)
+{
+    for (uint32_t i = 1u; i < count; ++i) {
+        ivp_object_t *cur = bodies[i];
+        const uint64_t key = cur ? ivp_object_order_key(cur) : UINT64_MAX;
+        uint32_t j = i;
+        while (j > 0u &&
+               (bodies[j - 1u] ? ivp_object_order_key(bodies[j - 1u]) : UINT64_MAX) > key) {
+            bodies[j] = bodies[j - 1u];
+            j--;
+        }
+        bodies[j] = cur;
+    }
+}
+
+static void region_wake_body_now(ivp_object_t *other, uint32_t *woken_count)
+{
+    if (!other || !other->physical_core || other->physical_core->physical_unmoveable) return;
+    ivp_object_ensure_in_simulation_now(other);
+    /* Also clear calm timers so IVP_MT_CALM bodies do not freeze on the next PSI. */
+    ivp_core_reset_freeze_check_values(other->physical_core);
+    if (woken_count) (*woken_count)++;
+}
+
+/* Shared by tile selection and softbody wakeup. R[i][j] projects
+ * tile axis j onto world axis i (box/box separating axis test). */
+bool ivp_region_tile_overlaps_aabb(const ivp_transform_r_t *pose,
+                                  const ivp_dirty_tile_box_t *tile,
+                                  const double min_ws[3], const double max_ws[3])
+{
+    double a[3], b[3], delta[3], r[3][3], abs_r[3][3];
+    for (int i = 0; i < 3; ++i) {
+        a[i] = 0.5 * max_ws[i] - 0.5 * min_ws[i];
+        b[i] = 0.5 * (tile->max_os[i] - tile->min_os[i]);
+        delta[i] = (double)pose->pos.k[i] - (0.5 * min_ws[i] + 0.5 * max_ws[i]);
+        for (int j = 0; j < 3; ++j) {
+            r[i][j] = (double)pose->rot.rows[i].k[j];
+            abs_r[i][j] = fabs(r[i][j]) + 8.0 * DBL_EPSILON;
+            delta[i] += r[i][j] * (0.5 * (tile->min_os[j] + tile->max_os[j]));
+        }
+    }
+    /* Six face normals. */
+    for (int i = 0; i < 3; ++i) {
+        double ra = 0, rb = 0, local = 0;
+        for (int j = 0; j < 3; ++j) {
+            rb += b[j] * abs_r[i][j];
+            ra += a[j] * abs_r[j][i];
+            local += delta[j] * r[j][i];
+        }
+        if (fabs(delta[i]) > a[i] + rb || fabs(local) > b[i] + ra) return false;
+    }
+    /* Nine cross products of edge directions. */
+    for (int i = 0; i < 3; ++i) {
+        const int u = (i + 1) % 3, v = (i + 2) % 3;
+        for (int j = 0; j < 3; ++j) {
+            const int p = (j + 1) % 3, q = (j + 2) % 3;
+            const double ra = a[u] * abs_r[v][j] + a[v] * abs_r[u][j];
+            const double rb = b[p] * abs_r[i][q] + b[q] * abs_r[i][p];
+            if (fabs(delta[v] * r[u][j] - delta[u] * r[v][j]) > ra + rb) return false;
+        }
+    }
+    return true;
+}
+
+static bool region_overlaps_sphere(const ivp_region_invalidation_t *inv,
+                                   const ivp_vec3r_t *center_ws, double radius)
+{
+    for (int k = 0; k < 3; ++k) {
+        const double v = (double)center_ws->k[k];
+        if (v < inv->dirty_min_ws[k] - radius || v > inv->dirty_max_ws[k] + radius) return false;
+    }
+    const ivp_dirty_region_t *region = inv->region;
+    ivp_vec3r_t local;
+    ivp_transform_inv_point(&local, region->pose, center_ws);
+    for (size_t i = 0; i < region->count; ++i) {
+        const ivp_dirty_tile_box_t *box = &region->boxes[i];
+        double d2 = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const double v = (double)local.k[k];
+            const double lo = box->min_os[k] - inv->margin;
+            const double hi = box->max_os[k] + inv->margin;
+            const double gap = v < lo ? lo - v : (v > hi ? v - hi : 0.0);
+            d2 += gap * gap;
+        }
+        if (d2 <= radius * radius) return true;
+    }
+    return false;
+}
+
+static bool region_overlaps_body(const ivp_region_invalidation_t *inv, const ivp_object_t *obj)
+{
+    const ivp_core_t *core = obj->physical_core;
+    return region_overlaps_sphere(inv, &core->m_world_f_core_last_psi.pos,
+                                  (double)core->upper_limit_radius + (double)obj->extra_radius);
+}
+
+typedef struct region_ov_ctx {
+    const ivp_ov_tree_t       *tree;
+    ivp_region_invalidation_t *inv;
+    bool                       wake_now;
+} region_ov_ctx_t;
+
+static bool region_ov_node_overlap(void *opaque, const ivp_ov_node_t *node)
+{
+    const region_ov_ctx_t *ctx = (const region_ov_ctx_t *)opaque;
+    float luf[3], cubesize = 0.0f;
+    ivp_ov_tree_get_luf_coordinates_ws(ctx->tree, node, luf, &cubesize);
+    for (int k = 0; k < 3; ++k) {
+        if ((double)luf[k] > ctx->inv->dirty_max_ws[k] ||
+            (double)luf[k] + (double)cubesize < ctx->inv->dirty_min_ws[k]) return false;
+    }
+    return true;
+}
+
+static bool region_ov_obj_filter(void *opaque, ivp_object_t *obj)
+{
+    const region_ov_ctx_t *ctx = (const region_ov_ctx_t *)opaque;
+    return obj && obj != ctx->inv->terrain_obj &&
+           obj->physical_core && !obj->physical_core->physical_unmoveable;
+}
+
+static void region_ov_visit_obj(void *opaque, ivp_object_t *obj)
+{
+    region_ov_ctx_t *ctx = (region_ov_ctx_t *)opaque;
+    if (!region_overlaps_body(ctx->inv, obj)) return;
+    if (ctx->wake_now) region_wake_body_now(obj, &ctx->inv->woken_bodies);
+    else region_push_body(ctx->inv, obj);
+}
+
+void ivp_mindist_region_begin_invalidation(ivp_region_invalidation_t *inv,
+                                           ivp_object_t *terrain_obj,
+                                           const ivp_dirty_region_t *region,
+                                           ivp_edge_is_dirty_fn edge_dirty_fn,
+                                           void *edge_dirty_ctx)
+{
+    memset(inv, 0, sizeof(*inv));
+    inv->terrain_obj = terrain_obj;
+    inv->watchers = inv->inline_watchers;
+    inv->watcher_cap = IVP_REGION_INLINE_WATCHERS;
+    inv->bodies = inv->inline_bodies;
+    inv->body_cap = IVP_REGION_INLINE_WATCHERS;
+    if (!terrain_obj || !terrain_obj->owner || !region || !region->count) return;
+
+    struct ivp_environment *env = terrain_obj->owner;
+    const double fric_dist = (double)ivp_env_get_mindist_settings(env)->friction_dist;
+    inv->margin = (2.5 * fric_dist > 0.08) ? (2.5 * fric_dist) : 0.08;
+    inv->region = region;
+    ivp_dirty_tile_box_t bounds = region->boxes[0];
+    for (size_t i = 1; i < region->count; ++i) {
+        const ivp_dirty_tile_box_t *box = &region->boxes[i];
+        for (int k = 0; k < 3; ++k) {
+            if (box->min_os[k] < bounds.min_os[k]) bounds.min_os[k] = box->min_os[k];
+            if (box->max_os[k] > bounds.max_os[k]) bounds.max_os[k] = box->max_os[k];
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        bounds.min_os[k] -= inv->margin;
+        bounds.max_os[k] += inv->margin;
+    }
+    ivp_region_aabb_os_to_ws(region->pose, bounds.min_os, bounds.max_os,
+                              inv->dirty_min_ws, inv->dirty_max_ws);
+
+    /* 1. Contact deletion emits events immediately, before the next PSI
+     *    ordering pass. Restore their order before selecting contacts. */
+    ivp_friction_mgr_restore_object_contact_order(terrain_obj);
+    ivp_fr_synapse_t *fsyn = terrain_obj->fr_synapses;
+    while (fsyn) {
+        ivp_fr_synapse_t *next = fsyn->next;
+        ivp_contact_pt_t *cp = fsyn->contact_point;
+        if (cp) {
+            ivp_vec3r_t cp_ws;
+            lvp_set_f(&cp_ws, &cp->last_contact_point_ws);
+            const bool dirty_edge = edge_dirty_fn && fsyn->edge &&
+                                    edge_dirty_fn(fsyn->edge, edge_dirty_ctx);
+            if (dirty_edge || region_overlaps_sphere(inv, &cp_ws, 0.0)) {
+                ivp_object_t *partner = (cp->synapse[0].l_obj == terrain_obj)
+                                            ? cp->synapse[1].l_obj
+                                            : cp->synapse[0].l_obj;
+                region_push_body(inv, partner);
+                ivp_fr_system_t *fr_sys = cp->l_friction_system;
+                if (!fr_sys) {
+                    ivp_contact_pt_destroy(cp);
+                } else {
+                    ivp_fr_system_delete_friction_distance(fr_sys, cp);
+                    if (fr_sys->friction_dist_number == 0) {
+                        ivp_fr_system_destroy(fr_sys);
+                    }
+                }
+                inv->invalidated_contacts++;
+            }
+        }
+        fsyn = next;
+    }
+
+    /* 2. Walk terrain_obj's active OO watchers: delete ONLY child mindists
+     *    referencing dirty edges, and record affected watchers + partners. */
+    ivp_ov_element_t *ov = terrain_obj->ov_element;
+    if (ov) {
+        for (int i = ov->collision_fvector.n - 1; i >= 0; --i) {
+            if (i >= ov->collision_fvector.n) continue;
+            ivp_collision_t *coll = ov->collision_fvector.elems[i];
+            if (!coll || coll->cvt != &oo_collision_vt) continue;
+
+            ivp_oo_watcher_t *w = (ivp_oo_watcher_t *)coll;
+            ivp_object_t *other = (w->synapses[0].object == terrain_obj)
+                                      ? w->synapses[1].object
+                                      : w->synapses[0].object;
+            if (!other || !other->physical_core) continue;
+
+            bool touched = false;
+            if (edge_dirty_fn) {
+                for (int j = w->mindists.n - 1; j >= 0; --j) {
+                    if (j >= w->mindists.n) continue;
+                    ivp_collision_t *mc = w->mindists.elems[j];
+                    if (!mc || mc->cvt != &mindist_collision_vt) continue;
+                    ivp_mindist_t *md = (ivp_mindist_t *)mc;
+                    const ivp_compact_edge_t *terr_edge =
+                        (md->synapse[0].l_obj == terrain_obj)
+                            ? md->synapse[0].edge
+                            : ((md->synapse[1].l_obj == terrain_obj) ? md->synapse[1].edge : NULL);
+                    if (terr_edge && edge_dirty_fn(terr_edge, edge_dirty_ctx)) {
+                        ivp_collision_delete(mc);
+                        inv->invalidated_mindists++;
+                        touched = true;
+                    }
+                }
+            }
+
+            if (touched || region_overlaps_body(inv, other)) {
+                region_push_watcher(inv, w);
+                region_push_body(inv, other);
+            }
+        }
+    }
+
+    /* 3. The OV tree also finds sleepers whose watchers were culled on freeze. */
+    if (env->pl && env->pl->ov_tree.root) {
+        region_ov_ctx_t rctx = { &env->pl->ov_tree, inv, false };
+        ivp_ov_query_visit_objects(&env->pl->ov_tree, env->pl->ov_tree.root,
+                                   IVP_OV_QUERY_FORWARD,
+                                   region_ov_node_overlap, region_ov_obj_filter,
+                                   region_ov_visit_obj, &rctx);
+    }
+}
+
+void ivp_mindist_region_end_invalidation(ivp_region_invalidation_t *inv)
+{
+    if (!inv) return;
+    ivp_object_t *tobj = inv->terrain_obj;
+
+    /* If a sculpted tile expanded terrain bounds beyond upper_limit_radius,
+     * expand the static object's broadphase sphere and recheck OV tree once. */
+    if (tobj && tobj->surman && tobj->physical_core && tobj->owner && tobj->owner->pl) {
+        float center_os[3] = { 0.0f, 0.0f, 0.0f };
+        float new_rad = 0.0f, new_dev = 0.0f;
+        ivp_surman_get_mass_center(tobj->surman, center_os);
+        ivp_surman_get_radius_and_deviation(tobj->surman, center_os, &new_rad, &new_dev);
+        if (new_rad > (float)tobj->physical_core->upper_limit_radius + 1.0e-4f) {
+            tobj->physical_core->upper_limit_radius = (ivp_real_t)new_rad;
+            tobj->physical_core->max_surface_deviation = (ivp_real_t)new_dev;
+            if (tobj->ov_element) {
+                ivp_mindist_mgr_recheck_ov_element(&tobj->owner->pl->mindist_mgr, tobj);
+            }
+        }
+    }
+
+    if (inv->watcher_oom && tobj && tobj->ov_element) {
+        /* OOM fallback: safely refresh every active OO watcher on terrain_obj */
+        ivp_ov_element_t *ov = tobj->ov_element;
+        for (int i = ov->collision_fvector.n - 1; i >= 0; --i) {
+            if (i >= ov->collision_fvector.n) continue;
+            ivp_collision_t *coll = ov->collision_fvector.elems[i];
+            if (coll && coll->cvt == &oo_collision_vt) {
+                oo_hull_limit_exceeded((ivp_oo_watcher_t *)coll);
+            }
+        }
+    } else {
+        region_sort_watchers(inv->watchers, inv->watcher_count, tobj);
+        for (uint32_t i = 0u; i < inv->watcher_count; ++i) {
+            ivp_oo_watcher_t *w = inv->watchers[i];
+            if (w) oo_hull_limit_exceeded(w);
+        }
+    }
+
+    region_sort_bodies(inv->bodies, inv->body_count);
+    for (uint32_t i = 0u; i < inv->body_count; ++i) {
+        region_wake_body_now(inv->bodies[i], &inv->woken_bodies);
+    }
+    if (inv->body_oom && tobj && tobj->owner && tobj->owner->pl && tobj->owner->pl->ov_tree.root) {
+        /* OOM fallback: wake every movable body overlapping dirty region directly */
+        region_ov_ctx_t wctx = { &tobj->owner->pl->ov_tree, inv, true };
+        ivp_ov_query_visit_objects(wctx.tree, wctx.tree->root, IVP_OV_QUERY_FORWARD,
+                                   region_ov_node_overlap, region_ov_obj_filter,
+                                   region_ov_visit_obj, &wctx);
+    }
+
+    if (inv->using_heap && inv->watchers) {
+        ivp_free(ivp_default_allocator(), inv->watchers,
+                 (size_t)inv->watcher_cap * sizeof(*inv->watchers));
+    }
+    if (inv->bodies_using_heap && inv->bodies) {
+        ivp_free(ivp_default_allocator(), inv->bodies,
+                 (size_t)inv->body_cap * sizeof(*inv->bodies));
+    }
+    inv->watchers = NULL;
+    inv->watcher_count = 0u;
+    inv->watcher_cap = 0u;
+    inv->using_heap = false;
+    inv->watcher_oom = false;
+    inv->bodies = NULL;
+    inv->body_count = 0u;
+    inv->body_cap = 0u;
+    inv->bodies_using_heap = false;
+    inv->body_oom = false;
+}
+#endif /* IVP_ENABLE_TERRAIN */

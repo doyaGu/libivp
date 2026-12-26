@@ -41,6 +41,9 @@ option(IVP_ENABLE_CHECKPOINTS
 option(IVP_ENABLE_SOFTBODY
        "Build native soft-body, cloth shell, and Cosserat rod subsystem"
        ON)
+option(IVP_ENABLE_TERRAIN
+       "Build incremental chunked mutable voxel/heightfield terrain subsystem"
+       ON)
 # Migrate existing caches without silently changing their Qhull backend.
 if (DEFINED IVP_QHULL_MODE)
     if (NOT DEFINED IVP_REENTRANT_QHULL)
@@ -239,6 +242,9 @@ set(IVP_GEOMETRY_SOURCES
         src/geometry/ivp_compact_ledge_geom.c
         src/geometry/ivp_edge_weld.c
 )
+if (IVP_ENABLE_TERRAIN)
+    list(APPEND IVP_GEOMETRY_SOURCES src/geometry/ivp_surman_mutable_tiles.c)
+endif ()
 
 set(IVP_BUILDER_SOURCES
         src/builder/ivp_build_box.c
@@ -261,6 +267,9 @@ set(IVP_BUILDER_SOURCES
         src/builder/ivp_build_grid.c
         src/builder/ivp_gridbuild_array.c
 )
+if (IVP_ENABLE_TERRAIN)
+    list(APPEND IVP_BUILDER_SOURCES src/builder/ivp_build_terrain_tile.c)
+endif ()
 
 set(IVP_COLLISION_SOURCES
         src/collision/ivp_collision_tolerance.c
@@ -435,7 +444,8 @@ target_compile_definitions(ivp PUBLIC
         IVP_STABLE_INTERNAL_STATE=$<BOOL:${IVP_STABLE_INTERNAL_STATE}>
         IVP_EDIT_LOCALITY=$<BOOL:${IVP_EDIT_LOCALITY}>
         IVP_ENABLE_CHECKPOINTS=$<BOOL:${IVP_ENABLE_CHECKPOINTS}>
-        IVP_ENABLE_SOFTBODY=$<BOOL:${IVP_ENABLE_SOFTBODY}>)
+        IVP_ENABLE_SOFTBODY=$<BOOL:${IVP_ENABLE_SOFTBODY}>
+        IVP_ENABLE_TERRAIN=$<BOOL:${IVP_ENABLE_TERRAIN}>)
 if (IVP_REAL_DOUBLE)
     # ivp_real_t is part of the public ABI: consumers must see the same type
     target_compile_definitions(ivp PUBLIC IVP_REAL_DOUBLE)
@@ -822,6 +832,10 @@ if (IVP_BUILD_TESTS)
     target_link_libraries(test_m1_geometry PRIVATE Threads::Threads)
     ivp_apply_strict_fp(test_m1_geometry)
     set_tests_properties(test_m1_geometry PROPERTIES LABELS "unit;threading")
+    ivp_add_test(test_m2_terrain_character tests/test_m2_terrain_character.c)
+    target_link_libraries(test_m2_terrain_character PRIVATE Threads::Threads)
+    ivp_apply_strict_fp(test_m2_terrain_character)
+    set_tests_properties(test_m2_terrain_character PROPERTIES LABELS "unit;threading")
     if (IVP_COMPACT_WORLD_PAGES)
         target_compile_definitions(test_world_cow PRIVATE IVP_COMPACT_WORLD_PAGES=1)
         if (IVP_WORLD_LZ4)

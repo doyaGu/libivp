@@ -19,6 +19,10 @@
 #include <ivp/dynamics/ivp_universe_manager.h>
 #include <ivp/events/ivp_listener_object.h>
 #include <ivp/geometry/ivp_surman.h>
+#if IVP_ENABLE_TERRAIN
+#include <ivp/events/ivp_listener_collision.h>
+#include <ivp/geometry/ivp_surman_mutable_tiles.h>
+#endif
 
 #include <stdint.h>
 #include <string.h>
@@ -966,6 +970,55 @@ IVP_TEST(sim_unit_list_order_does_not_change_visible_state)
     IVP_ASSERT_TRUE(run_perturbation(STRONG_PERTURB_SIM_UNITS));
 }
 
+/* disable_simulation performs union-find directly, before the next PSI
+ * has a chance to canonicalize the core vector. */
+static bool split_freeze_frames(bool reverse, int frames[2])
+{
+    ivp_environment_t *env = strong_environment_create(0);
+    if (!env) return false;
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_BALL;
+    t.ball_radius = IVP_REAL(0.5);
+    t.enable_collision_detection = false;
+    t.start_in_simulation = true;
+    ivp_object_t *o[3];
+    bool ok = false;
+    for (int i = 0; i < 3; ++i) {
+        t.position = ivp_vec3r((ivp_real_t)(4 * i), 0, 0);
+        o[i] = ivp_environment_create_object(env, &t, NULL);
+        if (!o[i]) goto done;
+    }
+    ivp_environment_simulate_one_psi(env);
+    ivp_sim_unit_t *unit = o[0]->physical_core->sim_unit;
+    ivp_sim_unit_t *absorbed = o[1]->physical_core->sim_unit;
+    if (!ivp_sim_unit_fusion_simulation_unities(unit, absorbed)) goto done;
+    ivp_sim_unit_delete(absorbed);
+    ivp_sim_unit_request_union_find(unit);
+    if (reverse) reverse_pvec(&unit->sim_unit_cores);
+    (void)ivp_object_disable_simulation(o[0]);
+    for (int step = 1; step <= 250; ++step) {
+        ivp_environment_simulate_one_psi(env);
+        for (int j = 0; j < 2; ++j) {
+            if (!frames[j] && o[j + 1]->physical_core->movement_state >= IVP_MT_NOT_SIM)
+                frames[j] = step;
+        }
+    }
+    ok = frames[0] && frames[1];
+done:
+    ivp_environment_destroy(env);
+    return ok;
+}
+
+IVP_TEST(split_before_psi_preserves_freeze_frames)
+{
+    int baseline[2] = {0}, reversed[2] = {0};
+    IVP_ASSERT_TRUE(split_freeze_frames(false, baseline));
+    IVP_ASSERT_TRUE(split_freeze_frames(true, reversed));
+    IVP_ASSERT_EQ(baseline[0], reversed[0]);
+    IVP_ASSERT_EQ(baseline[1], reversed[1]);
+}
+
 IVP_TEST(ov_tree_order_does_not_change_visible_state)
 {
     IVP_ASSERT_TRUE(run_perturbation(STRONG_PERTURB_OV_TREE));
@@ -1220,6 +1273,104 @@ IVP_TEST(relocated_and_shared_geometry_do_not_change_visible_state)
     strong_cube_scene_destroy(&shared);
     strong_cube_scene_destroy(&relocated);
     IVP_ASSERT_TRUE(ok);
+}
+
+#if IVP_ENABLE_TERRAIN
+typedef struct terrain_deletion_log {
+    uint64_t last;
+    int count;
+    bool ordered;
+} terrain_deletion_log_t;
+
+static void record_terrain_deletion(void *ctx, const ivp_friction_event_t *event)
+{
+    terrain_deletion_log_t *log = ctx;
+    const uint64_t seq = event->friction_handle->creation_sequence;
+    if (seq <= log->last) log->ordered = false;
+    log->last = seq;
+    ++log->count;
+}
+
+IVP_TEST(terrain_edit_orders_friction_events_before_next_psi)
+{
+    ivp_environment_t *env = strong_gravity_environment_create();
+    IVP_ASSERT_NOT_NULL(env);
+    ivp_surman_mutable_tiles_desc_t d;
+    ivp_surman_mutable_tiles_desc_init(&d);
+    d.tiles_x = d.tiles_y = d.tiles_z = 1;
+    d.tile_size[0] = d.tile_size[2] = 8;
+    d.tile_size[1] = 1;
+    d.origin_os[0] = d.origin_os[2] = -4;
+    d.origin_os[1] = -0.5f;
+    ivp_surman_mutable_tiles_t sm;
+    IVP_ASSERT_EQ(ivp_surman_mutable_tiles_init(&sm, &d, NULL), IVP_OK);
+    ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_create_from_surface(
+        ivp_build_box_surface(NULL, 4, 0.5f, 4), true, false, false, NULL);
+    IVP_ASSERT_NOT_NULL(tile);
+    IVP_ASSERT_EQ(ivp_surman_mutable_tiles_set_tile(&sm, 0, 0, 0, tile), IVP_OK);
+    ivp_terrain_tile_release(tile);
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_POLYGON;
+    t.physical_unmoveable = true;
+    t.start_in_simulation = false;
+    ivp_object_t *ground = ivp_environment_create_object(env, &t, &sm.base);
+    IVP_ASSERT_NOT_NULL(ground);
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_BALL;
+    t.ball_radius = IVP_REAL(0.5);
+    t.material.elasticity = 0;
+    for (int x = -1; x <= 1; x += 2) {
+        t.position = ivp_vec3r((ivp_real_t)x, IVP_REAL(-1.05), 0);
+        IVP_ASSERT_NOT_NULL(ivp_environment_create_object(env, &t, NULL));
+    }
+    for (int i = 0; i < 30; ++i) ivp_environment_simulate_one_psi(env);
+    IVP_ASSERT_TRUE(ground->fr_synapses && ground->fr_synapses->next);
+    scramble_contact_lists(&ground, 1);
+    IVP_ASSERT_FALSE(contact_lists_follow_creation_order(&ground, 1));
+    terrain_deletion_log_t log = {0, 0, true};
+    ivp_collision_listener_t listener;
+    ivp_collision_listener_init(&listener, IVP_COLLISION_CB_FRICTION_DELETED, &log);
+    listener.friction_deleted_fn = record_terrain_deletion;
+    ivp_environment_add_collision_listener_global(env, &listener);
+    IVP_ASSERT_EQ(ivp_environment_mutable_terrain_set_tile(env, ground, 0, 0, 0, NULL), IVP_OK);
+    IVP_ASSERT_TRUE(log.count >= 2);
+    IVP_ASSERT_TRUE(log.ordered);
+    ivp_environment_destroy(env);
+    ivp_surman_mutable_tiles_destroy(&sm);
+}
+#endif
+
+IVP_TEST(friction_ties_use_contact_creation_sequence)
+{
+    ivp_environment_t *env = strong_environment_create(0);
+    IVP_ASSERT_NOT_NULL(env);
+    ivp_fr_system_t *fs = ivp_fr_system_create(env);
+    IVP_ASSERT_NOT_NULL(fs);
+    /* Exercise the dynamic controller's ordering pass without any rigid
+     * pairs, so the force solve cannot change the contact data. */
+    ivp_contact_pt_t cp[4] = {0};
+    for (int i = 0; i < 4; ++i) {
+        cp[i].creation_sequence = (uint64_t)i + 1u;
+        ivp_fr_system_add_dist_to_system(fs, &cp[i]);
+    }
+    cp[0].has_negative_pull_since = 1;
+    cp[2].has_negative_pull_since = -1;
+    cp[1].last_gap_len = 0.01f;
+    cp[3].now_friction_pressure = 1.0f;
+    ivp_sim_es_t es = {0};
+    fs->dyn_ctrl.vt->do_simulation(&fs->dyn_ctrl, &es, NULL);
+    const int expected[] = {2, 1, 3, 0};
+    ivp_contact_pt_t *it = fs->first_friction_dist, *prev = NULL;
+    for (int i = 0; i < 4; ++i) {
+        IVP_ASSERT_TRUE(it == &cp[expected[i]]);
+        IVP_ASSERT_TRUE(it->prev_dist_in_friction == prev);
+        prev = it;
+        it = it->next_dist_in_friction;
+    }
+    IVP_ASSERT_NULL(it);
+    ivp_fr_system_destroy(fs);
+    ivp_environment_destroy(env);
 }
 
 IVP_TEST(contact_stack_order_does_not_change_visible_state)
@@ -2060,6 +2211,7 @@ int main(void)
 {
     IVP_REGISTER(arena_history_does_not_change_visible_state);
     IVP_REGISTER(sim_unit_list_order_does_not_change_visible_state);
+    IVP_REGISTER(split_before_psi_preserves_freeze_frames);
     IVP_REGISTER(ov_tree_order_does_not_change_visible_state);
     IVP_REGISTER(ov_tree_storage_order_does_not_change_query_results);
     IVP_REGISTER(ov_query_allocation_failure_preserves_results);
@@ -2071,6 +2223,10 @@ int main(void)
     IVP_REGISTER(pool_history_does_not_change_visible_state);
     IVP_REGISTER(worker_count_does_not_change_visible_state);
     IVP_REGISTER(relocated_and_shared_geometry_do_not_change_visible_state);
+#if IVP_ENABLE_TERRAIN
+    IVP_REGISTER(terrain_edit_orders_friction_events_before_next_psi);
+#endif
+    IVP_REGISTER(friction_ties_use_contact_creation_sequence);
     IVP_REGISTER(contact_stack_order_does_not_change_visible_state);
     IVP_REGISTER(mindist_stack_order_does_not_change_visible_state);
     IVP_REGISTER(compound_object_order_does_not_change_visible_state);

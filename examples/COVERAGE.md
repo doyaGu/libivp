@@ -4,7 +4,7 @@
 
 Which public headers the examples use. A header counts as used by an example when the example's own source mentions a function, type, macro or enum constant the header declares. `used/names` is the share of the header's names that appear in any example.
 
-Feature modules: 71 of 96 headers are used by at least one example; the 25 others are internals (see the notes).
+Feature modules: 71 of 98 headers are used by at least one example; the 27 others are internals (see the notes).
 
 ## builder
 
@@ -21,6 +21,7 @@ Feature modules: 71 of 96 headers are used by at least one example; the 25 other
 | `ivp_build_polygon.h` | 2/4 | `workshop` |
 | `ivp_build_q12bsp.h` | 8/11 | `workshop` |
 | `ivp_build_surface.h` | 3/6 | `cut`, `ring`, `shapes`, `terrain`, `workshop` |
+| `ivp_build_terrain_tile.h` | 0/2 | - |
 | `ivp_compact_modify.h` | 1/3 | `cut` |
 | `ivp_convex_decompose.h` | 1/8 | `concave` |
 | `ivp_import_3ds.h` | 5/9 | `3ds_import` |
@@ -86,7 +87,7 @@ Feature modules: 71 of 96 headers are used by at least one example; the 25 other
 | `ivp_cache_object.h` | 0/3 | - (cached object transforms) |
 | `ivp_cluster.h` | 4/12 | `zones` |
 | `ivp_core.h` | 3/50 | `black_hole`, `boat`, `buoyancy`, `collision_filter`, `forcefield`, `onthefly`, `psi_listener`, `waves`, `zones` |
-| `ivp_environment.h` | 22/102 | `3ds_import`, `active_value`, `actuators`, `airboat`, `black_hole`, `boat`, `bridge`, `buoyancy`, `callback`, `check_distance`, `collision_filter`, `compound`, `constraints`, `contacts`, `cubes`, `factory`, `force_actuator`, `forcefield`, `freefall`, `friction`, `hinge`, `hover`, `jetski`, `maxforce`, `motion_controller`, `motor`, `offroad`, `onthefly`, `phantom`, `platform`, `psi_listener`, `push`, `rolling_ball`, `rope`, `sensors`, `snowflake`, `springs`, `stiff_spring`, `terrain`, `universe`, `vehicle`, `waves`, `wheelcar`, `workshop`, `zones` |
+| `ivp_environment.h` | 22/103 | `3ds_import`, `active_value`, `actuators`, `airboat`, `black_hole`, `boat`, `bridge`, `buoyancy`, `callback`, `check_distance`, `collision_filter`, `compound`, `constraints`, `contacts`, `cubes`, `factory`, `force_actuator`, `forcefield`, `freefall`, `friction`, `hinge`, `hover`, `jetski`, `maxforce`, `motion_controller`, `motor`, `offroad`, `onthefly`, `phantom`, `platform`, `psi_listener`, `push`, `rolling_ball`, `rope`, `sensors`, `snowflake`, `springs`, `stiff_spring`, `terrain`, `universe`, `vehicle`, `waves`, `wheelcar`, `workshop`, `zones` |
 | `ivp_handle.h` | 2/12 | `black_hole`, `boat`, `factory`, `friction`, `hover`, `platform`, `rolling_ball`, `zones` |
 | `ivp_merge_core.h` | 0/3 | `compound` (behind ivp_object_attach_object) |
 | `ivp_object.h` | 11/49 | `3ds_import`, `active_value`, `actuators`, `airboat`, `black_hole`, `boat`, `bridge`, `buoyancy`, `callback`, `check_distance`, `collision_filter`, `compound`, `concave`, `constraints`, `contacts`, `cubes`, `cut`, `domino`, `factory`, `force_actuator`, `forcefield`, `freefall`, `friction`, `hinge`, `hover`, `jetski`, `maxforce`, `motion_controller`, `motor`, `offroad`, `onthefly`, `phantom`, `platform`, `psi_listener`, `push`, `raycasting`, `ring`, `rolling_ball`, `rope`, `sensors`, `shapes`, `snowflake`, `springs`, `stiff_spring`, `terrain`, `universe`, `vehicle`, `waves`, `wheelcar`, `workshop`, `zones` |
@@ -96,7 +97,7 @@ Feature modules: 71 of 96 headers are used by at least one example; the 25 other
 | `ivp_sim_unit.h` | 0/2 | - (simulation units, merged by the controllers' discovery) |
 | `ivp_time_manager.h` | 0/14 | - (the event queue behind the PSI loop) |
 | `ivp_universe_manager.h` | 3/9 | `universe` |
-| `ivp_world.h` | 0/191 | - |
+| `ivp_world.h` | 0/209 | - |
 | `ivp_world_scheduler.h` | 0/5 | - |
 
 ## events
@@ -122,8 +123,9 @@ Feature modules: 71 of 96 headers are used by at least one example; the 25 other
 | `ivp_edge_weld.h` | 0/23 | - |
 | `ivp_ledgetree.h` | 0/12 | - (the bounding volume hierarchy: for tools) |
 | `ivp_qbvh.h` | 0/6 | - |
-| `ivp_surman.h` | 1/37 | `3ds_import`, `concave` |
+| `ivp_surman.h` | 1/38 | `3ds_import`, `concave` |
 | `ivp_surman_grid.h` | 2/12 | `airboat`, `hover`, `offroad`, `terrain` |
+| `ivp_surman_mutable_tiles.h` | 0/22 | - |
 
 ## serialize
 

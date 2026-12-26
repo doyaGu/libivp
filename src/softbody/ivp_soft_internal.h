@@ -651,6 +651,13 @@ static inline void ivp_soft_world_point_to_object_space(
     }
 }
 
+#if IVP_ENABLE_TERRAIN
+/* Wake sleeping softbodies whose world AABB overlaps a dirty terrain tile. */
+struct ivp_dirty_region;
+void     ivp_soft_system_wake_region(ivp_environment_t *env,
+                                     const struct ivp_dirty_region *region);
+#endif
+
 /* KCC <-> Softbody two-way coupling helpers (query barycentric support,
  * evaluate moving deformed support point, distribute impulse to nodes). */
 bool     ivp_soft_system_query_element_support(const ivp_environment_t *env,

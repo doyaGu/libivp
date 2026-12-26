@@ -13,6 +13,10 @@
 #include "collision/ivp_ov_query.h"
 #include "collision/ivp_spatial_query_internal.h"
 #include "dynamics/ivp_env_pipeline.h"
+#include "geometry/ivp_ledgetree_query_internal.h"
+#if IVP_ENABLE_TERRAIN
+#include "geometry/ivp_surman_mutable_tiles_internal.h"
+#endif
 #include "math/ivp_vec3d_internal.h"
 #if IVP_ENABLE_SOFTBODY
 #include "softbody/ivp_soft_internal.h"
@@ -1146,13 +1150,37 @@ static bool sq_gjk_shapecast_internal(const sq_convex_t *a,
             hit_n[0] = -v[0] * inv_v;
             hit_n[1] = -v[1] * inv_v;
             hit_n[2] = -v[2] * inv_v;
-            /* Reset simplex to {p} upon advancing x (van den Bergen Theorem 1) */
-            s.count = 1;
-            s.v[0] = p;
-            s.bary[0] = 1.0;
-            v[0] = p.p[0] - x[0];
-            v[1] = p.p[1] - x[1];
-            v[2] = p.p[2] - x[2];
+            /* Keep existing simplex vertices (all still belong to C = B - A) and
+             * insert `p` so tall flat faces/edges (e.g. box edge vs capsule) never
+             * thrash across opposite endpoints when advancing lambda! */
+            bool p_in_s = false;
+            for (int k = 0; k < s.count; ++k) {
+                const double dd[3] = {
+                    p.p[0] - s.v[k].p[0],
+                    p.p[1] - s.v[k].p[1],
+                    p.p[2] - s.v[k].p[2]
+                };
+                if (sq_dot3(dd, dd) <= 1.0e-16) {
+                    p_in_s = true;
+                    break;
+                }
+            }
+            if (!p_in_s) {
+                if (s.count >= 4) {
+                    int drop_k = 0;
+                    for (int k = 1; k < 4; ++k) {
+                        if (s.bary[k] < s.bary[drop_k]) drop_k = k;
+                    }
+                    s.v[drop_k] = p;
+                } else {
+                    s.v[s.count++] = p;
+                }
+            }
+            double cl_adv[3];
+            sq_simplex_closest_to_pt(&s, x, cl_adv);
+            v[0] = cl_adv[0] - x[0];
+            v[1] = cl_adv[1] - x[1];
+            v[2] = cl_adv[2] - x[2];
             continue;
         }
 
@@ -1500,6 +1528,33 @@ static bool sq_object_passes_filter(const ivp_object_t *obj, const ivp_spatial_f
     return (f->flags & IVP_SPATIAL_INCLUDE_RIGID_DYNAMIC) != 0u;
 }
 
+static bool sq_weld_edge_candidate(const ivp_compact_ledge_t *ledge,
+                                   const ivp_compact_edge_t *ce,
+                                   const double pt_os[3], const double n_os_d[3],
+                                   double limit_sq, double *alignment, double *distance_sq)
+{
+    const ivp_compact_poly_point_t *pa = ivp_edge_get_start_point(ce, ledge);
+    const ivp_compact_poly_point_t *pb = ivp_edge_get_start_point(ivp_edge_get_next(ce), ledge);
+    const double ax = (double)pa->k[0], ay = (double)pa->k[1], az = (double)pa->k[2];
+    const double ex = (double)pb->k[0] - ax, ey = (double)pb->k[1] - ay, ez = (double)pb->k[2] - az;
+    const double el2 = ex * ex + ey * ey + ez * ez;
+    if (el2 <= 1.0e-14) return false;
+    double s = ((pt_os[0] - ax) * ex + (pt_os[1] - ay) * ey + (pt_os[2] - az) * ez) / el2;
+    if (s < 0.0) s = 0.0;
+    if (s > 1.0) s = 1.0;
+    const double dx = pt_os[0] - (ax + s * ex);
+    const double dy = pt_os[1] - (ay + s * ey);
+    const double dz = pt_os[2] - (az + s * ez);
+    const double d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > limit_sq) return false;
+    if (distance_sq) *distance_sq = d2;
+    if (alignment) {
+        const double inv_el = 1.0 / sqrt(el2);
+        *alignment = fabs((n_os_d[0] * ex + n_os_d[1] * ey + n_os_d[2] * ez) * inv_el);
+    }
+    return true;
+}
+
 /* Clamp a spatial-query normal against an object's edge_weld table if the
  * contact point sits on a welded internal seam edge or hidden wall face. */
 static void sq_apply_weld_to_hit(const ivp_object_t *obj,
@@ -1508,99 +1563,121 @@ static void sq_apply_weld_to_hit(const ivp_object_t *obj,
                                  const double hit_pt_ws[3],
                                  double io_normal_ws[3])
 {
-    const ivp_edge_weld_t *weld = ivp_surman_get_edge_weld(obj->surman);
-    if (!weld || !ledge) return;
+    if (!obj || !obj->surman || !ledge) return;
+    const ivp_compact_triangle_t *ft = ivp_ledge_get_first_triangle(ledge);
+    const ivp_edge_weld_t *weld =
+        ivp_surman_get_edge_weld_for_edge(obj->surman, &ft[0].edges[0]);
+    if (!weld) return;
 
     double pt_os[3], n_os_d[3];
     sq_inv_xform_pt(obj_pose, hit_pt_ws, pt_os);
     sq_inv_xform_vec(obj_pose, io_normal_ws, n_os_d);
     const float n_os[3] = { (float)n_os_d[0], (float)n_os_d[1], (float)n_os_d[2] };
 
-    /* Find closest edge on this ledge to pt_os */
+    /* Find closest edge distance on this ledge to pt_os */
     const int nt = ivp_ledge_get_n_triangles(ledge);
-    const ivp_compact_triangle_t *ft = ivp_ledge_get_first_triangle(ledge);
-    const ivp_compact_edge_t *best_edge = NULL;
     double best_ed2 = 1.0e-4; /* within 1 cm of seam edge */
 
     for (int t = 0; t < nt; ++t) {
         for (int e = 0; e < 3; ++e) {
             const ivp_compact_edge_t *ce = &ft[t].edges[e];
-            const ivp_compact_poly_point_t *pa = ivp_edge_get_start_point(ce, ledge);
-            const ivp_compact_poly_point_t *pb = ivp_edge_get_start_point(ivp_edge_get_next(ce), ledge);
-            const double ax = (double)pa->k[0], ay = (double)pa->k[1], az = (double)pa->k[2];
-            const double ex = (double)pb->k[0] - ax, ey = (double)pb->k[1] - ay, ez = (double)pb->k[2] - az;
-            const double el2 = ex * ex + ey * ey + ez * ez;
-            if (el2 <= 1.0e-14) continue;
-            double s = ((pt_os[0] - ax) * ex + (pt_os[1] - ay) * ey + (pt_os[2] - az) * ez) / el2;
-            if (s < 0.0) s = 0.0;
-            if (s > 1.0) s = 1.0;
-            const double dx = pt_os[0] - (ax + s * ex);
-            const double dy = pt_os[1] - (ay + s * ey);
-            const double dz = pt_os[2] - (az + s * ez);
-            const double d2 = dx * dx + dy * dy + dz * dz;
+            double d2;
+            if (!sq_weld_edge_candidate(ledge, ce, pt_os, n_os_d, best_ed2, NULL, &d2)) continue;
             if (d2 < best_ed2) {
                 best_ed2 = d2;
-                best_edge = ce;
+            }
+        }
+    }
+    if (best_ed2 >= 1.0e-4) return;
+
+    /* At a vertex shared by multiple edges (e.g. a real 90-deg exterior step lip
+     * crossing a welded sub-tile seam), pick the tied edge(s) most orthogonal to
+     * n_os so an exterior step-corner normal is never snapped to a perpendicular
+     * welded riser seam. Among equally orthogonal twin half-edges, prefer the
+     * clamped normal with minimum angular deviation from n_os. */
+    const double d2_tie = best_ed2 + 1.0e-7;
+    double best_align = 2.0;
+    for (int t = 0; t < nt; ++t) {
+        for (int e = 0; e < 3; ++e) {
+            const ivp_compact_edge_t *ce = &ft[t].edges[e];
+            double align;
+            if (!sq_weld_edge_candidate(ledge, ce, pt_os, n_os_d, d2_tie, &align, NULL)) continue;
+            if (align < best_align) best_align = align;
+        }
+    }
+
+    bool any_clamped = false;
+    double best_dot = -2.0;
+    float best_clamped_os[3] = { 0.0f, 0.0f, 0.0f };
+    for (int t = 0; t < nt; ++t) {
+        for (int e = 0; e < 3; ++e) {
+            const ivp_compact_edge_t *ce = &ft[t].edges[e];
+            double align;
+            if (!sq_weld_edge_candidate(ledge, ce, pt_os, n_os_d, d2_tie, &align, NULL)) continue;
+            if (align > best_align + 1.0e-3) continue;
+            float cand_os[3];
+            if (ivp_edge_weld_clamp_edge_normal(weld, ce, n_os, cand_os)) {
+                const double dot_c = n_os_d[0] * (double)cand_os[0] +
+                                     n_os_d[1] * (double)cand_os[1] +
+                                     n_os_d[2] * (double)cand_os[2];
+                if (!any_clamped || dot_c > best_dot) {
+                    any_clamped = true;
+                    best_dot = dot_c;
+                    best_clamped_os[0] = cand_os[0];
+                    best_clamped_os[1] = cand_os[1];
+                    best_clamped_os[2] = cand_os[2];
+                }
             }
         }
     }
 
-    float clamped_os[3];
-    if (best_edge && ivp_edge_weld_clamp_edge_normal(weld, best_edge, n_os, clamped_os)) {
-        const double c_d[3] = { (double)clamped_os[0], (double)clamped_os[1], (double)clamped_os[2] };
+    if (any_clamped) {
+        const double c_d[3] = {
+            (double)best_clamped_os[0],
+            (double)best_clamped_os[1],
+            (double)best_clamped_os[2]
+        };
         sq_xform_vec(obj_pose, c_d, io_normal_ws);
         (void)sq_norm3(io_normal_ws);
     }
 }
 
-/* Collect candidate terminal ledges overlapping an OS AABB (exact ledgetree walk) */
-#define SQ_MAX_CAND_LEDGES 512u
-typedef struct sq_ledge_bag {
-    const ivp_compact_ledge_t *ledges[SQ_MAX_CAND_LEDGES];
-    uint32_t                   count;
-} sq_ledge_bag_t;
-
-static void sq_collect_ledges_in_aabb_os(const ivp_surman_t *sm,
-                                         const double bmin_os[3],
-                                         const double bmax_os[3],
-                                         sq_ledge_bag_t *bag)
+/* Stream every candidate. Tree order need not match distance order. */
+static void sq_visit_ledges_in_aabb_os(const ivp_surman_t *sm,
+                                        const double bmin_os[3],
+                                        const double bmax_os[3],
+                                        ivp_surman_ledge_fn visit, void *ctx)
 {
-    bag->count = 0u;
     if (!sm) return;
+#if IVP_ENABLE_TERRAIN
+    if (ivp_surman_is_mutable_tiles(sm)) {
+        ivp_surman_mutable_tiles_collect_ledges_aabb_os(sm, bmin_os, bmax_os,
+                                                        visit, ctx);
+        return;
+    }
+#endif
     const ivp_compact_ledgetree_node_t *root = ivp_surman_get_ledgetree_root(sm);
     if (!root) {
         const ivp_compact_ledge_t *single = ivp_surman_get_single_convex(sm);
-        if (single) bag->ledges[bag->count++] = single;
+        if (single) {
+            visit(ctx, single);
+        } else {
+            const double mid[3] = {
+                0.5 * (bmin_os[0] + bmax_os[0]),
+                0.5 * (bmin_os[1] + bmax_os[1]),
+                0.5 * (bmin_os[2] + bmax_os[2])
+            };
+            const double hx = 0.5 * (bmax_os[0] - bmin_os[0]);
+            const double hy = 0.5 * (bmax_os[1] - bmin_os[1]);
+            const double hz = 0.5 * (bmax_os[2] - bmin_os[2]);
+            const double rad = sqrt(hx * hx + hy * hy + hz * hz) + 1.0e-3;
+            ivp_surman_get_all_ledges_within_radius(sm, mid, rad, NULL, NULL,
+                                                    visit, ctx);
+        }
         return;
     }
 
-    const double step = (double)IVP_COMPACT_BOUNDINGBOX_STEP_SIZE;
-    const ivp_compact_ledgetree_node_t *stack[128];
-    uint32_t sp = 0u;
-    stack[sp++] = root;
-
-    while (sp > 0u && bag->count < SQ_MAX_CAND_LEDGES) {
-        const ivp_compact_ledgetree_node_t *node = stack[--sp];
-        const double work2 = step * (double)node->radius;
-        const double ex = (double)node->box_sizes[0] * work2;
-        const double ey = (double)node->box_sizes[1] * work2;
-        const double ez = (double)node->box_sizes[2] * work2;
-        if ((double)node->center[0] + ex < bmin_os[0] || (double)node->center[0] - ex > bmax_os[0] ||
-            (double)node->center[1] + ey < bmin_os[1] || (double)node->center[1] - ey > bmax_os[1] ||
-            (double)node->center[2] + ez < bmin_os[2] || (double)node->center[2] - ez > bmax_os[2]) {
-            continue;
-        }
-        if (ivp_ledgetree_is_terminal(node)) {
-            bag->ledges[bag->count++] = ivp_ledgetree_get_compact_ledge(node);
-            continue;
-        }
-        const ivp_compact_ledgetree_node_t *left = ivp_ledgetree_left_son(node);
-        const ivp_compact_ledgetree_node_t *right = ivp_ledgetree_right_son(node);
-        if (sp + 2u <= 128u) {
-            stack[sp++] = right;
-            stack[sp++] = left;
-        }
-    }
+    ivp_ledgetree_collect_aabb_os(root, bmin_os, bmax_os, visit, ctx);
 }
 
 static void sq_world_aabb_to_os(const ivp_transform_r_t *xf,
@@ -1896,6 +1973,30 @@ static void sq_obj_world_sphere_at(const ivp_object_t *obj,
         return;
     }
 
+#if IVP_ENABLE_TERRAIN
+    if (ivp_surman_is_mutable_tiles(obj->surman)) {
+        double pmin[3], pmax[3];
+        if (!ivp_surman_mutable_tiles_get_populated_bounds_os(obj->surman, pmin, pmax)) {
+            out_center_ws[0] = (double)pose_obj->pos.k[0];
+            out_center_ws[1] = (double)pose_obj->pos.k[1];
+            out_center_ws[2] = (double)pose_obj->pos.k[2];
+            *out_radius = -1.0; /* empty terrain never overlaps */
+            return;
+        }
+        const double c_os[3] = {
+            0.5 * (pmin[0] + pmax[0]),
+            0.5 * (pmin[1] + pmax[1]),
+            0.5 * (pmin[2] + pmax[2])
+        };
+        const double hx = 0.5 * (pmax[0] - pmin[0]);
+        const double hy = 0.5 * (pmax[1] - pmin[1]);
+        const double hz = 0.5 * (pmax[2] - pmin[2]);
+        sq_xform_pt(pose_obj, c_os, out_center_ws);
+        *out_radius = sqrt(hx * hx + hy * hy + hz * hz) + (double)obj->extra_radius + 0.05;
+        return;
+    }
+#endif
+
     const ivp_compact_surface_t *surf = ivp_surman_get_polygon_surface(obj->surman);
     if (surf) {
         const ivp_compact_ledgetree_node_t *root = ivp_surface_get_ledgetree_root(surf);
@@ -1919,6 +2020,7 @@ static void sq_obj_world_sphere_at(const ivp_object_t *obj,
 static bool sq_sphere_overlaps_aabb(const double c[3], double r,
                                     const double bmin[3], const double bmax[3])
 {
+    if (r < 0.0) return false;
     return c[0] + r >= bmin[0] && c[0] - r <= bmax[0] &&
            c[1] + r >= bmin[1] && c[1] - r <= bmax[1] &&
            c[2] + r >= bmin[2] && c[2] - r <= bmax[2];
@@ -1929,6 +2031,21 @@ typedef void (*sq_rigid_convex_fn)(void *ctx,
                                    ivp_object_t *obj,
                                    const ivp_compact_ledge_t *ledge,
                                    const ivp_transform_r_t *pose);
+
+typedef struct sq_part_visit {
+    sq_rigid_convex_fn cb;
+    void *ctx;
+    ivp_object_t *obj;
+    sq_convex_t *target;
+} sq_part_visit_t;
+
+static void sq_visit_part(void *opaque, const ivp_compact_ledge_t *ledge)
+{
+    sq_part_visit_t *v = opaque;
+    if (ledge && ivp_sq_object_to_query_shape(v->obj, ledge, &v->target->shape)) {
+        v->cb(v->ctx, v->target, v->obj, ledge, &v->target->pose);
+    }
+}
 
 /* Unified rigid object convex-part dispatcher shared by shapecast_at and
  * collide_shape_at (eliminates duplicated Ball/Analytic/Ledge visit loops). */
@@ -1963,14 +2080,19 @@ static void sq_visit_rigid_convex_parts(ivp_object_t *obj,
         omin[k] -= (double)obj->extra_radius + 0.01;
         omax[k] += (double)obj->extra_radius + 0.01;
     }
-    sq_ledge_bag_t bag;
-    sq_collect_ledges_in_aabb_os(obj->surman, omin, omax, &bag);
-    for (uint32_t li = 0u; li < bag.count; ++li) {
-        if (ivp_sq_object_to_query_shape(obj, bag.ledges[li], &target.shape)) {
-            cb(ctx, &target, obj, bag.ledges[li], &pose);
-        }
-    }
+    sq_part_visit_t visit = { cb, ctx, obj, &target };
+    sq_visit_ledges_in_aabb_os(obj->surman, omin, omax, sq_visit_part, &visit);
 }
+
+#if IVP_ENABLE_SOFTBODY
+static bool sq_aabb_overlaps(const double amin[3], const double amax[3],
+                             const double bmin[3], const double bmax[3])
+{
+    return amax[0] >= bmin[0] && amin[0] <= bmax[0] &&
+           amax[1] >= bmin[1] && amin[1] <= bmax[1] &&
+           amax[2] >= bmin[2] && amin[2] <= bmax[2];
+}
+#endif
 
 #if IVP_ENABLE_SOFTBODY
 
@@ -2067,14 +2189,6 @@ static void sq_soft_aabb_at(const ivp_soft_system_t *sys,
     }
 }
 
-static bool sq_aabb_overlaps(const double amin[3], const double amax[3],
-                             const double bmin[3], const double bmax[3])
-{
-    return amax[0] >= bmin[0] && amin[0] <= bmax[0] &&
-           amax[1] >= bmin[1] && amin[1] <= bmax[1] &&
-           amax[2] >= bmin[2] && amin[2] <= bmax[2];
-}
-
 #endif /* IVP_ENABLE_SOFTBODY */
 
 /* ── Environment AT Raycast ─────────────────────────────────────────────── */
@@ -2088,6 +2202,10 @@ typedef struct sq_ray_ctx {
     const ivp_spatial_filter_t *filter;
     bool                        has_hit;
     ivp_shapecast_hit_t         best;
+#if IVP_ENABLE_SOFTBODY
+    uint64_t                    soft_seq;
+    double                      soft_toi, soft_pen;
+#endif
 } sq_ray_ctx_t;
 
 static bool sq_ray_obj_filter(void *opaque, ivp_object_t *obj)
@@ -2113,6 +2231,126 @@ static void sq_ray_record_rigid(sq_ray_ctx_t *ctx,
     ctx->best.rigid_object = obj;
     ctx->best.rigid_ledge = ledge;
 }
+
+static void sq_ray_test_ledge(sq_ray_ctx_t *ctx,
+                              ivp_object_t *obj,
+                              const ivp_transform_r_t *pose,
+                              const double ro_os[3],
+                              const double rd_os[3],
+                              bool has_extra,
+                              const ivp_compact_ledge_t *ledge)
+{
+    const double lim = ctx->has_hit ? (double)ctx->best.distance : ctx->max_d;
+
+    if (has_extra) {
+        sq_convex_t pt_a, target_b;
+        memset(&pt_a, 0, sizeof(pt_a));
+        memset(&target_b, 0, sizeof(target_b));
+        pt_a.shape = ivp_query_shape_sphere(IVP_REAL(0.0));
+        ivp_transform_identity(&pt_a.pose);
+        pt_a.pose.pos = ivp_vec3r((ivp_real_t)ctx->ro[0], (ivp_real_t)ctx->ro[1], (ivp_real_t)ctx->ro[2]);
+        target_b.shape = ivp_query_shape_ledge(ledge, (ivp_real_t)obj->extra_radius);
+        target_b.pose = *pose;
+        const double delta[3] = { ctx->rd[0] * lim, ctx->rd[1] * lim, ctx->rd[2] * lim };
+        double toi = 1.0, pt_ws[3], n_ws[3], pen = 0.0;
+        bool init_ov = false;
+        if (sq_gjk_shapecast_internal(&pt_a, delta, &target_b, &toi, pt_ws, n_ws, &init_ov, &pen) &&
+            !init_ov) {
+            const double dist = toi * lim;
+            if (!ctx->has_hit || dist < (double)ctx->best.distance) {
+                sq_apply_weld_to_hit(obj, ledge, pose, pt_ws, n_ws);
+                sq_ray_record_rigid(ctx, obj, ledge, dist, pt_ws, n_ws);
+            }
+        }
+        return;
+    }
+
+    const int nt = ivp_ledge_get_n_triangles(ledge);
+    const ivp_compact_triangle_t *ft = ivp_ledge_get_first_triangle(ledge);
+    const bool is_flat = (nt == 2);
+    const int tri_end = is_flat ? 1 : nt;
+    for (int ti = 0; ti < tri_end; ++ti) {
+        const ivp_compact_poly_point_t *q0 = ivp_edge_get_start_point(&ft[ti].edges[0], ledge);
+        const ivp_compact_poly_point_t *q1 = ivp_edge_get_start_point(&ft[ti].edges[1], ledge);
+        const ivp_compact_poly_point_t *q2 = ivp_edge_get_start_point(&ft[ti].edges[2], ledge);
+        const double v0[3] = { (double)q0->k[0], (double)q0->k[1], (double)q0->k[2] };
+        const double v1[3] = { (double)q1->k[0], (double)q1->k[1], (double)q1->k[2] };
+        const double v2[3] = { (double)q2->k[0], (double)q2->k[1], (double)q2->k[2] };
+        double t = 0.0, n_os[3];
+        const double best_now = ctx->has_hit ? (double)ctx->best.distance : ctx->max_d;
+        if (sq_ray_vs_tri_os(ro_os, rd_os, v0, v1, v2, best_now, is_flat, &t, n_os)) {
+            double n_ws[3];
+            sq_xform_vec(pose, n_os, n_ws);
+            (void)sq_norm3(n_ws);
+            const double pt[3] = {
+                ctx->ro[0] + t * ctx->rd[0],
+                ctx->ro[1] + t * ctx->rd[1],
+                ctx->ro[2] + t * ctx->rd[2]
+            };
+            sq_ray_record_rigid(ctx, obj, ledge, t, pt, n_ws);
+        }
+    }
+}
+
+typedef struct sq_ray_tile_ctx {
+    sq_ray_ctx_t            *ray_ctx;
+    ivp_object_t            *obj;
+    const ivp_transform_r_t *pose;
+    const double            *ro_os;
+    const double            *rd_os;
+    bool                     has_extra;
+} sq_ray_tile_ctx_t;
+
+static void sq_ray_visit_ledge(void *opaque, const ivp_compact_ledge_t *ledge)
+{
+    sq_ray_tile_ctx_t *v = opaque;
+    if (ledge) sq_ray_test_ledge(v->ray_ctx, v->obj, v->pose, v->ro_os, v->rd_os, v->has_extra, ledge);
+}
+
+#if IVP_ENABLE_TERRAIN
+
+static void sq_ray_visit_mutable_tile(void *opaque, const ivp_terrain_tile_asset_t *tile)
+{
+    sq_ray_tile_ctx_t *tctx = (sq_ray_tile_ctx_t *)opaque;
+    const ivp_compact_surface_t *surf = ivp_terrain_tile_surface(tile);
+    if (!surf) return;
+    const ivp_compact_ledgetree_node_t *root = ivp_surface_get_ledgetree_root(surf);
+    if (!root) return;
+
+    const double step = (double)IVP_COMPACT_BOUNDINGBOX_STEP_SIZE;
+    const ivp_compact_ledgetree_node_t *stack[128];
+    uint32_t sp = 0u;
+    stack[sp++] = root;
+    while (sp > 0u) {
+        const ivp_compact_ledgetree_node_t *node = stack[--sp];
+        const double lim = tctx->ray_ctx->has_hit
+                               ? (double)tctx->ray_ctx->best.distance
+                               : tctx->ray_ctx->max_d;
+        const double work2 = step * (double)node->radius;
+        const double ex = (double)node->box_sizes[0] * work2;
+        const double ey = (double)node->box_sizes[1] * work2;
+        const double ez = (double)node->box_sizes[2] * work2;
+        const double bmin[3] = { (double)node->center[0] - ex,
+                                 (double)node->center[1] - ey,
+                                 (double)node->center[2] - ez };
+        const double bmax[3] = { (double)node->center[0] + ex,
+                                 (double)node->center[1] + ey,
+                                 (double)node->center[2] + ez };
+        if (!ivp_ray_hits_aabb_os(tctx->ro_os, tctx->rd_os, lim, bmin, bmax)) continue;
+
+        if (ivp_ledgetree_is_terminal(node)) {
+            sq_ray_test_ledge(tctx->ray_ctx, tctx->obj, tctx->pose,
+                              tctx->ro_os, tctx->rd_os, false,
+                              ivp_ledgetree_get_compact_ledge(node));
+            continue;
+        }
+        if (sp + 2u <= 128u) {
+            stack[sp++] = ivp_ledgetree_right_son(node);
+            stack[sp++] = ivp_ledgetree_left_son(node);
+        }
+    }
+}
+#endif /* IVP_ENABLE_TERRAIN */
 
 static void sq_ray_visit_obj(void *opaque, ivp_object_t *obj)
 {
@@ -2187,6 +2425,18 @@ static void sq_ray_visit_obj(void *opaque, ivp_object_t *obj)
         return;
     }
 
+    const bool has_extra = obj->extra_radius > 1.0e-5f;
+    sq_ray_tile_ctx_t tctx = { ctx, obj, &pose, ro_os, rd_os, has_extra };
+
+#if IVP_ENABLE_TERRAIN
+    /* Mutable tiled terrain: direct 4-way Tile QBVH ray-slab traversal for long diagonal rays. */
+    if (!has_extra && ivp_surman_is_mutable_tiles(obj->surman)) {
+        ivp_surman_mutable_tiles_visit_ray_os(obj->surman, ro_os, rd_os, cur_max,
+                                              sq_ray_visit_mutable_tile, &tctx);
+        return;
+    }
+#endif
+
     /* Polygon / Trimesh: collect candidate ledges intersecting ray AABB in OS */
     double rmin_os[3], rmax_os[3];
     for (int k = 0; k < 3; ++k) {
@@ -2196,63 +2446,7 @@ static void sq_ray_visit_obj(void *opaque, ivp_object_t *obj)
         rmin_os[k] = (e0 < e1 ? e0 : e1) - pad;
         rmax_os[k] = (e0 > e1 ? e0 : e1) + pad;
     }
-    sq_ledge_bag_t bag;
-    sq_collect_ledges_in_aabb_os(obj->surman, rmin_os, rmax_os, &bag);
-
-    const bool has_extra = obj->extra_radius > 1.0e-5f;
-    for (uint32_t li = 0u; li < bag.count; ++li) {
-        const ivp_compact_ledge_t *ledge = bag.ledges[li];
-        const double lim = ctx->has_hit ? (double)ctx->best.distance : ctx->max_d;
-
-        if (has_extra) {
-            sq_convex_t pt_a, target_b;
-            memset(&pt_a, 0, sizeof(pt_a));
-            memset(&target_b, 0, sizeof(target_b));
-            pt_a.shape = ivp_query_shape_sphere(IVP_REAL(0.0));
-            ivp_transform_identity(&pt_a.pose);
-            pt_a.pose.pos = ivp_vec3r((ivp_real_t)ctx->ro[0], (ivp_real_t)ctx->ro[1], (ivp_real_t)ctx->ro[2]);
-            target_b.shape = ivp_query_shape_ledge(ledge, (ivp_real_t)obj->extra_radius);
-            target_b.pose = pose;
-            const double delta[3] = { ctx->rd[0] * lim, ctx->rd[1] * lim, ctx->rd[2] * lim };
-            double toi = 1.0, pt_ws[3], n_ws[3], pen = 0.0;
-            bool init_ov = false;
-            if (sq_gjk_shapecast_internal(&pt_a, delta, &target_b, &toi, pt_ws, n_ws, &init_ov, &pen) &&
-                !init_ov) {
-                const double dist = toi * lim;
-                if (!ctx->has_hit || dist < (double)ctx->best.distance) {
-                    sq_apply_weld_to_hit(obj, ledge, &pose, pt_ws, n_ws);
-                    sq_ray_record_rigid(ctx, obj, ledge, dist, pt_ws, n_ws);
-                }
-            }
-            continue;
-        }
-
-        const int nt = ivp_ledge_get_n_triangles(ledge);
-        const ivp_compact_triangle_t *ft = ivp_ledge_get_first_triangle(ledge);
-        const bool is_flat = (nt == 2);
-        const int tri_end = is_flat ? 1 : nt;
-        for (int ti = 0; ti < tri_end; ++ti) {
-            const ivp_compact_poly_point_t *q0 = ivp_edge_get_start_point(&ft[ti].edges[0], ledge);
-            const ivp_compact_poly_point_t *q1 = ivp_edge_get_start_point(&ft[ti].edges[1], ledge);
-            const ivp_compact_poly_point_t *q2 = ivp_edge_get_start_point(&ft[ti].edges[2], ledge);
-            const double v0[3] = { (double)q0->k[0], (double)q0->k[1], (double)q0->k[2] };
-            const double v1[3] = { (double)q1->k[0], (double)q1->k[1], (double)q1->k[2] };
-            const double v2[3] = { (double)q2->k[0], (double)q2->k[1], (double)q2->k[2] };
-            double t = 0.0, n_os[3];
-            const double best_now = ctx->has_hit ? (double)ctx->best.distance : ctx->max_d;
-            if (sq_ray_vs_tri_os(ro_os, rd_os, v0, v1, v2, best_now, is_flat, &t, n_os)) {
-                double n_ws[3];
-                sq_xform_vec(&pose, n_os, n_ws);
-                (void)sq_norm3(n_ws);
-                const double pt[3] = {
-                    ctx->ro[0] + t * ctx->rd[0],
-                    ctx->ro[1] + t * ctx->rd[1],
-                    ctx->ro[2] + t * ctx->rd[2]
-                };
-                sq_ray_record_rigid(ctx, obj, ledge, t, pt, n_ws);
-            }
-        }
-    }
+    sq_visit_ledges_in_aabb_os(obj->surman, rmin_os, rmax_os, sq_ray_visit_ledge, &tctx);
 }
 
 bool ivp_environment_raycast_at(const struct ivp_environment *env,
@@ -2786,6 +2980,14 @@ static bool sq_overlap_obj_filter(void *opaque, ivp_object_t *obj)
     return sq_object_passes_filter(obj, ctx->filter);
 }
 
+#if IVP_ENABLE_TERRAIN
+static void sq_overlap_ledge_hit(void *opaque, const ivp_compact_ledge_t *ledge)
+{
+    (void)ledge;
+    *(bool *)opaque = true;
+}
+#endif
+
 static void sq_overlap_visit_obj(void *opaque, ivp_object_t *obj)
 {
     sq_overlap_ctx_t *ctx = (sq_overlap_ctx_t *)opaque;
@@ -2795,6 +2997,21 @@ static void sq_overlap_visit_obj(void *opaque, ivp_object_t *obj)
     double sc[3], sr = 0.0;
     sq_obj_world_sphere_at(obj, ctx->at_time, &pose, sc, &sr);
     if (!sq_sphere_overlaps_aabb(sc, sr, ctx->box.bmin, ctx->box.bmax)) return;
+
+#if IVP_ENABLE_TERRAIN
+    if (ivp_surman_is_mutable_tiles(obj->surman)) {
+        double omin[3], omax[3];
+        sq_world_aabb_to_os(&pose, ctx->box.bmin, ctx->box.bmax, omin, omax);
+        for (int k = 0; k < 3; ++k) {
+            omin[k] -= (double)obj->extra_radius + 0.01;
+            omax[k] += (double)obj->extra_radius + 0.01;
+        }
+        bool any_ledge = false;
+        ivp_surman_mutable_tiles_collect_ledges_aabb_os(
+            obj->surman, omin, omax, sq_overlap_ledge_hit, &any_ledge);
+        if (!any_ledge) return;
+    }
+#endif
 
     if (ctx->entries && ctx->total < ctx->max_entries) {
         memset(&ctx->entries[ctx->total], 0, sizeof(ctx->entries[ctx->total]));

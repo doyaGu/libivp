@@ -21,6 +21,9 @@
 #include "collision/ivp_spatial_query_internal.h"
 #include "dynamics/ivp_env_pipeline.h"
 #include "solver/ivp_friction_internal.h"
+#if IVP_ENABLE_TERRAIN
+#include "geometry/ivp_surman_mutable_tiles_internal.h"
+#endif
 #include <ivp/geometry/ivp_compact_ledge_geom.h>
 #include <ivp/geometry/ivp_ledgetree.h>
 #include <ivp/geometry/ivp_surman.h>
@@ -1051,6 +1054,24 @@ static void mp_visit_terminal_ledges(const ivp_surman_t *sm,
         visit(ctx, single);
         return;
     }
+
+#if IVP_ENABLE_TERRAIN
+    if (ivp_surman_is_mutable_tiles(sm)) {
+        const double bmin_os[3] = {
+            center_os[0] - query_radius,
+            center_os[1] - query_radius,
+            center_os[2] - query_radius
+        };
+        const double bmax_os[3] = {
+            center_os[0] + query_radius,
+            center_os[1] + query_radius,
+            center_os[2] + query_radius
+        };
+        ivp_surman_mutable_tiles_collect_ledges_aabb_os(
+            sm, bmin_os, bmax_os, visit, ctx);
+        return;
+    }
+#endif
 
     const ivp_compact_ledgetree_node_t *root = ivp_surman_get_ledgetree_root(sm);
     if (!root) {

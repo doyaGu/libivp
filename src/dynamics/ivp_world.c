@@ -19,6 +19,10 @@
 #include <ivp/math/ivp_transform.h>
 
 #include "base/ivp_arena_internal.h"
+#if IVP_ENABLE_TERRAIN
+#include "collision/ivp_mindist_region_internal.h"
+#include "geometry/ivp_surman_mutable_tiles_internal.h"
+#endif
 #include "dynamics/ivp_env_pipeline.h"
 #include "dynamics/ivp_world_arena.h"
 #include "dynamics/ivp_world_shape_internal.h"
@@ -27,6 +31,7 @@
 #include "softbody/ivp_soft_internal.h"
 #endif
 
+#include <float.h>
 #include <math.h>
 #include <stdalign.h>
 #include <stdatomic.h>
@@ -47,6 +52,7 @@ typedef struct world_body_slot {
     uint8_t       awake;         /* 1 = currently linked in awake list */
     uint8_t       listen_collisions;
     uint8_t       unmovable;
+    uint8_t       terrain_owned; /* 1 = backing static body owned by ivp_terrain_h_t */
 } world_body_slot_t;
 
 typedef struct world_joint_record {
@@ -88,6 +94,23 @@ typedef struct world_liquid_slot {
     uint32_t               gen;
     uint32_t               next_free;
 } world_liquid_slot_t;
+
+#if IVP_ENABLE_TERRAIN
+typedef struct world_terrain_record {
+    uint32_t                   slot;
+    uint32_t                   gen;
+    bool                       alive;
+    ivp_body_h_t               body;
+    ivp_surman_mutable_tiles_t surman;
+    ivp_terrain_update_stats_t last_update;
+} world_terrain_record_t;
+
+typedef struct world_terrain_slot {
+    world_terrain_record_t *rec;
+    uint32_t                gen;
+    uint32_t                next_free;
+} world_terrain_slot_t;
+#endif
 
 #if IVP_ENABLE_SOFTBODY
 typedef struct world_soft_slot {
@@ -139,6 +162,13 @@ typedef struct world_state {
     uint32_t                  liquid_count;
     uint32_t                  liquid_free_head;
 
+#if IVP_ENABLE_TERRAIN
+    world_terrain_slot_t     *terrains;
+    uint32_t                  terrain_cap;
+    uint32_t                  terrain_count;
+    uint32_t                  terrain_free_head;
+#endif
+
     ivp_world_event_t        *events;
     uint32_t                  event_cap;
     uint32_t                  event_head;
@@ -163,31 +193,50 @@ typedef struct world_state {
 
 struct ivp_world_snapshot {
     _Alignas(64) atomic_uint_fast32_t refcount;
-    ivp_world_image_t  image;
-    ivp_shape_t      **shapes;
-    size_t             shape_count;
-#if IVP_ENABLE_SOFTBODY
-    ivp_soft_mesh_t  **soft_meshes;
-    size_t             soft_mesh_count;
-    size_t             no_reloc_span_count;
+    ivp_world_image_t          image;
+    ivp_shape_t              **shapes;
+    size_t                     shape_count;
+#if IVP_ENABLE_TERRAIN
+    ivp_terrain_tile_asset_t **tile_assets;
+    size_t                     tile_asset_count;
 #endif
-    uint64_t           psi_count;
-    ivp_time_t         time;
+    size_t                     no_reloc_span_count;
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_mesh_t          **soft_meshes;
+    size_t                     soft_mesh_count;
+#endif
+    uint64_t                   psi_count;
+    ivp_time_t                 time;
 };
 
+#if IVP_ENABLE_TERRAIN
+/* Host stack, outside the snapshot. A builder may grow the body's slot
+ * table or update another terrain, but its own record must remain valid. */
+typedef struct world_tile_build {
+    const world_terrain_record_t *terrain;
+    const struct world_tile_build *parent;
+} world_tile_build_t;
+#endif
+
 struct ivp_world {
-    ivp_world_arena_t    *arena;
-    ivp_world_snapshot_t *last_snap;
-    ivp_world_snapshot_t *prepared;
-    ivp_shape_t         **retained_shapes;
-    size_t                retained_count;
-    size_t                retained_cap;
+    ivp_world_arena_t         *arena;
+    ivp_world_snapshot_t      *last_snap;
+    ivp_world_snapshot_t      *prepared;
+    ivp_shape_t              **retained_shapes;
+    size_t                     retained_count;
+    size_t                     retained_cap;
+#if IVP_ENABLE_TERRAIN
+    const world_tile_build_t *tile_build;
+    ivp_terrain_tile_asset_t **retained_tile_assets;
+    size_t                     retained_tile_asset_count;
+    size_t                     retained_tile_asset_cap;
+#endif
+    ivp_no_reloc_span_t       *no_reloc_scratch;
+    size_t                     no_reloc_scratch_cap;
 #if IVP_ENABLE_SOFTBODY
-    ivp_soft_mesh_t     **retained_soft_meshes;
-    size_t                retained_soft_mesh_count;
-    size_t                retained_soft_mesh_cap;
-    ivp_no_reloc_span_t  *no_reloc_scratch;
-    size_t                no_reloc_scratch_cap;
+    ivp_soft_mesh_t          **retained_soft_meshes;
+    size_t                     retained_soft_mesh_count;
+    size_t                     retained_soft_mesh_cap;
 #endif
 };
 
@@ -235,6 +284,80 @@ static bool world_reserve_shapes(ivp_world_t *world, size_t needed)
     world->retained_cap = new_cap;
     return true;
 }
+
+#if IVP_ENABLE_TERRAIN
+static bool world_pin_tile_asset(ivp_world_t *world, ivp_terrain_tile_asset_t *tile)
+{
+    if (!tile) return true;
+    for (size_t i = 0u; i < world->retained_tile_asset_count; ++i) {
+        if (world->retained_tile_assets[i] == tile) return true;
+    }
+    if (world->retained_tile_asset_count == world->retained_tile_asset_cap) {
+        size_t new_cap = world->retained_tile_asset_cap ? world->retained_tile_asset_cap * 2u : 16u;
+        const ivp_allocator_t *host = ivp_default_allocator();
+        ivp_terrain_tile_asset_t **arr = (ivp_terrain_tile_asset_t **)ivp_realloc(
+            host, world->retained_tile_assets,
+            world->retained_tile_asset_cap * sizeof(*arr),
+            new_cap * sizeof(*arr));
+        if (!arr) return false;
+        world->retained_tile_assets = arr;
+        world->retained_tile_asset_cap = new_cap;
+    }
+    world->retained_tile_assets[world->retained_tile_asset_count++] =
+        ivp_terrain_tile_retain(tile);
+    return true;
+}
+
+static bool world_reserve_tile_assets(ivp_world_t *world, size_t needed)
+{
+    if (needed <= world->retained_tile_asset_cap) return true;
+    size_t new_cap = world->retained_tile_asset_cap ? world->retained_tile_asset_cap : 16u;
+    while (new_cap < needed) new_cap *= 2u;
+    const ivp_allocator_t *host = ivp_default_allocator();
+    ivp_terrain_tile_asset_t **arr = (ivp_terrain_tile_asset_t **)ivp_realloc(
+        host, world->retained_tile_assets,
+        world->retained_tile_asset_cap * sizeof(*arr),
+        new_cap * sizeof(*arr));
+    if (!arr) return false;
+    world->retained_tile_assets = arr;
+    world->retained_tile_asset_cap = new_cap;
+    return true;
+}
+
+static void world_maybe_unpin_tile_asset(ivp_world_t *world,
+                                         const world_state_t *ws,
+                                         ivp_terrain_tile_asset_t *tile)
+{
+    if (!world || !ws || !tile) return;
+    for (uint32_t i = 0u; i < ws->terrain_cap; ++i) {
+        const world_terrain_record_t *rec = ws->terrains[i].rec;
+        if (!rec || !rec->alive || !rec->surman.tiles) continue;
+        for (uint32_t t = 0u; t < rec->surman.tile_count; ++t) {
+            if (rec->surman.tiles[t] == tile) return;
+        }
+    }
+    for (size_t i = 0u; i < world->retained_tile_asset_count; ++i) {
+        if (world->retained_tile_assets[i] == tile) {
+            world->retained_tile_assets[i] =
+                world->retained_tile_assets[world->retained_tile_asset_count - 1u];
+            world->retained_tile_asset_count--;
+            ivp_terrain_tile_release(tile);
+            return;
+        }
+    }
+}
+
+static inline world_terrain_record_t *world_get_terrain_rec(const world_state_t *ws,
+                                                            ivp_terrain_h_t h)
+{
+    if (!ws || !ws->terrains || !ivp_terrain_h_is_valid(h) || h.slot >= ws->terrain_cap) {
+        return NULL;
+    }
+    world_terrain_slot_t *s = &ws->terrains[h.slot];
+    if (!s->rec || !s->rec->alive || s->gen != h.gen) return NULL;
+    return s->rec;
+}
+#endif
 
 /* ── Internal body/joint/liquid slot lookup ─────────────────────────────── */
 
@@ -529,6 +652,7 @@ static void world_on_object_deleted(ivp_listener_object_t *self, ivp_event_objec
 #endif
     bs->alive = 0u;
     bs->awake = 0u;
+    bs->terrain_owned = 0u;
     bs->prev_awake = UINT32_MAX;
     bs->next_awake = UINT32_MAX;
     bs->obj = NULL;
@@ -833,6 +957,9 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
     ws->awake_count = 0u;
     ws->joint_free_head = UINT32_MAX;
     ws->liquid_free_head = UINT32_MAX;
+#if IVP_ENABLE_TERRAIN
+    ws->terrain_free_head = UINT32_MAX;
+#endif
 #if IVP_ENABLE_SOFTBODY
     ws->soft_free_head = UINT32_MAX;
     ws->soft_anchor_free_head = UINT32_MAX;
@@ -931,6 +1058,19 @@ void ivp_world_destroy(ivp_world_t *world)
         ivp_free(host, world->retained_shapes,
                  world->retained_cap * sizeof(*world->retained_shapes));
     }
+#if IVP_ENABLE_TERRAIN
+    if (world->retained_tile_assets) {
+        for (size_t i = 0; i < world->retained_tile_asset_count; ++i) {
+            ivp_terrain_tile_release(world->retained_tile_assets[i]);
+        }
+        ivp_free(host, world->retained_tile_assets,
+                 world->retained_tile_asset_cap * sizeof(*world->retained_tile_assets));
+    }
+#endif
+    if (world->no_reloc_scratch) {
+        ivp_free(host, world->no_reloc_scratch,
+                 world->no_reloc_scratch_cap * sizeof(*world->no_reloc_scratch));
+    }
 #if IVP_ENABLE_SOFTBODY
     if (world->retained_soft_meshes) {
         for (size_t i = 0; i < world->retained_soft_mesh_count; ++i) {
@@ -938,10 +1078,6 @@ void ivp_world_destroy(ivp_world_t *world)
         }
         ivp_free(host, world->retained_soft_meshes,
                  world->retained_soft_mesh_cap * sizeof(*world->retained_soft_meshes));
-    }
-    if (world->no_reloc_scratch) {
-        ivp_free(host, world->no_reloc_scratch,
-                 world->no_reloc_scratch_cap * sizeof(*world->no_reloc_scratch));
     }
 #endif
     ivp_world_arena_destroy(world->arena);
@@ -1142,6 +1278,26 @@ uint64_t ivp_world_state_hash(const ivp_world_t *world)
         h = world_fnv_float(h, w.k[1]);
         h = world_fnv_float(h, w.k[2]);
     }
+#if IVP_ENABLE_TERRAIN
+    if (ws->terrain_count > 0u) {
+        h = world_fnv_bytes(h, &ws->terrain_count, sizeof(ws->terrain_count));
+        for (uint32_t i = 0u; i < ws->terrain_cap; ++i) {
+            const world_terrain_record_t *rec = ws->terrains[i].rec;
+            if (!rec || !rec->alive) continue;
+            h = world_fnv_bytes(h, &i, sizeof(i));
+            h = world_fnv_bytes(h, &rec->gen, sizeof(rec->gen));
+            h = world_fnv_bytes(h, &rec->surman.populated_tiles, sizeof(uint32_t));
+            h = world_fnv_bytes(h, &rec->surman.total_ledges, sizeof(uint32_t));
+            for (uint32_t ti = 0u; ti < rec->surman.tile_count; ++ti) {
+                const ivp_terrain_tile_asset_t *ta = rec->surman.tiles[ti];
+                if (!ta) continue;
+                const uint64_t th = ivp_terrain_tile_content_hash(ta);
+                h = world_fnv_bytes(h, &ti, sizeof(ti));
+                h = world_fnv_bytes(h, &th, sizeof(th));
+            }
+        }
+    }
+#endif
 #if IVP_ENABLE_SOFTBODY
     /* Only fold soft bodies when live so pure rigid worlds match bit-for-bit! */
     if (ws->soft_count > 0u) {
@@ -1244,6 +1400,7 @@ ivp_body_h_t ivp_world_create_body(ivp_world_t *world,
     bs->shape = desc->shape;
     bs->alive = 1u;
     bs->unmovable = desc->unmovable ? 1u : 0u;
+    bs->terrain_owned = 0u;
     bs->awake = 0u;
     bs->prev_awake = UINT32_MAX;
     bs->next_awake = UINT32_MAX;
@@ -1303,6 +1460,10 @@ ivp_result_t ivp_world_destroy_body(ivp_world_t *world, ivp_body_h_t body)
     if (!bs) {
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
+    }
+    if (bs->terrain_owned) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_ERR_INVALID_STATE;
     }
     ivp_object_t *obj = bs->obj;
     ivp_environment_destroy_object(ws->env, obj);
@@ -1565,6 +1726,14 @@ ivp_result_t ivp_world_body_beam(ivp_world_t *world,
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
     }
+#if IVP_ENABLE_TERRAIN
+    for (const world_tile_build_t *b = world->tile_build; b; b = b->parent) {
+        if (b->terrain->body.slot == body.slot) {
+            ivp_world_arena_tls_leave(scope);
+            return IVP_ERR_INVALID_STATE;
+        }
+    }
+#endif
     ivp_object_beam_to_new_position(bs->obj, quat_ws, pos_ws, optimize_repeated);
     ivp_world_arena_tls_leave(scope);
     return IVP_OK;
@@ -2538,6 +2707,7 @@ static bool world_collect_no_reloc_spans(const ivp_world_t *world,
 {
     const uintptr_t base_u = (uintptr_t)ivp_world_arena_base(world->arena);
     const size_t used = ivp_world_arena_used(world->arena);
+    (void)used;
     if (ws->body_client_ids && ws->body_cap > 0u) {
         size_t start = (size_t)((uintptr_t)ws->body_client_ids - base_u);
         if (!world_no_reloc_push(list, start, start + (size_t)ws->body_cap * sizeof(uint64_t), allow_alloc)) {
@@ -2550,6 +2720,24 @@ static bool world_collect_no_reloc_spans(const ivp_world_t *world,
             return false;
         }
     }
+#if IVP_ENABLE_TERRAIN
+    if (ws->terrain_count > 0u && ws->terrains) {
+        for (uint32_t i = 0u; i < ws->terrain_cap; ++i) {
+            const world_terrain_record_t *rec = ws->terrains[i].rec;
+            if (!rec || !rec->alive) continue;
+            size_t needed = ivp_surman_mutable_tiles_collect_no_reloc_spans(
+                &rec->surman, base_u, used, NULL, 0u);
+            if (needed > 0u) {
+                if (!world_no_reloc_reserve(list, list->count + needed, allow_alloc)) {
+                    return false;
+                }
+                size_t added = ivp_surman_mutable_tiles_collect_no_reloc_spans(
+                    &rec->surman, base_u, used, list->spans + list->count, list->cap - list->count);
+                list->count += added;
+            }
+        }
+    }
+#endif
 #if IVP_ENABLE_SOFTBODY
     if (ws->soft_client_ids && ws->soft_cap > 0u) {
         size_t start = (size_t)((uintptr_t)ws->soft_client_ids - base_u);
@@ -2569,14 +2757,11 @@ static bool world_collect_no_reloc_spans(const ivp_world_t *world,
             list->count += added;
         }
     }
-#else
-    (void)used;
 #endif
     world_no_reloc_sort(list->spans, list->count);
     return true;
 }
 
-#if IVP_ENABLE_SOFTBODY
 static bool world_reserve_no_reloc_scratch(ivp_world_t *world, size_t needed)
 {
     if (needed <= 64u || needed <= world->no_reloc_scratch_cap) return true;
@@ -2591,6 +2776,31 @@ static bool world_reserve_no_reloc_scratch(ivp_world_t *world, size_t needed)
     world->no_reloc_scratch = arr;
     world->no_reloc_scratch_cap = new_cap;
     return true;
+}
+
+#if IVP_ENABLE_TERRAIN || IVP_ENABLE_SOFTBODY
+static size_t world_count_no_reloc_spans(const ivp_world_t *world, const world_state_t *ws)
+{
+    const uintptr_t base_u = (uintptr_t)ivp_world_arena_base(world->arena);
+    const size_t used = ivp_world_arena_used(world->arena);
+    size_t total = 2u; /* body_client_ids + events */
+#if IVP_ENABLE_TERRAIN
+    if (ws->terrain_count > 0u && ws->terrains) {
+        for (uint32_t i = 0u; i < ws->terrain_cap; ++i) {
+            const world_terrain_record_t *rec = ws->terrains[i].rec;
+            if (!rec || !rec->alive) continue;
+            total += ivp_surman_mutable_tiles_collect_no_reloc_spans(
+                &rec->surman, base_u, used, NULL, 0u);
+        }
+    }
+#endif
+#if IVP_ENABLE_SOFTBODY
+    if (ws->soft_client_ids && ws->soft_cap > 0u) total += 1u;
+    if (ws->env && ws->env->pl && ws->env->pl->soft_system) {
+        total += ivp_soft_system_collect_no_reloc_spans(ws->env, base_u, used, NULL, 0u);
+    }
+#endif
+    return total;
 }
 #endif
 
@@ -2702,6 +2912,54 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
         ivp_free(host, tmp, (size_t)ws->body_count * sizeof(*tmp));
     }
 
+#if IVP_ENABLE_TERRAIN
+    if (ws->terrain_count > 0u && ws->terrains) {
+        size_t max_tiles = 0u;
+        for (uint32_t i = 0u; i < ws->terrain_cap; ++i) {
+            const world_terrain_record_t *rec = ws->terrains[i].rec;
+            if (rec && rec->alive) max_tiles += rec->surman.populated_tiles;
+        }
+        if (max_tiles > 0u) {
+            ivp_terrain_tile_asset_t **tmp = (ivp_terrain_tile_asset_t **)ivp_alloc(
+                host, max_tiles * sizeof(*tmp));
+            if (!tmp) {
+                ivp_world_snapshot_release(snap);
+                ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+                return NULL;
+            }
+            size_t unique_tiles = 0u;
+            for (uint32_t i = 0u; i < ws->terrain_cap; ++i) {
+                const world_terrain_record_t *rec = ws->terrains[i].rec;
+                if (!rec || !rec->alive || !rec->surman.tiles) continue;
+                for (uint32_t t = 0u; t < rec->surman.tile_count; ++t) {
+                    ivp_terrain_tile_asset_t *ta = rec->surman.tiles[t];
+                    if (!ta) continue;
+                    bool seen = false;
+                    for (size_t k = 0u; k < unique_tiles; ++k) {
+                        if (tmp[k] == ta) { seen = true; break; }
+                    }
+                    if (!seen && unique_tiles < max_tiles) tmp[unique_tiles++] = ta;
+                }
+            }
+            if (unique_tiles > 0u) {
+                snap->tile_assets = (ivp_terrain_tile_asset_t **)ivp_alloc(
+                    host, unique_tiles * sizeof(*snap->tile_assets));
+                if (!snap->tile_assets) {
+                    ivp_free(host, tmp, max_tiles * sizeof(*tmp));
+                    ivp_world_snapshot_release(snap);
+                    ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+                    return NULL;
+                }
+                for (size_t k = 0u; k < unique_tiles; ++k) {
+                    snap->tile_assets[k] = ivp_terrain_tile_retain(tmp[k]);
+                }
+                snap->tile_asset_count = unique_tiles;
+            }
+            ivp_free(host, tmp, max_tiles * sizeof(*tmp));
+        }
+    }
+#endif
+
 #if IVP_ENABLE_SOFTBODY
     if (ws->soft_count > 0u) {
         ivp_soft_mesh_t **tmp = (ivp_soft_mesh_t **)ivp_alloc(
@@ -2747,9 +3005,13 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
         return NULL;
     }
-#if IVP_ENABLE_SOFTBODY
     snap->no_reloc_span_count = nrl.count;
-#endif
+    if (!world_reserve_no_reloc_scratch(world, nrl.count + 8u)) {
+        world_no_reloc_destroy(&nrl);
+        ivp_world_snapshot_release(snap);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
 
     const ivp_world_image_t *parent_img =
         parent ? &parent->image
@@ -2810,11 +3072,16 @@ ivp_result_t ivp_world_prepare_restore(ivp_world_t *world,
     if (!world_reserve_shapes(world, snap->shape_count)) {
         return IVP_ERR_OUT_OF_MEMORY;
     }
-#if IVP_ENABLE_SOFTBODY
-    if (!world_reserve_soft_meshes(world, snap->soft_mesh_count)) {
+#if IVP_ENABLE_TERRAIN
+    if (!world_reserve_tile_assets(world, snap->tile_asset_count)) {
         return IVP_ERR_OUT_OF_MEMORY;
     }
+#endif
     if (!world_reserve_no_reloc_scratch(world, snap->no_reloc_span_count + 8u)) {
+        return IVP_ERR_OUT_OF_MEMORY;
+    }
+#if IVP_ENABLE_SOFTBODY
+    if (!world_reserve_soft_meshes(world, snap->soft_mesh_count)) {
         return IVP_ERR_OUT_OF_MEMORY;
     }
 #endif
@@ -2829,12 +3096,10 @@ bool ivp_world_matches_snapshot(const ivp_world_t *world,
     const world_state_t *ws = world_state_of(world);
     world_no_reloc_list_t nrl;
     world_no_reloc_init(&nrl);
-#if IVP_ENABLE_SOFTBODY
     if (world->no_reloc_scratch && world->no_reloc_scratch_cap > nrl.cap) {
         nrl.spans = world->no_reloc_scratch;
         nrl.cap = world->no_reloc_scratch_cap;
     }
-#endif
     /* Allocation-free guarantee (docs/WORLD_API.md): never heap-allocates here. */
     if (!world_collect_no_reloc_spans(world, ws, &nrl, false)) {
         return false;
@@ -2845,6 +3110,9 @@ bool ivp_world_matches_snapshot(const ivp_world_t *world,
 ivp_result_t ivp_world_restore(ivp_world_t *world,
                                const ivp_world_snapshot_t *snap)
 {
+#if IVP_ENABLE_TERRAIN
+    if (world && world->tile_build) return IVP_ERR_INVALID_STATE;
+#endif
     ivp_result_t prep = ivp_world_prepare_restore(world, snap);
     if (prep != IVP_OK) return prep;
 
@@ -2860,6 +3128,19 @@ ivp_result_t ivp_world_restore(ivp_world_t *world,
         world->retained_shapes[i] = snap->shapes[i];
     }
     world->retained_count = snap->shape_count;
+
+#if IVP_ENABLE_TERRAIN
+    for (size_t i = 0; i < snap->tile_asset_count; ++i) {
+        ivp_terrain_tile_retain(snap->tile_assets[i]);
+    }
+    for (size_t i = 0; i < world->retained_tile_asset_count; ++i) {
+        ivp_terrain_tile_release(world->retained_tile_assets[i]);
+    }
+    for (size_t i = 0; i < snap->tile_asset_count; ++i) {
+        world->retained_tile_assets[i] = snap->tile_assets[i];
+    }
+    world->retained_tile_asset_count = snap->tile_asset_count;
+#endif
 
 #if IVP_ENABLE_SOFTBODY
     for (size_t i = 0; i < snap->soft_mesh_count; ++i) {
@@ -2906,6 +3187,15 @@ void ivp_world_snapshot_release(ivp_world_snapshot_t *snap)
             ivp_free(ivp_default_allocator(), snap->shapes,
                      snap->shape_count * sizeof(*snap->shapes));
         }
+#if IVP_ENABLE_TERRAIN
+        if (snap->tile_assets) {
+            for (size_t i = 0; i < snap->tile_asset_count; ++i) {
+                ivp_terrain_tile_release(snap->tile_assets[i]);
+            }
+            ivp_free(ivp_default_allocator(), snap->tile_assets,
+                     snap->tile_asset_count * sizeof(*snap->tile_assets));
+        }
+#endif
 #if IVP_ENABLE_SOFTBODY
         if (snap->soft_meshes) {
             for (size_t i = 0; i < snap->soft_mesh_count; ++i) {
@@ -2934,6 +3224,9 @@ void ivp_world_snapshot_get_stats(const ivp_world_snapshot_t *snap,
     out->snapshot_own_bytes = sizeof(struct ivp_world_snapshot) +
                               snap->image.page_count * sizeof(ivp_cow_page_t *) +
                               snap->shape_count * sizeof(ivp_shape_t *) +
+#if IVP_ENABLE_TERRAIN
+                              snap->tile_asset_count * sizeof(ivp_terrain_tile_asset_t *) +
+#endif
 #if IVP_ENABLE_SOFTBODY
                               snap->soft_mesh_count * sizeof(ivp_soft_mesh_t *) +
 #endif
@@ -2943,6 +3236,9 @@ void ivp_world_snapshot_get_stats(const ivp_world_snapshot_t *snap,
                            + snap->soft_mesh_count
 #endif
                            ;
+#if IVP_ENABLE_TERRAIN
+    out->retained_tile_assets = snap->tile_asset_count;
+#endif
     out->psi_count = snap->psi_count;
     out->time = snap->time;
 }
@@ -3145,7 +3441,7 @@ ivp_soft_h_t ivp_world_create_softbody(ivp_world_t *world,
         return ivp_soft_invalid();
     }
     ivp_soft_system_set_event_sink(ws->env, world_on_soft_event);
-    if (!world_reserve_no_reloc_scratch(world, (size_t)ws->soft_count + 16u)) {
+    if (!world_reserve_no_reloc_scratch(world, world_count_no_reloc_spans(world, ws) + 64u)) {
         (void)ivp_softbody_destroy(ws->env, env_h);
         ivp_world_arena_tls_leave(scope);
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
@@ -3423,6 +3719,637 @@ bool ivp_world_softbody_raycast_at(ivp_world_t *world,
 }
 #endif
 
+static void *world_scratch_acquire(void *stack_buf,
+                                   size_t stack_cap,
+                                   size_t count,
+                                   size_t elem_size,
+                                   bool *out_heap)
+{
+    *out_heap = false;
+    if (count <= stack_cap) return stack_buf;
+    if (elem_size == 0u || count > SIZE_MAX / elem_size) return NULL;
+    void *ptr = ivp_alloc(ivp_default_allocator(), count * elem_size);
+    if (ptr) *out_heap = true;
+    return ptr;
+}
+
+static void world_scratch_release(void *ptr, size_t count, size_t elem_size, bool heap)
+{
+    if (heap && ptr) {
+        ivp_free(ivp_default_allocator(), ptr, count * elem_size);
+    }
+}
+
+#if IVP_ENABLE_TERRAIN
+/* ── Mutable tiled terrain on ivp_world_t ───────────────────────────────── */
+
+static bool world_grow_terrains(world_state_t *ws, uint32_t new_cap)
+{
+    const ivp_allocator_t *ra = ivp_world_global_allocator();
+    world_terrain_slot_t *next = (world_terrain_slot_t *)ivp_alloc(
+        ra, (size_t)new_cap * sizeof(*next));
+    if (!next) return false;
+    memset(next, 0, (size_t)new_cap * sizeof(*next));
+    if (ws->terrains && ws->terrain_cap > 0u) {
+        memcpy(next, ws->terrains, (size_t)ws->terrain_cap * sizeof(*next));
+        ivp_free(ra, ws->terrains, (size_t)ws->terrain_cap * sizeof(*ws->terrains));
+    }
+    for (uint32_t i = ws->terrain_cap; i < new_cap; ++i) {
+        next[i].gen = 1u;
+        next[i].next_free = (i + 1u < new_cap) ? (i + 1u) : ws->terrain_free_head;
+    }
+    ws->terrain_free_head = ws->terrain_cap;
+    ws->terrains = next;
+    ws->terrain_cap = new_cap;
+    return true;
+}
+
+static void world_aabb_ws_to_os(const ivp_transform_r_t *pose,
+                                const double min_ws[3],
+                                const double max_ws[3],
+                                double out_min_os[3],
+                                double out_max_os[3])
+{
+    out_min_os[0] = out_min_os[1] = out_min_os[2] = DBL_MAX;
+    out_max_os[0] = out_max_os[1] = out_max_os[2] = -DBL_MAX;
+    for (int mask = 0; mask < 8; ++mask) {
+        ivp_vec3r_t p_ws = ivp_vec3r(
+            (ivp_real_t)((mask & 1) ? max_ws[0] : min_ws[0]),
+            (ivp_real_t)((mask & 2) ? max_ws[1] : min_ws[1]),
+            (ivp_real_t)((mask & 4) ? max_ws[2] : min_ws[2]));
+        ivp_vec3r_t p_os;
+        ivp_transform_inv_point(&p_os, pose, &p_ws);
+        for (int k = 0; k < 3; ++k) {
+            const double v = (double)p_os.k[k];
+            if (v < out_min_os[k]) out_min_os[k] = v;
+            if (v > out_max_os[k]) out_max_os[k] = v;
+        }
+    }
+}
+
+/* Test each oriented tile after inverse-transforming the query for broadphase. */
+static bool world_tile_intersects_region(const ivp_transform_r_t *pose,
+                                         const float lo[3], const float hi[3],
+                                         const double min_ws[3], const double max_ws[3])
+{
+    const ivp_dirty_tile_box_t box = {
+        { (double)lo[0], (double)lo[1], (double)lo[2] },
+        { (double)hi[0], (double)hi[1], (double)hi[2] }
+    };
+    return ivp_region_tile_overlaps_aabb(pose, &box, min_ws, max_ws);
+}
+
+static bool world_terrain_is_building(const ivp_world_t *world, ivp_terrain_h_t terrain)
+{
+    const world_terrain_record_t *rec = world_get_terrain_rec(world_state_of(world), terrain);
+    for (const world_tile_build_t *b = world->tile_build; b; b = b->parent) {
+        if (b->terrain == rec) return true;
+    }
+    return false;
+}
+
+typedef struct world_dirty_tiles_ctx {
+    ivp_terrain_tile_asset_t *const *tiles;
+    size_t                           count;
+} world_dirty_tiles_ctx_t;
+
+static bool world_terrain_edge_in_old_tiles(const ivp_compact_edge_t *edge, void *opaque)
+{
+    const world_dirty_tiles_ctx_t *ctx = (const world_dirty_tiles_ctx_t *)opaque;
+    if (!ctx || !edge) return false;
+    for (size_t i = 0u; i < ctx->count; ++i) {
+        if (ctx->tiles[i] && ivp_terrain_tile_owns_edge(ctx->tiles[i], edge)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void world_prune_unreferenced_tile_assets(ivp_world_t *world, const world_state_t *ws)
+{
+    size_t i = 0u;
+    while (i < world->retained_tile_asset_count) {
+        ivp_terrain_tile_asset_t *ta = world->retained_tile_assets[i];
+        bool used = false;
+        for (uint32_t ti = 0u; ti < ws->terrain_cap && !used; ++ti) {
+            const world_terrain_record_t *rec = ws->terrains[ti].rec;
+            if (!rec || !rec->alive || !rec->surman.tiles) continue;
+            for (uint32_t k = 0u; k < rec->surman.tile_count; ++k) {
+                if (rec->surman.tiles[k] == ta) {
+                    used = true;
+                    break;
+                }
+            }
+        }
+        if (!used) {
+            world->retained_tile_assets[i] =
+                world->retained_tile_assets[world->retained_tile_asset_count - 1u];
+            world->retained_tile_asset_count--;
+            ivp_terrain_tile_release(ta);
+        } else {
+            ++i;
+        }
+    }
+}
+
+void ivp_terrain_desc_init(ivp_terrain_desc_t *desc)
+{
+    if (!desc) return;
+    memset(desc, 0, sizeof(*desc));
+    desc->tiles_x = 1u;
+    desc->tiles_y = 1u;
+    desc->tiles_z = 1u;
+    desc->tile_size[0] = 16.0f;
+    desc->tile_size[1] = 16.0f;
+    desc->tile_size[2] = 16.0f;
+    desc->orientation = ivp_quatr_identity();
+    desc->material = ivp_material_default();
+    desc->layer_mask = 0xFFFFFFFFu;
+    desc->listen_collisions = true;
+}
+
+ivp_terrain_h_t ivp_world_create_terrain(ivp_world_t *world,
+                                         const ivp_terrain_desc_t *desc,
+                                         ivp_result_t *result)
+{
+    if (!world || !desc || desc->tiles_x == 0u || desc->tiles_y == 0u || desc->tiles_z == 0u ||
+        !(desc->tile_size[0] > 0.0f) || !(desc->tile_size[1] > 0.0f) || !(desc->tile_size[2] > 0.0f)) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return ivp_terrain_invalid();
+    }
+
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    const ivp_allocator_t *ra = ivp_world_global_allocator();
+
+    if (ws->terrain_free_head == UINT32_MAX) {
+        uint32_t next_cap = ws->terrain_cap ? ws->terrain_cap * 2u : 4u;
+        if (!world_grow_terrains(ws, next_cap)) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return ivp_terrain_invalid();
+        }
+    }
+    if (ws->body_free_head == UINT32_MAX) {
+        uint32_t next_cap = ws->body_cap ? ws->body_cap * 2u : 64u;
+        if (!world_grow_bodies(ws, next_cap)) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return ivp_terrain_invalid();
+        }
+    }
+
+    world_terrain_record_t *rec = (world_terrain_record_t *)ivp_alloc(ra, sizeof(*rec));
+    if (!rec) {
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return ivp_terrain_invalid();
+    }
+    memset(rec, 0, sizeof(*rec));
+
+    ivp_surman_mutable_tiles_desc_t sdesc;
+    ivp_surman_mutable_tiles_desc_init(&sdesc);
+    sdesc.tiles_x = desc->tiles_x;
+    sdesc.tiles_y = desc->tiles_y;
+    sdesc.tiles_z = desc->tiles_z;
+    for (int k = 0; k < 3; ++k) {
+        sdesc.origin_os[k] = desc->origin_os[k];
+        sdesc.tile_size[k] = desc->tile_size[k];
+    }
+
+    ivp_result_t sres = ivp_surman_mutable_tiles_init(&rec->surman, &sdesc, ra);
+    if (sres != IVP_OK) {
+        ivp_free(ra, rec, sizeof(*rec));
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, sres);
+        return ivp_terrain_invalid();
+    }
+    ivp_surman_mutable_tiles_set_external_pinning(&rec->surman, true);
+
+    uint32_t bslot = ws->body_free_head;
+    ws->body_free_head = ws->bodies[bslot].next_free;
+
+    ivp_object_template_t tmpl;
+    ivp_object_template_init(&tmpl);
+    tmpl.type = IVP_OBJECT_POLYGON;
+    tmpl.mass = IVP_REAL(1.0);
+    tmpl.position = desc->position;
+    tmpl.orientation = desc->orientation;
+    tmpl.material = desc->material;
+    tmpl.physical_unmoveable = true;
+    tmpl.enable_collision_detection = true;
+    tmpl.start_in_simulation = false;
+    tmpl.name = NULL;
+    tmpl.client_data = (void *)(uintptr_t)(bslot + 1u);
+
+    ws->body_client_ids[bslot] = desc->client_id;
+    world_body_slot_t *bs = &ws->bodies[bslot];
+    bs->shape = NULL;
+    bs->alive = 1u;
+    bs->unmovable = 1u;
+    bs->terrain_owned = 1u;
+    bs->awake = 0u;
+    bs->prev_awake = UINT32_MAX;
+    bs->next_awake = UINT32_MAX;
+    bs->listen_collisions = desc->listen_collisions ? 1u : 0u;
+
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
+    ivp_object_t *obj = ivp_environment_create_object(ws->env, &tmpl, &rec->surman.base);
+    if (!obj || ivp_world_arena_failures(world->arena) != failures_before) {
+        const ivp_result_t cause =
+            ivp_world_arena_failures(world->arena) != failures_before
+                ? IVP_ERR_OUT_OF_MEMORY
+                : IVP_ERR_INVALID_ARG;
+        if (obj) {
+            /* Link slot before destroying so world_on_object_deleted reclaims it cleanly. */
+            const bool saved_rec = ws->record_events;
+            ws->record_events = false;
+            bs->obj = obj;
+            ws->body_count++;
+            ivp_environment_destroy_object(ws->env, obj);
+            ws->record_events = saved_rec;
+        } else {
+            bs->alive = 0u;
+            bs->terrain_owned = 0u;
+            bs->next_free = ws->body_free_head;
+            ws->body_free_head = bslot;
+            ws->body_client_ids[bslot] = 0u;
+        }
+        ivp_surman_mutable_tiles_destroy(&rec->surman);
+        ivp_free(ra, rec, sizeof(*rec));
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, cause);
+        return ivp_terrain_invalid();
+    }
+
+    bs->obj = obj;
+    ws->body_count++;
+    if (desc->collision_group != 0) {
+        ivp_object_set_collision_group(obj, desc->collision_group);
+    }
+    if (desc->layer_mask != 0xFFFFFFFFu) {
+        ivp_object_set_layer_mask(obj, desc->layer_mask);
+    }
+
+    uint32_t tslot = ws->terrain_free_head;
+    ws->terrain_free_head = ws->terrains[tslot].next_free;
+    rec->slot = tslot;
+    rec->gen = ws->terrains[tslot].gen;
+    rec->alive = true;
+    rec->body.slot = bslot;
+    rec->body.gen = bs->gen;
+    ws->terrains[tslot].rec = rec;
+    ws->terrain_count++;
+
+    if (!world_reserve_no_reloc_scratch(world, world_count_no_reloc_spans(world, ws) + 64u)) {
+        const bool saved_rec = ws->record_events;
+        ws->record_events = false;
+        ws->terrains[tslot].rec = NULL;
+        ws->terrains[tslot].next_free = ws->terrain_free_head;
+        ws->terrain_free_head = tslot;
+        ws->terrain_count--;
+        ivp_environment_destroy_object(ws->env, obj);
+        ws->record_events = saved_rec;
+        ivp_surman_mutable_tiles_destroy(&rec->surman);
+        ivp_free(ra, rec, sizeof(*rec));
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return ivp_terrain_invalid();
+    }
+
+    ivp_terrain_h_t h;
+    h.slot = tslot;
+    h.gen = rec->gen;
+    ivp_world_arena_tls_leave(scope);
+    ivp_result_set(result, IVP_OK);
+    return h;
+}
+
+ivp_result_t ivp_world_destroy_terrain(ivp_world_t *world, ivp_terrain_h_t terrain)
+{
+    if (!world) return IVP_ERR_INVALID_ARG;
+    if (world_terrain_is_building(world, terrain)) return IVP_ERR_INVALID_STATE;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_terrain_record_t *rec = world_get_terrain_rec(ws, terrain);
+    if (!rec) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_NOT_FOUND;
+    }
+
+    world_body_slot_t *bs = world_get_body_slot(ws, rec->body);
+    if (bs && bs->obj) {
+        ivp_environment_destroy_object(ws->env, bs->obj);
+    }
+
+    rec->alive = false;
+    ivp_surman_mutable_tiles_destroy(&rec->surman);
+    ivp_free(ivp_world_global_allocator(), rec, sizeof(*rec));
+
+    ws->terrains[terrain.slot].rec = NULL;
+    ws->terrains[terrain.slot].gen++;
+    if (ws->terrains[terrain.slot].gen == 0u) ws->terrains[terrain.slot].gen = 1u;
+    ws->terrains[terrain.slot].next_free = ws->terrain_free_head;
+    ws->terrain_free_head = terrain.slot;
+    if (ws->terrain_count > 0u) ws->terrain_count--;
+
+    ivp_world_arena_tls_leave(scope);
+    world_prune_unreferenced_tile_assets(world, ws);
+    return IVP_OK;
+}
+
+bool ivp_world_terrain_is_alive(const ivp_world_t *world, ivp_terrain_h_t terrain)
+{
+    return world && world_get_terrain_rec(world_state_of(world), terrain) != NULL;
+}
+
+size_t ivp_world_terrain_count(const ivp_world_t *world)
+{
+    return world ? (size_t)world_state_of(world)->terrain_count : 0u;
+}
+
+ivp_body_h_t ivp_world_terrain_get_body(const ivp_world_t *world, ivp_terrain_h_t terrain)
+{
+    if (!world) return ivp_body_invalid();
+    const world_terrain_record_t *rec = world_get_terrain_rec(world_state_of(world), terrain);
+    return rec ? rec->body : ivp_body_invalid();
+}
+
+ivp_terrain_tile_asset_t *ivp_world_terrain_get_tile(const ivp_world_t *world,
+                                                     ivp_terrain_h_t terrain,
+                                                     uint32_t tx,
+                                                     uint32_t ty,
+                                                     uint32_t tz)
+{
+    if (!world) return NULL;
+    const world_terrain_record_t *rec = world_get_terrain_rec(world_state_of(world), terrain);
+    if (!rec) return NULL;
+    return ivp_surman_mutable_tiles_get_tile(&rec->surman, tx, ty, tz);
+}
+
+ivp_result_t ivp_world_terrain_set_tile(ivp_world_t *world,
+                                        ivp_terrain_h_t terrain,
+                                        uint32_t tx,
+                                        uint32_t ty,
+                                        uint32_t tz,
+                                        ivp_terrain_tile_asset_t *tile,
+                                        ivp_terrain_update_stats_t *out_stats)
+{
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!world) return IVP_ERR_INVALID_ARG;
+
+    if (world_terrain_is_building(world, terrain)) return IVP_ERR_INVALID_STATE;
+    world_state_t *ws = world_state_of(world);
+    world_terrain_record_t *rec = world_get_terrain_rec(ws, terrain);
+    if (!rec) return IVP_NOT_FOUND;
+    if (tx >= rec->surman.tiles_x || ty >= rec->surman.tiles_y || tz >= rec->surman.tiles_z) {
+        return IVP_ERR_INVALID_ARG;
+    }
+
+    world_body_slot_t *bs = world_get_body_slot(ws, rec->body);
+    if (!bs || !bs->obj) return IVP_ERR_INVALID_STATE;
+
+    ivp_terrain_tile_asset_t *old_tile =
+        ivp_surman_mutable_tiles_get_tile(&rec->surman, tx, ty, tz);
+    if (old_tile == tile) {
+        memset(&rec->last_update, 0, sizeof(rec->last_update));
+        return IVP_OK;
+    }
+
+    /* Pre-reserve enough no_reloc scratch for the swapped tile + 6 neighbors' seam welds */
+    if (!world_reserve_no_reloc_scratch(world, world_count_no_reloc_spans(world, ws) + 32u)) {
+        return IVP_ERR_OUT_OF_MEMORY;
+    }
+    if (tile && !world_pin_tile_asset(world, tile)) {
+        return IVP_ERR_OUT_OF_MEMORY;
+    }
+
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+
+    ivp_dirty_tile_box_t box;
+    (void)ivp_surman_mutable_tiles_tile_dirty_bounds_os(
+        &rec->surman, tx, ty, tz, old_tile, tile, box.min_os, box.max_os);
+    ivp_transform_r_t pose;
+    ivp_object_get_m_world_f_object_AT(bs->obj, &pose);
+    const ivp_dirty_region_t region = { &pose, &box, 1u };
+
+    const uint32_t id = ivp_mutable_tile_index(&rec->surman, tx, ty, tz);
+    ivp_seam_patch_t patch[7];
+    size_t npatch;
+    const ivp_result_t rc = ivp_mutable_prepare_seams(&rec->surman, &id, &tile, 1u, patch, &npatch);
+    if (rc != IVP_OK) {
+        ivp_world_arena_tls_leave(scope);
+        world_maybe_unpin_tile_asset(world, ws, tile);
+        return rc;
+    }
+
+    ivp_terrain_tile_asset_t *old_arr[1] = { old_tile };
+    world_dirty_tiles_ctx_t old_ctx = { old_arr, old_tile ? 1u : 0u };
+
+    ivp_region_invalidation_t inv;
+    ivp_mindist_region_begin_invalidation(&inv, bs->obj, &region,
+                                          world_terrain_edge_in_old_tiles, &old_ctx);
+    (void)ivp_surman_mutable_tiles_swap_tile_raw(&rec->surman, id, tile);
+    ivp_mutable_commit_seams(&rec->surman, patch, npatch);
+    ivp_mindist_region_end_invalidation(&inv);
+
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_system_wake_region(ws->env, &region);
+#endif
+
+    rec->last_update.tiles_updated = 1u;
+    rec->last_update.invalidated_contacts = inv.invalidated_contacts;
+    rec->last_update.invalidated_mindists = inv.invalidated_mindists;
+    rec->last_update.woken_bodies = inv.woken_bodies;
+    if (out_stats) *out_stats = rec->last_update;
+
+    ivp_world_arena_tls_leave(scope);
+    if (old_tile) world_maybe_unpin_tile_asset(world, ws, old_tile);
+    return IVP_OK;
+}
+
+ivp_result_t ivp_world_terrain_update_region(ivp_world_t *world,
+                                             ivp_terrain_h_t terrain,
+                                             const ivp_vec3r_t *dirty_min_ws,
+                                             const ivp_vec3r_t *dirty_max_ws,
+                                             ivp_terrain_tile_builder_fn builder_cb,
+                                             void *user_ctx,
+                                             ivp_terrain_update_stats_t *out_stats)
+{
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!world || !dirty_min_ws || !dirty_max_ws || !builder_cb) {
+        return IVP_ERR_INVALID_ARG;
+    }
+
+    if (world_terrain_is_building(world, terrain)) return IVP_ERR_INVALID_STATE;
+    world_state_t *ws = world_state_of(world);
+    world_terrain_record_t *rec = world_get_terrain_rec(ws, terrain);
+    if (!rec) return IVP_NOT_FOUND;
+    world_body_slot_t *bs = world_get_body_slot(ws, rec->body);
+    if (!bs || !bs->obj) return IVP_ERR_INVALID_STATE;
+
+    double dmin_ws[3], dmax_ws[3];
+    for (int k = 0; k < 3; ++k) {
+        const double a = (double)dirty_min_ws->k[k];
+        const double b = (double)dirty_max_ws->k[k];
+        dmin_ws[k] = a < b ? a : b;
+        dmax_ws[k] = a > b ? a : b;
+    }
+
+    ivp_transform_r_t pose;
+    ivp_object_get_m_world_f_object_AT(bs->obj, &pose);
+    double dmin_os[3], dmax_os[3];
+    world_aabb_ws_to_os(&pose, dmin_ws, dmax_ws, dmin_os, dmax_os);
+
+    for (int k = 0; k < 3; ++k) {
+        if (!ivp_is_finite_double(dmin_os[k]) || !ivp_is_finite_double(dmax_os[k])) {
+            return IVP_ERR_INVALID_ARG;
+        }
+    }
+    const size_t capacity = ivp_mutable_dirty_ids(&rec->surman, dmin_os, dmax_os, NULL);
+    if (!capacity) {
+        memset(&rec->last_update, 0, sizeof(rec->last_update));
+        return IVP_OK;
+    }
+
+    ivp_result_t rc = IVP_ERR_OUT_OF_MEMORY;
+    uint32_t stack_ids[64];
+    ivp_seam_patch_t stack_patch[64];
+    ivp_dirty_tile_box_t stack_boxes[64];
+    bool heap_ids, heap_patch, heap_boxes;
+    ivp_dirty_tile_box_t *boxes = world_scratch_acquire(
+        stack_boxes, 64u, capacity, sizeof(*boxes), &heap_boxes);
+    uint32_t *ids = world_scratch_acquire(stack_ids, 64u, capacity, sizeof(*ids), &heap_ids);
+    const size_t halo_tiles = capacity * 7u;
+    ivp_seam_patch_t *patch = world_scratch_acquire(
+        stack_patch, 64u, halo_tiles, sizeof(*patch), &heap_patch);
+    ivp_terrain_tile_asset_t *stack_new[64];
+    ivp_terrain_tile_asset_t *stack_old[64];
+    bool heap_new = false, heap_old = false;
+    ivp_terrain_tile_asset_t **new_tiles = (ivp_terrain_tile_asset_t **)world_scratch_acquire(
+        stack_new, 64u, capacity, sizeof(*new_tiles), &heap_new);
+    ivp_terrain_tile_asset_t **old_tiles = (ivp_terrain_tile_asset_t **)world_scratch_acquire(
+        stack_old, 64u, capacity, sizeof(*old_tiles), &heap_old);
+    if (!ids || !patch || !boxes || !new_tiles || !old_tiles) goto free_scratch;
+    (void)ivp_mutable_dirty_ids(&rec->surman, dmin_os, dmax_os, ids);
+
+    /* Phase A: filter in ID order. Geometry can extend beyond its grid cell. */
+    size_t num_dirty = 0;
+    const world_tile_build_t build = { rec, world->tile_build };
+    for (size_t idx = 0; idx < capacity; ++idx) {
+        const uint32_t tx = ids[idx] % rec->surman.tiles_x;
+        const uint32_t ty = (ids[idx] / rec->surman.tiles_x) % rec->surman.tiles_y;
+        const uint32_t tz = ids[idx] / (rec->surman.tiles_x * rec->surman.tiles_y);
+        float bmin_f[3], bmax_f[3];
+        (void)ivp_surman_mutable_tiles_tile_bounds_os(&rec->surman, tx, ty, tz, bmin_f, bmax_f);
+        ivp_terrain_tile_asset_t *old = ivp_surman_mutable_tiles_get_tile(&rec->surman, tx, ty, tz);
+        if (!world_tile_intersects_region(&pose, bmin_f, bmax_f, dmin_ws, dmax_ws)) {
+            if (!old) continue;
+            float lo[3], hi[3];
+            ivp_terrain_tile_get_aabb(old, lo, hi);
+            if (!world_tile_intersects_region(&pose, lo, hi, dmin_ws, dmax_ws)) continue;
+        }
+        ids[num_dirty] = ids[idx];
+        old_tiles[num_dirty] = old;
+        world->tile_build = &build;
+        new_tiles[num_dirty] = builder_cb(tx, ty, tz, bmin_f, bmax_f, user_ctx);
+        world->tile_build = build.parent;
+        (void)ivp_surman_mutable_tiles_tile_dirty_bounds_os(
+            &rec->surman, tx, ty, tz, old, new_tiles[num_dirty],
+            boxes[num_dirty].min_os, boxes[num_dirty].max_os);
+        ++num_dirty;
+    }
+
+    if (!num_dirty) {
+        memset(&rec->last_update, 0, sizeof(rec->last_update));
+        rc = IVP_OK;
+        goto free_scratch;
+    }
+    /* Adding a body in the callback can relocate the entire slot table. */
+    bs = world_get_body_slot(ws, rec->body);
+    if (!bs || !bs->obj) {
+        rc = IVP_ERR_INVALID_STATE;
+        goto release_tiles;
+    }
+    if (!world_reserve_no_reloc_scratch(
+            world, world_count_no_reloc_spans(world, ws) + halo_tiles * 3u + 32u)) {
+        goto release_tiles;
+    }
+    for (size_t i = 0; i < num_dirty; ++i) {
+        if (!world_pin_tile_asset(world, new_tiles[i])) goto release_tiles;
+    }
+
+    const ivp_dirty_region_t region = { &pose, boxes, num_dirty };
+
+    /* Phase B: Atomic surgical invalidation -> batch swap & QBVH refit -> batch seam weld -> selective wake */
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    size_t npatch;
+    rc = ivp_mutable_prepare_seams(&rec->surman, ids, new_tiles, num_dirty, patch, &npatch);
+    if (rc != IVP_OK) {
+        ivp_world_arena_tls_leave(scope);
+        goto release_tiles;
+    }
+    world_dirty_tiles_ctx_t old_ctx = { old_tiles, num_dirty };
+    ivp_region_invalidation_t inv;
+    ivp_mindist_region_begin_invalidation(&inv, bs->obj, &region,
+                                          world_terrain_edge_in_old_tiles, &old_ctx);
+
+    for (size_t j = 0; j < num_dirty; ++j) {
+        (void)ivp_surman_mutable_tiles_swap_tile_raw(&rec->surman, ids[j], new_tiles[j]);
+    }
+    ivp_mutable_commit_seams(&rec->surman, patch, npatch);
+    ivp_mindist_region_end_invalidation(&inv);
+
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_system_wake_region(ws->env, &region);
+#endif
+
+    rec->last_update.tiles_updated = (uint32_t)num_dirty;
+    rec->last_update.invalidated_contacts = inv.invalidated_contacts;
+    rec->last_update.invalidated_mindists = inv.invalidated_mindists;
+    rec->last_update.woken_bodies = inv.woken_bodies;
+    if (out_stats) *out_stats = rec->last_update;
+
+    ivp_world_arena_tls_leave(scope);
+
+release_tiles:
+    for (size_t i = 0; i < num_dirty; ++i) {
+        if (new_tiles[i]) ivp_terrain_tile_release(new_tiles[i]);
+    }
+    if (rc != IVP_OK) {
+        world_prune_unreferenced_tile_assets(world, ws);
+    } else {
+        for (size_t i = 0; i < num_dirty; ++i) {
+            if (old_tiles[i]) world_maybe_unpin_tile_asset(world, ws, old_tiles[i]);
+        }
+    }
+free_scratch:
+    world_scratch_release(boxes, capacity, sizeof(*boxes), heap_boxes);
+    world_scratch_release(ids, capacity, sizeof(*ids), heap_ids);
+    world_scratch_release(patch, halo_tiles, sizeof(*patch), heap_patch);
+    world_scratch_release(new_tiles, capacity, sizeof(*new_tiles), heap_new);
+    world_scratch_release(old_tiles, capacity, sizeof(*old_tiles), heap_old);
+    return rc;
+}
+
+ivp_result_t ivp_world_terrain_get_stats(const ivp_world_t *world,
+                                         ivp_terrain_h_t terrain,
+                                         ivp_terrain_stats_t *out_stats)
+{
+    if (!world || !out_stats) return IVP_ERR_INVALID_ARG;
+    const world_terrain_record_t *rec = world_get_terrain_rec(world_state_of(world), terrain);
+    if (!rec) return IVP_NOT_FOUND;
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->tiles_x = rec->surman.tiles_x;
+    out_stats->tiles_y = rec->surman.tiles_y;
+    out_stats->tiles_z = rec->surman.tiles_z;
+    out_stats->populated_tiles = rec->surman.populated_tiles;
+    out_stats->total_ledges = rec->surman.total_ledges;
+    out_stats->last_update = rec->last_update;
+    return IVP_OK;
+}
+#endif /* IVP_ENABLE_TERRAIN */
+
 /* ── World-level AT-synchronized spatial queries (generational handles) ─── */
 
 static void world_translate_spatial_filter(const world_state_t *ws,
@@ -3506,27 +4433,6 @@ static void world_resolve_hit_target(const world_state_t *ws,
         world_resolve_soft_handle(ws, soft_handle, out_soft, out_cid);
     }
 #endif
-}
-
-static void *world_scratch_acquire(void *stack_buf,
-                                   size_t stack_cap,
-                                   size_t count,
-                                   size_t elem_size,
-                                   bool *out_heap)
-{
-    *out_heap = false;
-    if (count <= stack_cap) return stack_buf;
-    if (elem_size == 0u || count > SIZE_MAX / elem_size) return NULL;
-    void *ptr = ivp_alloc(ivp_default_allocator(), count * elem_size);
-    if (ptr) *out_heap = true;
-    return ptr;
-}
-
-static void world_scratch_release(void *ptr, size_t count, size_t elem_size, bool heap)
-{
-    if (heap && ptr) {
-        ivp_free(ivp_default_allocator(), ptr, count * elem_size);
-    }
 }
 
 static void world_convert_shapecast_hit(const world_state_t *ws,

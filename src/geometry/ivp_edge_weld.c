@@ -98,6 +98,7 @@ typedef struct ew_tri_entry {
     double                        occ_u_max;
     double                        occ_v_min;
     double                        occ_v_max;
+    bool                          is_primary;
     bool                          is_two_tri_back;
     bool                          is_fully_internal;
     bool                          is_partially_internal;
@@ -425,7 +426,7 @@ ivp_edge_weld_t *ivp_edge_weld_create_from_raw(
 }
 
 static bool ew_find_twin_exterior(const ew_tri_entry_t *tris,
-                                  uint32_t tri_count,
+                                  uint32_t primary_tri_count,
                                   const ew_edge_entry_t *ea,
                                   const ew_tri_entry_t *ta,
                                   const char *surf_base,
@@ -437,7 +438,7 @@ static bool ew_find_twin_exterior(const ew_tri_entry_t *tris,
     if (!ew_tri_outward_normal(ta->ledge, opp_tri, out_n, opp_p, NULL)) return false;
 
     const uint32_t opp_off = (uint32_t)((const char *)opp_tri - surf_base);
-    for (uint32_t ti = 0u; ti < tri_count; ++ti) {
+    for (uint32_t ti = 0u; ti < primary_tri_count; ++ti) {
         if (tris[ti].tri_offset == opp_off) {
             return !tris[ti].is_fully_internal && !tris[ti].is_two_tri_back;
         }
@@ -445,15 +446,18 @@ static bool ew_find_twin_exterior(const ew_tri_entry_t *tris,
     return true;
 }
 
-ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
-                                     const ivp_allocator_t *allocator,
-                                     ivp_result_t *result)
+static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
+                                      const ivp_compact_surface_t *const *neighbors,
+                                      uint32_t neighbor_count,
+                                      const ivp_allocator_t *allocator,
+                                      ivp_result_t *result)
 {
     if (!surface) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
     if (!allocator) allocator = ivp_default_allocator();
+    const ivp_allocator_t *scratch = ivp_default_allocator();
     const ivp_compact_ledgetree_node_t *root = ivp_surface_get_ledgetree_root(surface);
     if (!root) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
@@ -462,16 +466,22 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
 
     ew_ledge_list_t ledges;
     memset(&ledges, 0, sizeof(ledges));
-    ledges.alloc = allocator;
+    ledges.alloc = scratch;
     ew_collect_ledges_rec(root, &ledges);
+    const uint32_t primary_ledge_count = ledges.count;
+    for (uint32_t ni = 0u; ni < neighbor_count && !ledges.oom; ++ni) {
+        if (!neighbors || !neighbors[ni]) continue;
+        const ivp_compact_ledgetree_node_t *nroot = ivp_surface_get_ledgetree_root(neighbors[ni]);
+        if (nroot) ew_collect_ledges_rec(nroot, &ledges);
+    }
     if (ledges.oom) {
-        if (ledges.items) ivp_free(allocator, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
+        if (ledges.items) ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
         return NULL;
     }
 
-    if (ledges.count <= 1u) {
-        if (ledges.items) ivp_free(allocator, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
+    if (primary_ledge_count == 0u || ledges.count <= 1u) {
+        if (ledges.items) ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
         return ivp_edge_weld_create_from_raw(surface, NULL, 0u, NULL, 0u, NULL, 0u, allocator, result);
     }
 
@@ -481,25 +491,30 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
         if (nt > 0) total_tris += (uint32_t)nt;
     }
     if (total_tris == 0u) {
-        ivp_free(allocator, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
+        ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
         return ivp_edge_weld_create_from_raw(surface, NULL, 0u, NULL, 0u, NULL, 0u, allocator, result);
     }
 
-    ew_tri_entry_t *tris = (ew_tri_entry_t *)ivp_alloc(allocator, (size_t)total_tris * sizeof(*tris));
-    ew_edge_entry_t *edges = (ew_edge_entry_t *)ivp_alloc(allocator, (size_t)total_tris * 3u * sizeof(*edges));
+    ew_tri_entry_t *tris = (ew_tri_entry_t *)ivp_alloc(scratch, (size_t)total_tris * sizeof(*tris));
+    ew_edge_entry_t *edges = (ew_edge_entry_t *)ivp_alloc(scratch, (size_t)total_tris * 3u * sizeof(*edges));
     if (!tris || !edges) {
-        if (tris) ivp_free(allocator, tris, (size_t)total_tris * sizeof(*tris));
-        if (edges) ivp_free(allocator, edges, (size_t)total_tris * 3u * sizeof(*edges));
-        ivp_free(allocator, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
+        if (tris) ivp_free(scratch, tris, (size_t)total_tris * sizeof(*tris));
+        if (edges) ivp_free(scratch, edges, (size_t)total_tris * 3u * sizeof(*edges));
+        ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
         return NULL;
     }
 
     uint32_t tri_count = 0u;
     uint32_t edge_count = 0u;
+    uint32_t primary_tri_count = 0u;
+    uint32_t primary_edge_count = 0u;
+    double prim_bmin[3] = {  1.0e30,  1.0e30,  1.0e30 };
+    double prim_bmax[3] = { -1.0e30, -1.0e30, -1.0e30 };
     const char *surf_base = (const char *)surface;
 
     for (uint32_t li = 0u; li < ledges.count; ++li) {
+        const bool is_prim = (li < primary_ledge_count);
         const ivp_compact_ledge_t *l = ledges.items[li];
         const int nt = ivp_ledge_get_n_triangles(l);
         const ivp_compact_triangle_t *ft = ivp_ledge_get_first_triangle(l);
@@ -509,7 +524,8 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
             te->ledge = l;
             te->tri = &ft[ti];
             te->ledge_id = li;
-            te->tri_offset = (uint32_t)((const char *)&ft[ti] - surf_base);
+            te->is_primary = is_prim;
+            te->tri_offset = is_prim ? (uint32_t)((const char *)&ft[ti] - surf_base) : 0u;
             te->is_two_tri_back = (nt == 2 && ti == 1);
             te->occ_u_min =  1.0e30;
             te->occ_u_max = -1.0e30;
@@ -527,13 +543,24 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
                 te->bmin[c] = mn;
                 te->bmax[c] = mx;
             }
+            if (is_prim) {
+                for (int c = 0; c < 3; ++c) {
+                    if (te->bmin[c] < prim_bmin[c]) prim_bmin[c] = te->bmin[c];
+                    if (te->bmax[c] > prim_bmax[c]) prim_bmax[c] = te->bmax[c];
+                }
+            } else {
+                /* Skip neighbor triangles far from the primary surface boundary */
+                if (!ew_aabb_overlap(te->bmin, te->bmax, prim_bmin, prim_bmax, 1.0e-2)) {
+                    continue;
+                }
+            }
             const uint32_t cur_t = tri_count++;
             for (uint32_t ei = 0u; ei < 3u; ++ei) {
                 const uint32_t en = (ei + 1u) % 3u;
                 ew_edge_entry_t *ee = &edges[edge_count];
                 ee->tri_idx = cur_t;
                 ee->local_edge = ei;
-                ee->edge_offset = (uint32_t)((const char *)&ft[ti].edges[ei] - surf_base);
+                ee->edge_offset = is_prim ? (uint32_t)((const char *)&ft[ti].edges[ei] - surf_base) : 0u;
                 ee->ledge_id = li;
                 for (int c = 0; c < 3; ++c) {
                     ee->a[c] = te->p[ei][c];
@@ -552,11 +579,22 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
                 }
             }
         }
+        if (li + 1u == primary_ledge_count) {
+            primary_tri_count = tri_count;
+            primary_edge_count = edge_count;
+        }
+    }
+
+    if (primary_tri_count == 0u || primary_edge_count == 0u) {
+        ivp_free(scratch, tris, (size_t)total_tris * sizeof(*tris));
+        ivp_free(scratch, edges, (size_t)total_tris * 3u * sizeof(*edges));
+        ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
+        return ivp_edge_weld_create_from_raw(surface, NULL, 0u, NULL, 0u, NULL, 0u, allocator, result);
     }
 
     /* Step 1: Compute exact 2D overlap area against opposing faces on different
-     * ledges to distinguish 100%-occluded hidden walls from partially occluded
-     * walls that still have an exposed exterior cliff/step portion. */
+     * ledges (including cross-tile neighbor ledges) to detect hidden internal
+     * walls and partially occluded cliff/step faces. */
     for (uint32_t i = 0u; i < tri_count; ++i) {
         if (tris[i].is_two_tri_back) continue;
         for (uint32_t j = 0u; j < tri_count; ++j) {
@@ -579,20 +617,21 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
         }
     }
 
-    /* Step 2: Build welded edge records & propagate exterior flush plane candidates */
+    /* Step 2: Build welded edge records & propagate exterior flush plane candidates
+     * strictly for primary surface edges/faces, matching against all (primary + neighbor). */
     ivp_welded_edge_record_t *out_edges = (ivp_welded_edge_record_t *)ivp_alloc(
-        allocator, (size_t)edge_count * sizeof(*out_edges));
+        scratch, (size_t)primary_edge_count * sizeof(*out_edges));
     ivp_welded_vertex_record_t *out_verts = (ivp_welded_vertex_record_t *)ivp_alloc(
-        allocator, (size_t)edge_count * 2u * sizeof(*out_verts));
+        scratch, (size_t)primary_edge_count * 2u * sizeof(*out_verts));
     ivp_welded_face_record_t *out_faces = (ivp_welded_face_record_t *)ivp_alloc(
-        allocator, (size_t)tri_count * sizeof(*out_faces));
+        scratch, (size_t)primary_tri_count * sizeof(*out_faces));
     if (!out_edges || !out_verts || !out_faces) {
-        if (out_edges) ivp_free(allocator, out_edges, (size_t)edge_count * sizeof(*out_edges));
-        if (out_verts) ivp_free(allocator, out_verts, (size_t)edge_count * 2u * sizeof(*out_verts));
-        if (out_faces) ivp_free(allocator, out_faces, (size_t)tri_count * sizeof(*out_faces));
-        ivp_free(allocator, tris, (size_t)total_tris * sizeof(*tris));
-        ivp_free(allocator, edges, (size_t)total_tris * 3u * sizeof(*edges));
-        ivp_free(allocator, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
+        if (out_edges) ivp_free(scratch, out_edges, (size_t)primary_edge_count * sizeof(*out_edges));
+        if (out_verts) ivp_free(scratch, out_verts, (size_t)primary_edge_count * 2u * sizeof(*out_verts));
+        if (out_faces) ivp_free(scratch, out_faces, (size_t)primary_tri_count * sizeof(*out_faces));
+        ivp_free(scratch, tris, (size_t)total_tris * sizeof(*tris));
+        ivp_free(scratch, edges, (size_t)total_tris * 3u * sizeof(*edges));
+        ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
         return NULL;
     }
@@ -601,7 +640,7 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
     uint32_t n_out_verts = 0u;
     uint32_t n_out_faces = 0u;
 
-    for (uint32_t i = 0u; i < edge_count; ++i) {
+    for (uint32_t i = 0u; i < primary_edge_count; ++i) {
         const ew_edge_entry_t *ea = &edges[i];
         const ew_tri_entry_t *ta = &tris[ea->tri_idx];
 
@@ -611,7 +650,7 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
          * plane on the partially occluded wall's clipped candidate list. */
         if (ta->is_partially_internal) {
             double twin_n[3];
-            if (ew_find_twin_exterior(tris, tri_count, ea, ta, surf_base, twin_n)) {
+            if (ew_find_twin_exterior(tris, primary_tri_count, ea, ta, surf_base, twin_n)) {
                 double best_coplanar_ov = 0.0;
                 for (uint32_t j = 0u; j < edge_count; ++j) {
                     if (edges[j].ledge_id == ea->ledge_id) continue;
@@ -625,7 +664,7 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
                 }
                 if (best_coplanar_ov > 1.0e-4) {
                     const double ext_d = ivp_v3d_dot(twin_n, ea->a);
-                    ew_add_face_candidate_on_plane(tris, tri_count, ta, twin_n, ext_d);
+                    ew_add_face_candidate_on_plane(tris, primary_tri_count, ta, twin_n, ext_d);
                     /* Only weld the edge itself as COPLANAR if the flush neighbor
                      * covers the entire edge (never overwrite an exposed cliff corner!). */
                     if (best_coplanar_ov >= ea->len - 1.0e-3) {
@@ -653,7 +692,7 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
         double own_dir[3] = { ea->dir[0], ea->dir[1], ea->dir[2] };
         bool has_own = a_is_front;
         if (!has_own) {
-            if (ew_find_twin_exterior(tris, tri_count, ea, ta, surf_base, own_n)) {
+            if (ew_find_twin_exterior(tris, primary_tri_count, ea, ta, surf_base, own_n)) {
                 own_dir[0] = -ea->dir[0];
                 own_dir[1] = -ea->dir[1];
                 own_dir[2] = -ea->dir[2];
@@ -714,7 +753,7 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
         if (ta->is_fully_internal &&
             (flags & (IVP_WELD_FLAG_COPLANAR | IVP_WELD_FLAG_CONCAVE)) != 0u) {
             const double ext_d = ivp_v3d_dot(own_n, ea->a);
-            ew_add_face_candidate_on_plane(tris, tri_count, ta, own_n, ext_d);
+            ew_add_face_candidate_on_plane(tris, primary_tri_count, ta, own_n, ext_d);
         }
 
         /* Guard against welding an edge that extends past the neighbor (e.g. a long
@@ -756,7 +795,7 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
     }
 
     /* Collect hidden internal-wall and partially-occluded wall face overrides */
-    for (uint32_t ti = 0u; ti < tri_count; ++ti) {
+    for (uint32_t ti = 0u; ti < primary_tri_count; ++ti) {
         const ew_tri_entry_t *tw = &tris[ti];
         if ((tw->is_fully_internal || tw->is_partially_internal) && tw->cand_count > 0u) {
             ivp_welded_face_record_t *fr = &out_faces[n_out_faces++];
@@ -815,13 +854,76 @@ ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
         out_faces, n_out_faces,
         allocator, result);
 
-    ivp_free(allocator, out_edges, (size_t)edge_count * sizeof(*out_edges));
-    ivp_free(allocator, out_verts, (size_t)edge_count * 2u * sizeof(*out_verts));
-    ivp_free(allocator, out_faces, (size_t)tri_count * sizeof(*out_faces));
-    ivp_free(allocator, tris, (size_t)total_tris * sizeof(*tris));
-    ivp_free(allocator, edges, (size_t)total_tris * 3u * sizeof(*edges));
-    ivp_free(allocator, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
+    ivp_free(scratch, out_edges, (size_t)primary_edge_count * sizeof(*out_edges));
+    ivp_free(scratch, out_verts, (size_t)primary_edge_count * 2u * sizeof(*out_verts));
+    ivp_free(scratch, out_faces, (size_t)primary_tri_count * sizeof(*out_faces));
+    ivp_free(scratch, tris, (size_t)total_tris * sizeof(*tris));
+    ivp_free(scratch, edges, (size_t)total_tris * 3u * sizeof(*edges));
+    ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
     return weld;
+}
+
+ivp_edge_weld_t *ivp_edge_weld_build(const ivp_compact_surface_t *surface,
+                                     const ivp_allocator_t *allocator,
+                                     ivp_result_t *result)
+{
+    return ew_build_impl(surface, NULL, 0u, allocator, result);
+}
+
+ivp_edge_weld_t *ivp_edge_weld_build_with_neighbors(
+    const ivp_compact_surface_t *surface,
+    const ivp_compact_surface_t *const *neighbors,
+    uint32_t neighbor_count,
+    const ivp_allocator_t *allocator,
+    ivp_result_t *result)
+{
+    return ew_build_impl(surface, neighbors, neighbor_count, allocator, result);
+}
+
+static void ew_push_no_reloc_span(uintptr_t ptr,
+                                  size_t bytes,
+                                  uintptr_t arena_base,
+                                  size_t arena_used,
+                                  ivp_no_reloc_span_t *out,
+                                  size_t cap,
+                                  size_t *count)
+{
+    if (!ptr || bytes == 0u || ptr < arena_base) return;
+    const size_t off = (size_t)(ptr - arena_base);
+    if (off >= arena_used) return;
+    size_t end = off + bytes;
+    if (end > arena_used) end = arena_used;
+    if (out && *count < cap) {
+        out[*count].start = off;
+        out[*count].end = end;
+    }
+    (*count)++;
+}
+
+size_t ivp_edge_weld_collect_no_reloc_spans(const ivp_edge_weld_t *weld,
+                                            uintptr_t arena_base,
+                                            size_t arena_used,
+                                            ivp_no_reloc_span_t *out,
+                                            size_t cap)
+{
+    if (!weld) return 0u;
+    size_t count = 0u;
+    if (weld->edges && weld->edge_count > 0u) {
+        ew_push_no_reloc_span((uintptr_t)weld->edges,
+                              (size_t)weld->edge_count * sizeof(*weld->edges),
+                              arena_base, arena_used, out, cap, &count);
+    }
+    if (weld->vertices && weld->vertex_count > 0u) {
+        ew_push_no_reloc_span((uintptr_t)weld->vertices,
+                              (size_t)weld->vertex_count * sizeof(*weld->vertices),
+                              arena_base, arena_used, out, cap, &count);
+    }
+    if (weld->faces && weld->face_count > 0u) {
+        ew_push_no_reloc_span((uintptr_t)weld->faces,
+                              (size_t)weld->face_count * sizeof(*weld->faces),
+                              arena_base, arena_used, out, cap, &count);
+    }
+    return count;
 }
 
 void ivp_edge_weld_destroy(ivp_edge_weld_t *weld, const ivp_allocator_t *allocator)

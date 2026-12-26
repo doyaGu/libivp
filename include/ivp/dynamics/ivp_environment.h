@@ -554,6 +554,28 @@ int ivp_environment_add_collision_listener_global(ivp_environment_t *env,
 int ivp_environment_remove_collision_listener_global(ivp_environment_t *env,
                                                      ivp_collision_listener_t *listener);
 
+#ifndef IVP_ENABLE_TERRAIN
+#define IVP_ENABLE_TERRAIN 1
+#endif
+
+#if IVP_ENABLE_TERRAIN
+/* ── Mutable Tiled Terrain Local Update Helper ─────────────────────────── */
+
+struct ivp_terrain_tile_asset;
+
+/* Surgically replace tile (tx, ty, tz) on a live static object backed by
+ * ivp_surman_mutable_tiles_t. Deletes ONLY friction contacts and mindists
+ * referencing the old tile, refits the 4-way Tile QBVH in O(log_4 N), and
+ * wakes ONLY bodies (and softbodies) overlapping the modified tile. */
+ivp_result_t ivp_environment_mutable_terrain_set_tile(
+    ivp_environment_t *env,
+    ivp_object_t *terrain_obj,
+    uint32_t tx,
+    uint32_t ty,
+    uint32_t tz,
+    struct ivp_terrain_tile_asset *tile);
+#endif /* IVP_ENABLE_TERRAIN */
+
 #ifdef __cplusplus
 }
 #endif

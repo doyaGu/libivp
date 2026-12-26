@@ -6,6 +6,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -48,6 +49,10 @@
 #include <ivp/utility/ivp_string.h>
 
 #include "collision/ivp_lvec.h"
+#include "collision/ivp_mindist_region_internal.h"
+#if IVP_ENABLE_TERRAIN
+#include "geometry/ivp_surman_mutable_tiles_internal.h"
+#endif
 #include "ivp_object_system.h"
 #include "dynamics/ivp_environment_events.h"
 #include "dynamics/ivp_env_pipeline.h"
@@ -3285,3 +3290,60 @@ int ivp_environment_remove_collision_listener_global(ivp_environment_t *env, ivp
     if (!env || !listener) return -1;
     return ivp_pvec_remove_if_present(&env->pl->global_collision_listeners, listener) ? 0 : -1;
 }
+
+#if IVP_ENABLE_TERRAIN
+static bool env_tile_edge_dirty(const ivp_compact_edge_t *edge, void *opaque)
+{
+    const ivp_terrain_tile_asset_t *old_tile = (const ivp_terrain_tile_asset_t *)opaque;
+    return old_tile && ivp_terrain_tile_owns_edge(old_tile, edge);
+}
+
+ivp_result_t ivp_environment_mutable_terrain_set_tile(
+    ivp_environment_t *env,
+    ivp_object_t *terrain_obj,
+    uint32_t tx,
+    uint32_t ty,
+    uint32_t tz,
+    struct ivp_terrain_tile_asset *tile)
+{
+    if (!env || !terrain_obj || !ivp_surman_is_mutable_tiles(terrain_obj->surman)) {
+        return IVP_ERR_INVALID_ARG;
+    }
+    ivp_surman_mutable_tiles_t *mt = (ivp_surman_mutable_tiles_t *)terrain_obj->surman;
+    if (tx >= mt->tiles_x || ty >= mt->tiles_y || tz >= mt->tiles_z) {
+        return IVP_ERR_INVALID_ARG;
+    }
+    ivp_terrain_tile_asset_t *old_tile = ivp_surman_mutable_tiles_get_tile(mt, tx, ty, tz);
+    if (old_tile == tile) return IVP_OK;
+
+    ivp_dirty_tile_box_t box;
+    (void)ivp_surman_mutable_tiles_tile_dirty_bounds_os(
+        mt, tx, ty, tz, old_tile, tile, box.min_os, box.max_os);
+    ivp_transform_r_t pose;
+    ivp_object_get_m_world_f_object_AT(terrain_obj, &pose);
+    const ivp_dirty_region_t region = { &pose, &box, 1u };
+
+    const uint32_t id = ivp_mutable_tile_index(mt, tx, ty, tz);
+    ivp_seam_patch_t patch[7];
+    size_t npatch;
+    const ivp_result_t rc = ivp_mutable_prepare_seams(mt, &id, &tile, 1u, patch, &npatch);
+    if (rc != IVP_OK) return rc;
+
+    ivp_region_invalidation_t inv;
+    ivp_mindist_region_begin_invalidation(&inv, terrain_obj, &region,
+                                          env_tile_edge_dirty, old_tile);
+    ivp_terrain_tile_asset_t *prev =
+        ivp_surman_mutable_tiles_swap_tile_raw(mt, id, tile);
+    ivp_mutable_commit_seams(mt, patch, npatch);
+    ivp_mindist_region_end_invalidation(&inv);
+
+    if (prev && !mt->external_tile_pinning) {
+        ivp_terrain_tile_release(prev);
+    }
+
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_system_wake_region(env, &region);
+#endif
+    return IVP_OK;
+}
+#endif /* IVP_ENABLE_TERRAIN */

@@ -269,6 +269,14 @@ static void polygon_insert_ledges_hitting_ray(const ivp_surman_t *sm,
     ivp_ray_solver_insert_surface_hits(ray_solver, object, poly->compact_surface);
 }
 
+static const struct ivp_edge_weld *polygon_get_edge_weld_for_edge(
+    const ivp_surman_t *sm,
+    const ivp_compact_edge_t *edge)
+{
+    (void)edge;
+    return ((const ivp_surman_polygon_t *)sm)->edge_weld;
+}
+
 static const ivp_surman_vtable_t s_polygon_vtable = {
     .get_single_convex      = polygon_get_single_convex,
     .get_mass_center        = polygon_get_mass_center,
@@ -279,7 +287,8 @@ static const ivp_surman_vtable_t s_polygon_vtable = {
     .destroy                = polygon_destroy,
     .get_all_ledges_within_radius = polygon_ledges_within_radius,
     .get_all_terminal_ledges = polygon_terminal_ledges,
-    .insert_all_ledges_hitting_ray = polygon_insert_ledges_hitting_ray
+    .insert_all_ledges_hitting_ray = polygon_insert_ledges_hitting_ray,
+    .get_edge_weld_for_edge = polygon_get_edge_weld_for_edge
 };
 
 void ivp_surman_polygon_init(ivp_surman_polygon_t *sm,

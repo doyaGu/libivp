@@ -102,6 +102,11 @@ typedef struct ivp_surman_vtable {
      * owns its counters and may cast. */
     void (*add_reference_to_ledge)(const ivp_surman_t *sm, const ivp_compact_ledge_t *ledge);
     void (*remove_reference_to_ledge)(const ivp_surman_t *sm, const ivp_compact_ledge_t *ledge);
+
+    /* Optional per-edge Voronoi weld table lookup (for multi-surface managers
+     * such as ivp_surman_mutable_tiles_t where each tile owns its own weld). */
+    const struct ivp_edge_weld *(*get_edge_weld_for_edge)(const ivp_surman_t *sm,
+                                                          const ivp_compact_edge_t *edge);
 } ivp_surman_vtable_t;
 
 /* ── Surface manager instance ───────────────────────────────────────────── */
@@ -244,6 +249,19 @@ void ivp_surman_polygon_set_edge_weld(ivp_surman_polygon_t *sm,
 
 /* Query the borrowed internal-edge weld table (NULL if unwelded or non-polygon). */
 const struct ivp_edge_weld *ivp_surman_get_edge_weld(const ivp_surman_t *sm);
+
+/* Query the internal-edge weld table owning `edge` (supports both single-surface
+ * ivp_surman_polygon_t and multi-tile ivp_surman_mutable_tiles_t in O(1)). */
+static inline const struct ivp_edge_weld *ivp_surman_get_edge_weld_for_edge(
+    const ivp_surman_t *sm,
+    const ivp_compact_edge_t *edge)
+{
+    if (!sm) return NULL;
+    if (sm->vtable->get_edge_weld_for_edge) {
+        return sm->vtable->get_edge_weld_for_edge(sm, edge);
+    }
+    return ivp_surman_get_edge_weld(sm);
+}
 
 /* Tag a polygon surface manager with exact analytic capsule/cylinder parameters
  * for rigid-rigid narrowphase, AT spatial queries, and multiphysics coupling. */

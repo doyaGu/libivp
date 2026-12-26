@@ -1197,8 +1197,10 @@ void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
             }
         }
         if (!info->friction_is_broken) {
-            const ivp_edge_weld_t *weld0 = ivp_surman_get_edge_weld(syn0->l_obj->surman);
-            const ivp_edge_weld_t *weld1 = ivp_surman_get_edge_weld(syn1->l_obj->surman);
+            const ivp_edge_weld_t *weld0 =
+                ivp_surman_get_edge_weld_for_edge(syn0->l_obj->surman, syn0->edge);
+            const ivp_edge_weld_t *weld1 =
+                ivp_surman_get_edge_weld_for_edge(syn1->l_obj->surman, syn1->edge);
             if (weld0) cp_apply_edge_weld_for_syn(syn0, &m_cache_0, weld0,  1.0f, info);
             if (weld1) cp_apply_edge_weld_for_syn(syn1, &m_cache_1, weld1, -1.0f, info);
         }
