@@ -45,6 +45,20 @@ class VerificationRunnerTests(unittest.TestCase):
             set(suites),
         )
 
+    def test_physics_inventory_requires_feature_implementations(self):
+        data = verification.load_json(ROOT / "tools" / "verification_suites.json")
+        _, suites = verification.validate_manifest(data)
+        for suite in suites.values():
+            inventory = suite.get("expected", {})
+            if ("unit-common" not in inventory.get("test_sets", []) and
+                    "test_m2_terrain_character" not in inventory.get("tests", [])):
+                continue
+            required = suite["required_cache"]
+            for flag in ("IVP_ENABLE_CHARACTER", "IVP_ENABLE_TERRAIN", "IVP_ENABLE_SOFTBODY"):
+                with self.subTest(suite=suite["id"], flag=flag):
+                    with self.assertRaises(verification.VerificationError):
+                        verification.validate_cache(dict(required, **{flag: "OFF"}), required)
+
     def test_parity_suites_require_both_builds_of_the_selected_backend(self):
         data = verification.load_json(ROOT / "tools" / "verification_suites.json")
         _, suites = verification.validate_manifest(data)
