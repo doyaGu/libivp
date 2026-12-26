@@ -2101,14 +2101,17 @@ static bool sq_aabb_overlaps(const double amin[3], const double amax[3],
 
 /* Strictly read-only AT interpolation helpers (ZERO mutation of softbody arena
  * caches or dqbvh, preserving const, thread safety, and CoW snapshot identity). */
+static bool sq_soft_live_substep(const ivp_environment_t *env, const ivp_spatial_filter_t *filter)
+{
+    return filter && (filter->flags & IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP) != 0u &&
+           env->pl && env->pl->in_psi;
+}
+
 static double sq_soft_eval_alpha(const ivp_environment_t *env,
                                  ivp_time_t at_time,
                                  const ivp_spatial_filter_t *filter)
 {
-    if (filter && (filter->flags & IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP) != 0u &&
-        env->pl && env->pl->in_psi) {
-        return 1.0;
-    }
+    if (sq_soft_live_substep(env, filter)) return 1.0;
     const ivp_time_t t0 = env->pl->time_of_last_psi;
     const double dt = ivp_env_get_delta_psi_time(env);
     double alpha = dt > 1.0e-12 ? (ivp_time_diff(at_time, t0) / dt) : 1.0;
@@ -2131,9 +2134,13 @@ static bool sq_soft_passes_filter(const ivp_softbody_inst_t *sb,
     return true;
 }
 
-static bool sq_soft_has_hard_rigid_anchors(const ivp_soft_system_t *sys,
-                                           const ivp_softbody_inst_t *sb)
+static bool sq_soft_use_anchor_poses(const ivp_environment_t *env, const ivp_spatial_filter_t *filter,
+                                     const ivp_softbody_inst_t *sb)
 {
+    /* The bus has solved even hard anchors at the live substep. Rebuilding
+     * them from the rigid AT pose would move them back to PSI start. */
+    if (sq_soft_live_substep(env, filter)) return false;
+    const ivp_soft_system_t *sys = env->pl->soft_system;
     for (uint32_t ai = 0u; ai < sys->anchor_cap; ++ai) {
         const ivp_soft_anchor_t *anc = &sys->anchors[ai];
         if (anc->alive && anc->soft_slot == sb->slot && anc->soft_gen == sb->generation &&
@@ -2529,7 +2536,7 @@ bool ivp_environment_raycast_at(const struct ivp_environment *env,
         for (uint32_t s = 0u; s < sys->body_cap; ++s) {
             const ivp_softbody_inst_t *sb = &sys->bodies[s];
             if (!sq_soft_passes_filter(sb, &filter)) continue;
-            const bool has_anc = sq_soft_has_hard_rigid_anchors(sys, sb);
+            const bool has_anc = sq_soft_use_anchor_poses(env, &filter, sb);
             double smin[3], smax[3];
             sq_soft_aabb_at(sys, sb, at_time, alpha, has_anc, smin, smax);
             if (!sq_aabb_overlaps(smin, smax, ctx.box.bmin, ctx.box.bmax)) continue;
@@ -2821,7 +2828,7 @@ bool ivp_environment_shapecast_at(const struct ivp_environment *env,
         for (uint32_t s = 0u; s < sys->body_cap; ++s) {
             const ivp_softbody_inst_t *sb = &sys->bodies[s];
             if (!sq_soft_passes_filter(sb, &filter)) continue;
-            const bool has_anc = sq_soft_has_hard_rigid_anchors(sys, sb);
+            const bool has_anc = sq_soft_use_anchor_poses(env, &filter, sb);
             double smin[3], smax[3];
             sq_soft_aabb_at(sys, sb, at_time, alpha, has_anc, smin, smax);
             if (!sq_aabb_overlaps(smin, smax, ctx.box.bmin, ctx.box.bmax)) continue;
@@ -3034,7 +3041,7 @@ size_t ivp_environment_collide_shape_at(const struct ivp_environment *env,
         for (uint32_t s = sys->first_live; s != UINT32_MAX; s = sys->bodies[s].next_live) {
             const ivp_softbody_inst_t *sb = &sys->bodies[s];
             if (!sq_soft_passes_filter(sb, &filter)) continue;
-            const bool has_anc = sq_soft_has_hard_rigid_anchors(sys, sb);
+            const bool has_anc = sq_soft_use_anchor_poses(env, &filter, sb);
             double smin[3], smax[3];
             sq_soft_aabb_at(sys, sb, at_time, alpha, has_anc, smin, smax);
             if (!sq_aabb_overlaps(smin, smax, ctx.box.bmin, ctx.box.bmax)) continue;
@@ -3215,10 +3222,10 @@ size_t ivp_environment_overlap_aabb_at(const struct ivp_environment *env,
         env->pl && env->pl->soft_system && env->pl->soft_system->body_count > 0u) {
         const ivp_soft_system_t *sys = env->pl->soft_system;
         const double alpha = sq_soft_eval_alpha(env, at_time, &filter);
-        for (uint32_t s = 0u; s < sys->body_cap; ++s) {
+        for (uint32_t s = sys->first_live; s != UINT32_MAX; s = sys->bodies[s].next_live) {
             const ivp_softbody_inst_t *sb = &sys->bodies[s];
             if (!sq_soft_passes_filter(sb, &filter)) continue;
-            const bool has_anc = sq_soft_has_hard_rigid_anchors(sys, sb);
+            const bool has_anc = sq_soft_use_anchor_poses(env, &filter, sb);
             double smin[3], smax[3];
             sq_soft_aabb_at(sys, sb, at_time, alpha, has_anc, smin, smax);
             if (!sq_aabb_overlaps(smin, smax, ctx.box.bmin, ctx.box.bmax)) continue;

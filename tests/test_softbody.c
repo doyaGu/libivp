@@ -16,6 +16,7 @@
 #endif
 #include <ivp/softbody/ivp_softbody.h>
 
+#include "collision/ivp_spatial_query_internal.h"
 #include "dynamics/ivp_env_pipeline.h"
 #include "softbody/ivp_soft_internal.h"
 #if IVP_ENABLE_CHARACTER
@@ -1583,6 +1584,69 @@ IVP_TEST(fast_at_raycast_slot_order_and_single_bus_per_island)
     ivp_environment_destroy(env2);
 }
 
+IVP_TEST(live_substep_uses_solved_hard_anchor_nodes)
+{
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    ivp_object_template_t ot;
+    ivp_object_template_init(&ot);
+    ot.type = IVP_OBJECT_BALL;
+    ot.ball_radius = IVP_REAL(0.4);
+    ivp_object_t *obj = ivp_environment_create_object(env, &ot, NULL);
+    IVP_ASSERT_NOT_NULL(obj);
+    ivp_softbody_desc_t sd;
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = make_voxel_cube_mesh(1, 1, 1, IVP_REAL(0.25), false);
+    ivp_softbody_handle_t h;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &h), IVP_OK);
+    IVP_ASSERT_EQ(ivp_softbody_attach_node_to_object(env, h, 0, obj, NULL, 0, 0, NULL), IVP_OK);
+    /* Model the interval after the bus has solved the anchor, before the
+     * rigid AT pose advances. Only the private live query sees this node. */
+    ivp_softbody_inst_t *sb = &env->pl->soft_system->bodies[h.slot];
+    sb->nodes.pos_x[0] = IVP_REAL(5.0);
+    ivp_spatial_filter_t f;
+    ivp_spatial_filter_init(&f);
+    f.flags = IVP_SPATIAL_INCLUDE_SOFTBODIES;
+    const ivp_time_t t = env->pl->time_of_last_psi;
+    const ivp_vec3r_t lo = ivp_vec3r(4, -1, -1), hi = ivp_vec3r(6, 1, 1);
+    env->pl->in_psi = true;
+    const size_t at = ivp_environment_overlap_aabb_at(env, t, &lo, &hi, &f, NULL, 0);
+    f.flags |= IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP;
+    const size_t live = ivp_environment_overlap_aabb_at(env, t, &lo, &hi, &f, NULL, 0);
+    env->pl->in_psi = false;
+    IVP_ASSERT_EQ(at, 0u);
+    IVP_ASSERT_EQ(live, 1u);
+    IVP_ASSERT_EQ(ivp_environment_overlap_aabb_at(env, t, &lo, &hi, &f, NULL, 0), 0u);
+    ivp_soft_mesh_release(sd.mesh);
+    ivp_environment_destroy(env);
+}
+
+IVP_TEST(truncated_soft_overlap_keeps_creation_order)
+{
+    ivp_world_config_t cfg;
+    ivp_world_config_init(&cfg);
+    ivp_world_t *w = ivp_world_create(&cfg, NULL);
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.mesh = make_voxel_cube_mesh(1, 1, 1, IVP_REAL(0.25), false);
+    ivp_soft_h_t tmp = ivp_world_create_softbody(w, &sd, NULL);
+    sd.client_id = 11;
+    ivp_world_create_softbody(w, &sd, NULL);
+    IVP_ASSERT_EQ(ivp_world_destroy_softbody(w, tmp), IVP_OK);
+    sd.client_id = 22;
+    ivp_world_create_softbody(w, &sd, NULL);
+    ivp_world_spatial_filter_t f;
+    ivp_world_spatial_filter_init(&f);
+    f.flags = IVP_SPATIAL_INCLUDE_SOFTBODIES;
+    const ivp_vec3r_t lo = ivp_vec3r(-2, -2, -2), hi = ivp_vec3r(2, 2, 2);
+    ivp_world_overlap_entry_t one = {0};
+    IVP_ASSERT_EQ(ivp_world_overlap_aabb_at(w, ivp_world_time(w), &lo, &hi, &f, &one, 1), 2u);
+    IVP_ASSERT_EQ(one.client_id, 11u);
+    ivp_world_destroy(w);
+    ivp_soft_mesh_release(sd.mesh);
+}
+
 /* ── Regression Gate: Split-impulse XPBD depenetration prevents overlap launch ─ */
 
 IVP_TEST(split_impulse_embedded_depenetration_no_explosion)
@@ -2002,6 +2066,8 @@ int main(void)
     IVP_REGISTER(zero_alloc_matches_snapshot_many_softbodies);
     IVP_REGISTER(anisotropic_cloth_fem_and_tear_mass_conservation);
     IVP_REGISTER(fast_at_raycast_slot_order_and_single_bus_per_island);
+    IVP_REGISTER(live_substep_uses_solved_hard_anchor_nodes);
+    IVP_REGISTER(truncated_soft_overlap_keeps_creation_order);
     IVP_REGISTER(split_impulse_embedded_depenetration_no_explosion);
     IVP_REGISTER(thin_capsule_rests_on_softbody_triangles);
     IVP_RUN_ALL();
