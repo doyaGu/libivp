@@ -9,6 +9,9 @@
 #if IVP_ENABLE_TERRAIN
 #include "collision/ivp_mindist_region_internal.h"
 #endif
+#if IVP_ENABLE_CHARACTER
+#include "controllers/ivp_character_internal.h"
+#endif
 #include "dynamics/ivp_env_pipeline.h"
 #include "math/ivp_finite.h"
 
@@ -605,6 +608,9 @@ ivp_result_t ivp_softbody_destroy(ivp_environment_t *env, ivp_softbody_handle_t 
         }
     }
 
+#if IVP_ENABLE_CHARACTER
+    ivp_char_system_on_softbody_deleted(env, handle);
+#endif
     softbody_release_resources(sys, sb);
     if (sys->body_count > 0u) sys->body_count--;
     return IVP_OK;
@@ -1312,10 +1318,27 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
     uint8_t *visited = (uint8_t *)ivp_arena_alloc(&sys->soft_arena, (size_t)active_count);
     uint32_t *queue = (uint32_t *)ivp_arena_alloc(&sys->soft_arena, (size_t)active_count * sizeof(uint32_t));
     uint32_t *comp_softs = (uint32_t *)ivp_arena_alloc(&sys->soft_arena, (size_t)active_count * sizeof(uint32_t));
+#if IVP_ENABLE_CHARACTER
+    ivp_char_system_t *csys = env->pl->char_system;
+    const uint32_t total_char_refs = (csys && csys->count > 0u)
+                                         ? (csys->count * IVP_CHAR_MAX_OVERLAP_CORES)
+                                         : 0u;
+    const uint32_t core_cap = (total_rigid_refs + total_char_refs) > 0u
+                                  ? (total_rigid_refs + total_char_refs)
+                                  : 1u;
+    const uint32_t char_cap = (csys && csys->count > 0u) ? csys->count : 1u;
+    uint32_t *comp_chars = (uint32_t *)ivp_arena_alloc(
+        &sys->soft_arena, (size_t)char_cap * sizeof(uint32_t));
+#else
     const uint32_t core_cap = total_rigid_refs > 0u ? total_rigid_refs : 1u;
+#endif
     ivp_core_t **comp_cores = (ivp_core_t **)ivp_arena_alloc(
         &sys->soft_arena, (size_t)core_cap * sizeof(ivp_core_t *));
-    if (!visited || !queue || !comp_softs || !comp_cores) return;
+    if (!visited || !queue || !comp_softs || !comp_cores
+#if IVP_ENABLE_CHARACTER
+        || !comp_chars
+#endif
+        ) return;
     memset(visited, 0, (size_t)active_count);
 
     uint32_t used_buses = 0u;
@@ -1392,6 +1415,57 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
             }
         }
 
+#if IVP_ENABLE_CHARACTER
+        uint32_t comp_char_count = 0u;
+        if (csys && csys->count > 0u) {
+            for (uint32_t ci = csys->first_live; ci != UINT32_MAX; ci = csys->chars[ci].num.next_live) {
+                ivp_char_inst_t *ch = &csys->chars[ci];
+                if (!ch->num.alive || !ch->num.active || ch->num.assigned_to_bus) continue;
+                bool coupled = false;
+                for (uint32_t os = 0u; os < ch->num.overlap_soft_count && !coupled; ++os) {
+                    const uint32_t sslot = ch->num.overlap_soft_slots[os];
+                    for (uint32_t cs = 0u; cs < comp_soft_count; ++cs) {
+                        if (comp_softs[cs] == sslot) { coupled = true; break; }
+                    }
+                }
+                if (!coupled && comp_core_count > 0u) {
+                    for (uint32_t oc = 0u; oc < ch->overlap_core_count && !coupled; ++oc) {
+                        ivp_core_t *cc = ch->overlap_cores[oc];
+                        if (!cc || cc->physical_unmoveable || !cc->sim_unit) continue;
+                        for (uint32_t k = 0u; k < comp_core_count; ++k) {
+                            if (soft_cores_share_island(comp_cores[k], cc)) { coupled = true; break; }
+                        }
+                    }
+                }
+                if (!coupled) continue;
+                if (comp_char_count < char_cap) {
+                    comp_chars[comp_char_count++] = ci;
+                }
+                any_soft_awake = true;
+                for (uint32_t oc = 0u; oc < ch->overlap_core_count; ++oc) {
+                    ivp_core_t *cc = ch->overlap_cores[oc];
+                    if (!cc || cc->physical_unmoveable || !cc->sim_unit) continue;
+                    bool dup = false;
+                    for (uint32_t k = 0u; k < comp_core_count; ++k) {
+                        if (comp_cores[k] == cc) { dup = true; break; }
+                    }
+                    if (!dup && comp_core_count < core_cap) comp_cores[comp_core_count++] = cc;
+                }
+            }
+            /* Deterministic create_seq order for characters inside this island */
+            for (uint32_t i = 1u; i < comp_char_count; ++i) {
+                const uint32_t slot = comp_chars[i];
+                const uint64_t seq = csys->chars[slot].num.create_seq;
+                uint32_t j = i;
+                while (j > 0u && csys->chars[comp_chars[j - 1u]].num.create_seq > seq) {
+                    comp_chars[j] = comp_chars[j - 1u];
+                    j--;
+                }
+                comp_chars[j] = slot;
+            }
+        }
+#endif
+
         if (comp_core_count > 0u) {
             /* Sort softbodies by monotonic create_seq and rigid cores by stable order_key */
             soft_sort_slots_by_seq(sys, comp_softs, comp_soft_count);
@@ -1401,8 +1475,18 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
             if (bc) {
                 if (ivp_mp_bus_ctrl_assign(bc, comp_cores, comp_core_count,
                                            comp_softs, comp_soft_count,
+#if IVP_ENABLE_CHARACTER
+                                           comp_chars, comp_char_count,
+#else
+                                           NULL, 0u,
+#endif
                                            group_seq, any_soft_awake)) {
                     used_buses++;
+#if IVP_ENABLE_CHARACTER
+                    for (uint32_t ci = 0u; ci < comp_char_count; ++ci) {
+                        csys->chars[comp_chars[ci]].num.assigned_to_bus = 1u;
+                    }
+#endif
                 }
             }
         }
@@ -1421,11 +1505,14 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
 typedef struct soft_free_group {
     uint32_t start;
     uint32_t count;
+    uint32_t char_start;
+    uint32_t char_count;
 } soft_free_group_t;
 
 typedef struct soft_free_island_ctx {
     ivp_soft_system_t       *sys;
     ivp_softbody_inst_t    **list;
+    const uint32_t          *char_list;
     const soft_free_group_t *groups;
     double                   dt_psi;
 } soft_free_island_ctx_t;
@@ -1434,7 +1521,11 @@ static void soft_free_island_task(void *opaque, size_t idx)
 {
     const soft_free_island_ctx_t *ctx = (const soft_free_island_ctx_t *)opaque;
     const soft_free_group_t g = ctx->groups[idx];
-    ivp_mp_bus_solve_free_soft_group(ctx->sys, ctx->list + g.start, g.count, ctx->dt_psi, false);
+    ivp_mp_bus_solve_free_soft_group(ctx->sys, ctx->list + g.start, g.count,
+                                     (g.char_count > 0u && ctx->char_list)
+                                         ? (ctx->char_list + g.char_start)
+                                         : NULL,
+                                     g.char_count, ctx->dt_psi, false);
 }
 
 static float soft_compute_max_strain_rate(const ivp_softbody_inst_t *sb, float inv_dt)
@@ -1574,8 +1665,23 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
         &sys->soft_arena, (size_t)(all_count > 0u ? all_count : 1u) * sizeof(soft_free_group_t));
     uint8_t *vis = (uint8_t *)ivp_arena_alloc(&sys->soft_arena, (size_t)(all_count > 0u ? all_count : 1u));
     uint32_t *q = (uint32_t *)ivp_arena_alloc(&sys->soft_arena, (size_t)(all_count > 0u ? all_count : 1u) * sizeof(uint32_t));
+#if IVP_ENABLE_CHARACTER
+    ivp_char_system_t *csys = env->pl->char_system;
+    const uint32_t free_char_cap = (csys && csys->count > 0u) ? csys->count : 1u;
+    uint32_t *grouped_chars = (uint32_t *)ivp_arena_alloc(
+        &sys->soft_arena, (size_t)free_char_cap * sizeof(uint32_t));
+    uint32_t grouped_char_total = 0u;
+    bool any_group_has_chars = false;
+#else
+    uint32_t *grouped_chars = NULL;
+    const bool any_group_has_chars = false;
+#endif
 
-    if (all_slots && cand && grouped && groups && vis && q) {
+    if (all_slots && cand && grouped && groups && vis && q
+#if IVP_ENABLE_CHARACTER
+        && grouped_chars
+#endif
+        ) {
         uint32_t cand_count = 0u;
         for (uint32_t k = 0u; k < all_count; ++k) {
             ivp_softbody_inst_t *sb = &sys->bodies[all_slots[k]];
@@ -1603,6 +1709,49 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
                     }
                 }
             }
+
+            /* Attach any unassigned active characters overlapping this free softbody island */
+            uint32_t g_char_start = 0u;
+            uint32_t g_char_count = 0u;
+#if IVP_ENABLE_CHARACTER
+            g_char_start = grouped_char_total;
+            if (csys && csys->count > 0u) {
+                for (uint32_t ci = csys->first_live; ci != UINT32_MAX; ci = csys->chars[ci].num.next_live) {
+                    ivp_char_inst_t *ch = &csys->chars[ci];
+                    if (!ch->num.alive || !ch->num.active ||
+                        ch->num.assigned_to_bus || ch->num.stepped_in_bus) {
+                        continue;
+                    }
+                    bool hits = false;
+                    for (uint32_t os = 0u; os < ch->num.overlap_soft_count && !hits; ++os) {
+                        const uint32_t sslot = ch->num.overlap_soft_slots[os];
+                        for (uint32_t a = 0u; a < qt; ++a) {
+                            if (cand[q[a]]->slot == sslot) { hits = true; break; }
+                        }
+                    }
+                    if (!hits) continue;
+                    if (grouped_char_total < free_char_cap) {
+                        grouped_chars[grouped_char_total++] = ci;
+                        g_char_count++;
+                        ch->num.assigned_to_bus = 1u;
+                        any_awake = true;
+                        any_group_has_chars = true;
+                    }
+                }
+                /* Deterministic create_seq order within group */
+                for (uint32_t a = 1u; a < g_char_count; ++a) {
+                    const uint32_t slot = grouped_chars[g_char_start + a];
+                    const uint64_t seq = csys->chars[slot].num.create_seq;
+                    uint32_t b = a;
+                    while (b > 0u &&
+                           csys->chars[grouped_chars[g_char_start + b - 1u]].num.create_seq > seq) {
+                        grouped_chars[g_char_start + b] = grouped_chars[g_char_start + b - 1u];
+                        b--;
+                    }
+                    grouped_chars[g_char_start + b] = slot;
+                }
+            }
+#endif
             if (!any_awake) continue;
 
             /* cand[] is already sorted by create_seq; sort indices ascending to keep create_seq order */
@@ -1617,6 +1766,8 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
             }
             groups[group_count].start = grouped_total;
             groups[group_count].count = qt;
+            groups[group_count].char_start = g_char_start;
+            groups[group_count].char_count = g_char_count;
             for (uint32_t a = 0u; a < qt; ++a) {
                 ivp_softbody_inst_t *sb = cand[q[a]];
                 if (sb->is_sleeping) {
@@ -1628,27 +1779,32 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
             group_count++;
         }
 
-        /* Never invoke user material_manager callbacks on worker threads! */
+        /* Never invoke user material_manager or character spatial queries on worker threads! */
         const bool can_parallel = (group_count > 1u && env->pl->task_pool != NULL &&
-                                   env->material_manager == NULL);
+                                   env->material_manager == NULL && !any_group_has_chars);
         if (can_parallel) {
             soft_free_island_ctx_t ctx;
             ctx.sys = sys;
             ctx.list = grouped;
+            ctx.char_list = grouped_chars;
             ctx.groups = groups;
             ctx.dt_psi = dt_psi;
             if (!ivp_task_pool_parallel_for(env->pl->task_pool, group_count,
                                             soft_free_island_task, &ctx)) {
                 for (uint32_t g = 0u; g < group_count; ++g) {
-                    ivp_mp_bus_solve_free_soft_group(sys, grouped + groups[g].start,
-                                                     groups[g].count, dt_psi, true);
+                    ivp_mp_bus_solve_free_soft_group(
+                        sys, grouped + groups[g].start, groups[g].count,
+                        groups[g].char_count > 0u ? (grouped_chars + groups[g].char_start) : NULL,
+                        groups[g].char_count, dt_psi, true);
                 }
             }
         } else {
             for (uint32_t g = 0u; g < group_count; ++g) {
-                ivp_mp_bus_solve_free_soft_group(sys, grouped + groups[g].start,
-                                                 groups[g].count, dt_psi,
-                                                 env->material_manager == NULL);
+                ivp_mp_bus_solve_free_soft_group(
+                    sys, grouped + groups[g].start, groups[g].count,
+                    groups[g].char_count > 0u ? (grouped_chars + groups[g].char_start) : NULL,
+                    groups[g].char_count, dt_psi,
+                    env->material_manager == NULL && groups[g].char_count == 0u);
             }
         }
     }

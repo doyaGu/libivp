@@ -494,6 +494,11 @@ typedef struct ivp_mp_bus_ctrl {
     uint32_t                *soft_slots;
     uint32_t                 soft_count;
     uint32_t                 soft_cap;
+#if IVP_ENABLE_CHARACTER
+    uint32_t                *char_slots;
+    uint32_t                 char_count;
+    uint32_t                 char_cap;
+#endif
     bool                     attached;
     bool                     in_use;
 } ivp_mp_bus_ctrl_t;
@@ -561,11 +566,14 @@ void ivp_mp_bus_ctrl_detach(ivp_mp_bus_ctrl_t *ctrl, bool silently);
 bool ivp_mp_bus_ctrl_assign(ivp_mp_bus_ctrl_t *ctrl,
                             ivp_core_t *const *cores, uint32_t core_count,
                             const uint32_t *soft_slots, uint32_t soft_count,
+                            const uint32_t *char_slots, uint32_t char_count,
                             uint64_t group_seq,
                             bool wake_cores);
 void ivp_mp_bus_solve_free_soft_group(ivp_soft_system_t *sys,
                                       ivp_softbody_inst_t **sbs,
                                       uint32_t sb_count,
+                                      const uint32_t *char_slots,
+                                      uint32_t char_count,
                                       double dt_psi,
                                       bool allow_inner_parallel);
 

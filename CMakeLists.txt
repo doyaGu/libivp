@@ -44,6 +44,9 @@ option(IVP_ENABLE_SOFTBODY
 option(IVP_ENABLE_TERRAIN
        "Build incremental chunked mutable voxel/heightfield terrain subsystem"
        ON)
+option(IVP_ENABLE_CHARACTER
+       "Build up-vector-agnostic kinematic/dynamic character controller (KCC)"
+       ON)
 # Migrate existing caches without silently changing their Qhull backend.
 if (DEFINED IVP_QHULL_MODE)
     if (NOT DEFINED IVP_REENTRANT_QHULL)
@@ -349,6 +352,9 @@ set(IVP_CONTROLLER_SOURCES
         src/controllers/ivp_actuator_extra.c
         src/controllers/ivp_controller_factory.c
 )
+if (IVP_ENABLE_CHARACTER)
+    list(APPEND IVP_CONTROLLER_SOURCES src/controllers/ivp_character.c)
+endif ()
 
 set(IVP_UTILITY_SOURCES
         src/utility/ivp_hash.c
@@ -445,7 +451,8 @@ target_compile_definitions(ivp PUBLIC
         IVP_EDIT_LOCALITY=$<BOOL:${IVP_EDIT_LOCALITY}>
         IVP_ENABLE_CHECKPOINTS=$<BOOL:${IVP_ENABLE_CHECKPOINTS}>
         IVP_ENABLE_SOFTBODY=$<BOOL:${IVP_ENABLE_SOFTBODY}>
-        IVP_ENABLE_TERRAIN=$<BOOL:${IVP_ENABLE_TERRAIN}>)
+        IVP_ENABLE_TERRAIN=$<BOOL:${IVP_ENABLE_TERRAIN}>
+        IVP_ENABLE_CHARACTER=$<BOOL:${IVP_ENABLE_CHARACTER}>)
 if (IVP_REAL_DOUBLE)
     # ivp_real_t is part of the public ABI: consumers must see the same type
     target_compile_definitions(ivp PUBLIC IVP_REAL_DOUBLE)

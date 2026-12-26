@@ -10,6 +10,11 @@
 
 #include <stdbool.h>
 
+/* Private filter flag used ONLY inside the Priority-460 interleaved substep
+ * loop so KCC spatial queries evaluate live substep softbody/character
+ * positions instead of PSI-start snapshots (eliminating 1-PSI phase lag). */
+#define IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP (1u << 30)
+
 /* Convert a rigid object (Ball, analytic Capsule/Cylinder, or Polygon ledge)
  * into a stack-allocated ivp_query_shape_t matching its exact outer geometry. */
 bool ivp_sq_object_to_query_shape(const ivp_object_t *obj,

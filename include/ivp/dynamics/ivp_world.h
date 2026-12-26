@@ -32,6 +32,10 @@
 #define IVP_ENABLE_TERRAIN 1
 #endif
 
+#ifndef IVP_ENABLE_CHARACTER
+#define IVP_ENABLE_CHARACTER 1
+#endif
+
 #include <ivp/base/ivp_result.h>
 #include <ivp/base/ivp_time.h>
 #include <ivp/base/ivp_types.h>
@@ -56,6 +60,10 @@
 
 #if IVP_ENABLE_SOFTBODY
 #include <ivp/softbody/ivp_softbody.h>
+#endif
+
+#if IVP_ENABLE_CHARACTER
+#include <ivp/controllers/ivp_character.h>
 #endif
 
 #ifdef __cplusplus
@@ -102,6 +110,13 @@ typedef struct ivp_soft_anchor_h {
     uint32_t slot;
     uint32_t gen;
 } ivp_soft_anchor_h_t;
+#endif
+
+#if IVP_ENABLE_CHARACTER
+typedef struct ivp_char_h {
+    uint32_t slot;
+    uint32_t gen;
+} ivp_char_h_t;
 #endif
 
 static inline ivp_body_h_t ivp_body_invalid(void)
@@ -211,6 +226,26 @@ static inline bool ivp_soft_anchor_h_is_valid(ivp_soft_anchor_h_t h)
 }
 
 static inline bool ivp_soft_anchor_h_eq(ivp_soft_anchor_h_t a, ivp_soft_anchor_h_t b)
+{
+    return a.slot == b.slot && a.gen == b.gen;
+}
+#endif
+
+#if IVP_ENABLE_CHARACTER
+static inline ivp_char_h_t ivp_char_invalid(void)
+{
+    ivp_char_h_t h;
+    h.slot = UINT32_MAX;
+    h.gen = 0u;
+    return h;
+}
+
+static inline bool ivp_char_h_is_valid(ivp_char_h_t h)
+{
+    return h.slot != UINT32_MAX && h.gen != 0u;
+}
+
+static inline bool ivp_char_h_eq(ivp_char_h_t a, ivp_char_h_t b)
 {
     return a.slot == b.slot && a.gen == b.gen;
 }
@@ -929,6 +964,100 @@ bool                ivp_world_softbody_raycast_at(ivp_world_t *world,
                                                   ivp_soft_ray_hit_t *out_hit);
 #endif
 
+#if IVP_ENABLE_CHARACTER
+/* ── Zero-raw-pointer Up-Vector-Agnostic Character Controller (KCC) ─────── */
+
+typedef struct ivp_world_char_desc {
+    uint64_t    client_id;
+    ivp_real_t  radius;
+    ivp_real_t  half_height;
+    ivp_real_t  mass;
+    ivp_real_t  max_slope_rad;
+    ivp_real_t  step_height;
+    ivp_real_t  step_down_height;
+    ivp_real_t  skin_width;
+    ivp_real_t  max_push_force;
+    ivp_real_t  gravity_scale;
+    ivp_real_t  ragdoll_impact_speed;
+    ivp_vec3r_t position_ws;
+    ivp_real_t  yaw;
+    bool        use_explicit_up;
+    ivp_vec3r_t up_dir_ws;
+    int         collision_group;
+    uint32_t    layer_mask;
+    bool        enable_softbody_coupling;
+    bool        enable_rigid_push;
+} ivp_world_char_desc_t;
+
+typedef struct ivp_world_char_state {
+    uint64_t                     client_id;
+    ivp_vec3r_t                  position_ws;
+    ivp_vec3r_t                  linear_velocity_ws;
+    ivp_vec3r_t                  up_dir_ws;
+    ivp_quatr_t                  orientation_ws;
+    ivp_real_t                   yaw;
+    ivp_character_ground_state_t ground_state;
+    ivp_vec3r_t                  ground_normal_ws;
+    ivp_vec3r_t                  ground_point_ws;
+    ivp_vec3r_t                  ground_velocity_ws;
+    ivp_spatial_hit_target_t     support_target;
+    ivp_body_h_t                 support_body;
+    uint64_t                     support_client_id;
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_h_t                 support_soft;
+    uint32_t                     support_soft_element;
+#endif
+    bool                         active;
+    bool                         is_grounded;
+    bool                         is_crushed;
+    bool                         ragdoll_recommended;
+    ivp_real_t                   peak_impact_speed;
+    ivp_vec3r_t                  last_impact_impulse_ws;
+    ivp_vec3r_t                  last_impact_point_ws;
+} ivp_world_char_state_t;
+
+void         ivp_world_char_desc_init(ivp_world_char_desc_t *desc);
+ivp_char_h_t ivp_world_create_character(ivp_world_t *world,
+                                        const ivp_world_char_desc_t *desc,
+                                        ivp_result_t *result);
+ivp_result_t ivp_world_destroy_character(ivp_world_t *world, ivp_char_h_t ch);
+bool         ivp_world_character_is_alive(const ivp_world_t *world, ivp_char_h_t ch);
+size_t       ivp_world_character_count(const ivp_world_t *world);
+
+ivp_result_t ivp_world_character_set_input(ivp_world_t *world,
+                                           ivp_char_h_t ch,
+                                           const ivp_character_input_t *input);
+ivp_result_t ivp_world_character_set_up_dir(ivp_world_t *world,
+                                            ivp_char_h_t ch,
+                                            const ivp_vec3r_t *up_dir_ws,
+                                            bool use_explicit_up);
+ivp_result_t ivp_world_character_teleport(ivp_world_t *world,
+                                          ivp_char_h_t ch,
+                                          const ivp_vec3r_t *position_ws,
+                                          ivp_real_t yaw,
+                                          bool reset_velocity);
+ivp_result_t ivp_world_character_set_active(ivp_world_t *world,
+                                            ivp_char_h_t ch,
+                                            bool active);
+ivp_result_t ivp_world_character_get_state(const ivp_world_t *world,
+                                           ivp_char_h_t ch,
+                                           ivp_world_char_state_t *out_state);
+ivp_result_t ivp_world_character_get_state_at(const ivp_world_t *world,
+                                              ivp_char_h_t ch,
+                                              ivp_time_t at_time,
+                                              ivp_world_char_state_t *out_state);
+
+/* One-call Active Ragdoll handoff: spawns a dynamic capsule body (or uses
+ * optional override_shape) with the character's pose, velocity, and last
+ * external impact impulse/torque, while deactivating or destroying the KCC. */
+ivp_body_h_t ivp_world_character_handoff_to_body(ivp_world_t *world,
+                                                 ivp_char_h_t ch,
+                                                 ivp_shape_t *override_shape,
+                                                 uint64_t ragdoll_client_id,
+                                                 bool destroy_character,
+                                                 ivp_result_t *result);
+#endif /* IVP_ENABLE_CHARACTER */
+
 /* ── AT-synchronized spatial queries (zero raw pointers) ────────────────── */
 
 typedef struct ivp_world_spatial_filter {
@@ -938,6 +1067,9 @@ typedef struct ivp_world_spatial_filter {
     ivp_body_h_t ignore_body;     /* optional rigid body to skip */
 #if IVP_ENABLE_SOFTBODY
     ivp_soft_h_t ignore_soft;     /* optional soft body to skip */
+#endif
+#if IVP_ENABLE_CHARACTER
+    ivp_char_h_t ignore_char;     /* optional character controller to skip */
 #endif
 } ivp_world_spatial_filter_t;
 
@@ -950,6 +1082,9 @@ static inline void ivp_world_spatial_filter_init(ivp_world_spatial_filter_t *f)
     f->ignore_body = ivp_body_invalid();
 #if IVP_ENABLE_SOFTBODY
     f->ignore_soft = ivp_soft_invalid();
+#endif
+#if IVP_ENABLE_CHARACTER
+    f->ignore_char = ivp_char_invalid();
 #endif
 }
 
@@ -966,6 +1101,9 @@ typedef struct ivp_world_shapecast_hit {
 #if IVP_ENABLE_SOFTBODY
     ivp_soft_h_t             soft;
 #endif
+#if IVP_ENABLE_CHARACTER
+    ivp_char_h_t             ch;
+#endif
     uint32_t                 element_index;
 } ivp_world_shapecast_hit_t;
 
@@ -980,6 +1118,9 @@ typedef struct ivp_world_collide_shape_hit {
 #if IVP_ENABLE_SOFTBODY
     ivp_soft_h_t             soft;
 #endif
+#if IVP_ENABLE_CHARACTER
+    ivp_char_h_t             ch;
+#endif
     uint32_t                 element_index;
 } ivp_world_collide_shape_hit_t;
 
@@ -989,6 +1130,9 @@ typedef struct ivp_world_overlap_entry {
     uint64_t                 client_id;
 #if IVP_ENABLE_SOFTBODY
     ivp_soft_h_t             soft;
+#endif
+#if IVP_ENABLE_CHARACTER
+    ivp_char_h_t             ch;
 #endif
 } ivp_world_overlap_entry_t;
 

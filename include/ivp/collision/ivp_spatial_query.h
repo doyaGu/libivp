@@ -19,6 +19,10 @@
 #define IVP_ENABLE_SOFTBODY 1
 #endif
 
+#ifndef IVP_ENABLE_CHARACTER
+#define IVP_ENABLE_CHARACTER 1
+#endif
+
 #include <ivp/base/ivp_result.h>
 #include <ivp/base/ivp_time.h>
 #include <ivp/base/ivp_types.h>
@@ -40,6 +44,32 @@ extern "C" {
 
 struct ivp_environment;
 struct ivp_object;
+
+#if IVP_ENABLE_CHARACTER
+typedef struct ivp_character_handle {
+    uint32_t slot;
+    uint32_t generation;
+} ivp_character_handle_t;
+
+static inline ivp_character_handle_t ivp_character_handle_invalid(void)
+{
+    ivp_character_handle_t h;
+    h.slot = UINT32_MAX;
+    h.generation = 0u;
+    return h;
+}
+
+static inline bool ivp_character_handle_is_valid(ivp_character_handle_t h)
+{
+    return h.slot != UINT32_MAX && h.generation != 0u;
+}
+
+static inline bool ivp_character_handle_eq(ivp_character_handle_t a,
+                                           ivp_character_handle_t b)
+{
+    return a.slot == b.slot && a.generation == b.generation;
+}
+#endif
 
 /* ── Convex query primitive ─────────────────────────────────────────────── */
 
@@ -122,16 +152,20 @@ typedef enum ivp_spatial_query_flags {
     IVP_SPATIAL_INCLUDE_RIGID_STATIC  = 1u << 1,
     IVP_SPATIAL_INCLUDE_PHANTOMS      = 1u << 2,
     IVP_SPATIAL_INCLUDE_SOFTBODIES    = 1u << 3,
-    IVP_SPATIAL_DEFAULT_ALL           = (1u << 0) | (1u << 1) | (1u << 3)
+    IVP_SPATIAL_INCLUDE_CHARACTERS    = 1u << 4,
+    IVP_SPATIAL_DEFAULT_ALL           = (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4)
 } ivp_spatial_query_flags_t;
 
 typedef struct ivp_spatial_filter {
-    uint32_t                 flags;           /* ivp_spatial_query_flags_t bitmask */
-    uint32_t                 layer_mask;      /* 0xFFFFFFFF = all layers */
-    int                      collision_group; /* non-zero skips same group */
-    const struct ivp_object *ignore_object;   /* optional rigid object to skip */
+    uint32_t                 flags;            /* ivp_spatial_query_flags_t bitmask */
+    uint32_t                 layer_mask;       /* 0xFFFFFFFF = all layers */
+    int                      collision_group;  /* non-zero skips same group */
+    const struct ivp_object *ignore_object;    /* optional rigid object to skip */
 #if IVP_ENABLE_SOFTBODY
-    ivp_softbody_handle_t    ignore_softbody; /* optional softbody to skip */
+    ivp_softbody_handle_t    ignore_softbody;  /* optional softbody to skip */
+#endif
+#if IVP_ENABLE_CHARACTER
+    ivp_character_handle_t   ignore_character; /* optional character to skip */
 #endif
 } ivp_spatial_filter_t;
 
@@ -145,14 +179,18 @@ static inline void ivp_spatial_filter_init(ivp_spatial_filter_t *f)
 #if IVP_ENABLE_SOFTBODY
     f->ignore_softbody = ivp_softbody_handle_invalid();
 #endif
+#if IVP_ENABLE_CHARACTER
+    f->ignore_character = ivp_character_handle_invalid();
+#endif
 }
 
 /* ── Query result structures ────────────────────────────────────────────── */
 
 typedef enum ivp_spatial_hit_target {
-    IVP_SPATIAL_HIT_NONE     = 0,
-    IVP_SPATIAL_HIT_RIGID    = 1,
-    IVP_SPATIAL_HIT_SOFTBODY = 2
+    IVP_SPATIAL_HIT_NONE      = 0,
+    IVP_SPATIAL_HIT_RIGID     = 1,
+    IVP_SPATIAL_HIT_SOFTBODY  = 2,
+    IVP_SPATIAL_HIT_CHARACTER = 3
 } ivp_spatial_hit_target_t;
 
 typedef struct ivp_convex_collide_result {
@@ -183,6 +221,9 @@ typedef struct ivp_shapecast_hit {
 #if IVP_ENABLE_SOFTBODY
     ivp_softbody_handle_t    soft_handle;           /* valid when target == SOFTBODY */
 #endif
+#if IVP_ENABLE_CHARACTER
+    ivp_character_handle_t   char_handle;           /* valid when target == CHARACTER */
+#endif
     uint32_t                 element_index;         /* softbody tri/rod index or 0 */
 } ivp_shapecast_hit_t;
 
@@ -197,6 +238,9 @@ typedef struct ivp_collide_shape_hit {
 #if IVP_ENABLE_SOFTBODY
     ivp_softbody_handle_t    soft_handle;       /* valid when target == SOFTBODY */
 #endif
+#if IVP_ENABLE_CHARACTER
+    ivp_character_handle_t   char_handle;       /* valid when target == CHARACTER */
+#endif
     uint32_t                 element_index;     /* softbody tri/rod index or 0 */
 } ivp_collide_shape_hit_t;
 
@@ -205,6 +249,9 @@ typedef struct ivp_overlap_entry {
     struct ivp_object       *rigid_object;
 #if IVP_ENABLE_SOFTBODY
     ivp_softbody_handle_t    soft_handle;
+#endif
+#if IVP_ENABLE_CHARACTER
+    ivp_character_handle_t   char_handle;
 #endif
 } ivp_overlap_entry_t;
 

@@ -30,6 +30,9 @@
 #if IVP_ENABLE_SOFTBODY
 #include "softbody/ivp_soft_internal.h"
 #endif
+#if IVP_ENABLE_CHARACTER
+#include "controllers/ivp_character_internal.h"
+#endif
 
 #include <float.h>
 #include <math.h>
@@ -133,6 +136,15 @@ typedef struct world_soft_anchor_slot {
 } world_soft_anchor_slot_t;
 #endif
 
+#if IVP_ENABLE_CHARACTER
+typedef struct world_char_slot {
+    ivp_character_handle_t env_handle;
+    uint32_t               gen;
+    uint32_t               next_free;
+    uint8_t                alive;
+} world_char_slot_t;
+#endif
+
 /* Always allocated at offset ivp_world_arena_header_size() inside arena. */
 typedef struct world_state {
     ivp_environment_t        *env;
@@ -186,6 +198,13 @@ typedef struct world_state {
     uint32_t                  soft_anchor_cap;
     uint32_t                  soft_anchor_count;
     uint32_t                  soft_anchor_free_head;
+#endif
+#if IVP_ENABLE_CHARACTER
+    world_char_slot_t        *chars;
+    uint64_t                 *char_client_ids;
+    uint32_t                  char_cap;
+    uint32_t                  char_count;
+    uint32_t                  char_free_head;
 #endif
 } world_state_t;
 
@@ -964,6 +983,9 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
     ws->soft_free_head = UINT32_MAX;
     ws->soft_anchor_free_head = UINT32_MAX;
 #endif
+#if IVP_ENABLE_CHARACTER
+    ws->char_free_head = UINT32_MAX;
+#endif
 
     uint32_t init_bodies = cfg.initial_body_capacity ? cfg.initial_body_capacity : 64u;
     uint32_t init_joints = cfg.initial_joint_capacity ? cfg.initial_joint_capacity : 32u;
@@ -1309,6 +1331,19 @@ uint64_t ivp_world_state_hash(const ivp_world_t *world)
             h = world_fnv_bytes(h, &ss->gen, sizeof(ss->gen));
             h = world_fnv_bytes(h, &ws->soft_client_ids[i], sizeof(uint64_t));
             h = ivp_soft_system_hash_body(ws->env, ss->env_handle, h);
+        }
+    }
+#endif
+#if IVP_ENABLE_CHARACTER
+    if (ws->char_count > 0u) {
+        h = world_fnv_bytes(h, &ws->char_count, sizeof(ws->char_count));
+        for (uint32_t i = 0u; i < ws->char_cap; ++i) {
+            const world_char_slot_t *cs = &ws->chars[i];
+            if (!cs->alive) continue;
+            h = world_fnv_bytes(h, &i, sizeof(i));
+            h = world_fnv_bytes(h, &cs->gen, sizeof(cs->gen));
+            h = world_fnv_bytes(h, &ws->char_client_ids[i], sizeof(uint64_t));
+            h = ivp_char_system_hash_char(ws->env, cs->env_handle, h);
         }
     }
 #endif
@@ -2758,6 +2793,26 @@ static bool world_collect_no_reloc_spans(const ivp_world_t *world,
         }
     }
 #endif
+#if IVP_ENABLE_CHARACTER
+    if (ws->char_client_ids && ws->char_cap > 0u) {
+        size_t start = (size_t)((uintptr_t)ws->char_client_ids - base_u);
+        if (!world_no_reloc_push(list, start, start + (size_t)ws->char_cap * sizeof(uint64_t), allow_alloc)) {
+            return false;
+        }
+    }
+    if (ws->env && ws->env->pl && ws->env->pl->char_system) {
+        size_t needed = ivp_char_system_collect_no_reloc_spans(
+            ws->env, base_u, used, NULL, 0u);
+        if (needed > 0u) {
+            if (!world_no_reloc_reserve(list, list->count + needed, allow_alloc)) {
+                return false;
+            }
+            size_t added = ivp_char_system_collect_no_reloc_spans(
+                ws->env, base_u, used, list->spans + list->count, list->cap - list->count);
+            list->count += added;
+        }
+    }
+#endif
     world_no_reloc_sort(list->spans, list->count);
     return true;
 }
@@ -2778,7 +2833,7 @@ static bool world_reserve_no_reloc_scratch(ivp_world_t *world, size_t needed)
     return true;
 }
 
-#if IVP_ENABLE_TERRAIN || IVP_ENABLE_SOFTBODY
+#if IVP_ENABLE_TERRAIN || IVP_ENABLE_SOFTBODY || IVP_ENABLE_CHARACTER
 static size_t world_count_no_reloc_spans(const ivp_world_t *world, const world_state_t *ws)
 {
     const uintptr_t base_u = (uintptr_t)ivp_world_arena_base(world->arena);
@@ -2798,6 +2853,12 @@ static size_t world_count_no_reloc_spans(const ivp_world_t *world, const world_s
     if (ws->soft_client_ids && ws->soft_cap > 0u) total += 1u;
     if (ws->env && ws->env->pl && ws->env->pl->soft_system) {
         total += ivp_soft_system_collect_no_reloc_spans(ws->env, base_u, used, NULL, 0u);
+    }
+#endif
+#if IVP_ENABLE_CHARACTER
+    if (ws->char_client_ids && ws->char_cap > 0u) total += 1u;
+    if (ws->env && ws->env->pl && ws->env->pl->char_system) {
+        total += ivp_char_system_collect_no_reloc_spans(ws->env, base_u, used, NULL, 0u);
     }
 #endif
     return total;
@@ -4153,6 +4214,9 @@ ivp_result_t ivp_world_terrain_set_tile(ivp_world_t *world,
     ivp_mutable_commit_seams(&rec->surman, patch, npatch);
     ivp_mindist_region_end_invalidation(&inv);
 
+#if IVP_ENABLE_CHARACTER
+    if (old_tile && old_tile != tile) ivp_char_system_on_tile_replaced(bs->obj, old_tile);
+#endif
 #if IVP_ENABLE_SOFTBODY
     ivp_soft_system_wake_region(ws->env, &region);
 #endif
@@ -4300,6 +4364,13 @@ ivp_result_t ivp_world_terrain_update_region(ivp_world_t *world,
     ivp_mutable_commit_seams(&rec->surman, patch, npatch);
     ivp_mindist_region_end_invalidation(&inv);
 
+#if IVP_ENABLE_CHARACTER
+    for (size_t j = 0; j < num_dirty; ++j) {
+        if (old_tiles[j] && old_tiles[j] != new_tiles[j]) {
+            ivp_char_system_on_tile_replaced(bs->obj, old_tiles[j]);
+        }
+    }
+#endif
 #if IVP_ENABLE_SOFTBODY
     ivp_soft_system_wake_region(ws->env, &region);
 #endif
@@ -4352,6 +4423,30 @@ ivp_result_t ivp_world_terrain_get_stats(const ivp_world_t *world,
 
 /* ── World-level AT-synchronized spatial queries (generational handles) ─── */
 
+#if IVP_ENABLE_CHARACTER
+static world_char_slot_t *world_get_char_slot(const world_state_t *ws, ivp_char_h_t h);
+
+static void world_resolve_char_handle(const world_state_t *ws,
+                                      ivp_character_handle_t env_h,
+                                      ivp_char_h_t *out_char,
+                                      uint64_t *out_cid)
+{
+    *out_char = ivp_char_invalid();
+    *out_cid = 0u;
+    if (!ws || !ws->chars || !ivp_character_handle_is_valid(env_h)) return;
+    for (uint32_t i = 0u; i < ws->char_cap; ++i) {
+        if (ws->chars[i].alive &&
+            ws->chars[i].env_handle.slot == env_h.slot &&
+            ws->chars[i].env_handle.generation == env_h.generation) {
+            out_char->slot = i;
+            out_char->gen = ws->chars[i].gen;
+            *out_cid = ws->char_client_ids[i];
+            return;
+        }
+    }
+}
+#endif
+
 static void world_translate_spatial_filter(const world_state_t *ws,
                                            const ivp_world_spatial_filter_t *wf,
                                            ivp_spatial_filter_t *out)
@@ -4369,6 +4464,12 @@ static void world_translate_spatial_filter(const world_state_t *ws,
     if (ivp_soft_h_is_valid(wf->ignore_soft)) {
         const world_soft_slot_t *ss = world_get_soft_slot(ws, wf->ignore_soft);
         if (ss) out->ignore_softbody = ss->env_handle;
+    }
+#endif
+#if IVP_ENABLE_CHARACTER
+    if (ivp_char_h_is_valid(wf->ignore_char)) {
+        const world_char_slot_t *cs = world_get_char_slot(ws, wf->ignore_char);
+        if (cs) out->ignore_character = cs->env_handle;
     }
 #endif
 }
@@ -4417,12 +4518,19 @@ static void world_resolve_hit_target(const world_state_t *ws,
                                      ivp_softbody_handle_t soft_handle,
                                      ivp_soft_h_t *out_soft,
 #endif
+#if IVP_ENABLE_CHARACTER
+                                     ivp_character_handle_t char_handle,
+                                     ivp_char_h_t *out_char,
+#endif
                                      ivp_body_h_t *out_body,
                                      uint64_t *out_cid)
 {
     *out_body = ivp_body_invalid();
 #if IVP_ENABLE_SOFTBODY
     *out_soft = ivp_soft_invalid();
+#endif
+#if IVP_ENABLE_CHARACTER
+    *out_char = ivp_char_invalid();
 #endif
     *out_cid = 0u;
     if (target == IVP_SPATIAL_HIT_RIGID && rigid_object) {
@@ -4431,6 +4539,11 @@ static void world_resolve_hit_target(const world_state_t *ws,
 #if IVP_ENABLE_SOFTBODY
     else if (target == IVP_SPATIAL_HIT_SOFTBODY) {
         world_resolve_soft_handle(ws, soft_handle, out_soft, out_cid);
+    }
+#endif
+#if IVP_ENABLE_CHARACTER
+    else if (target == IVP_SPATIAL_HIT_CHARACTER) {
+        world_resolve_char_handle(ws, char_handle, out_char, out_cid);
     }
 #endif
 }
@@ -4451,6 +4564,9 @@ static void world_convert_shapecast_hit(const world_state_t *ws,
     world_resolve_hit_target(ws, in->target, in->rigid_object,
 #if IVP_ENABLE_SOFTBODY
                              in->soft_handle, &out->soft,
+#endif
+#if IVP_ENABLE_CHARACTER
+                             in->char_handle, &out->ch,
 #endif
                              &out->body, &out->client_id);
 }
@@ -4536,6 +4652,9 @@ size_t ivp_world_collide_shape_at(const ivp_world_t *world,
 #if IVP_ENABLE_SOFTBODY
                                  tmp[i].soft_handle, &out_hits[i].soft,
 #endif
+#if IVP_ENABLE_CHARACTER
+                                 tmp[i].char_handle, &out_hits[i].ch,
+#endif
                                  &out_hits[i].body, &out_hits[i].client_id);
     }
 
@@ -4577,9 +4696,414 @@ size_t ivp_world_overlap_aabb_at(const ivp_world_t *world,
 #if IVP_ENABLE_SOFTBODY
                                  tmp[i].soft_handle, &out_entries[i].soft,
 #endif
+#if IVP_ENABLE_CHARACTER
+                                 tmp[i].char_handle, &out_entries[i].ch,
+#endif
                                  &out_entries[i].body, &out_entries[i].client_id);
     }
 
     world_scratch_release(tmp, max_entries, sizeof(*tmp), heap_alloc);
     return total;
 }
+
+#if IVP_ENABLE_CHARACTER
+/* ── Zero-raw-pointer Character Controller (KCC) on ivp_world_t ─────────── */
+
+static bool world_grow_chars(world_state_t *ws, uint32_t new_cap)
+{
+    const ivp_allocator_t *ra = ivp_world_global_allocator();
+    world_char_slot_t *next_slots = (world_char_slot_t *)ivp_alloc(
+        ra, (size_t)new_cap * sizeof(*next_slots));
+    if (!next_slots) return false;
+    uint64_t *next_cids = (uint64_t *)ivp_alloc(
+        ra, (size_t)new_cap * sizeof(*next_cids));
+    if (!next_cids) {
+        ivp_free(ra, next_slots, (size_t)new_cap * sizeof(*next_slots));
+        return false;
+    }
+    memset(next_slots, 0, (size_t)new_cap * sizeof(*next_slots));
+    memset(next_cids, 0, (size_t)new_cap * sizeof(*next_cids));
+    if (ws->chars && ws->char_cap > 0u) {
+        memcpy(next_slots, ws->chars, (size_t)ws->char_cap * sizeof(*next_slots));
+        memcpy(next_cids, ws->char_client_ids, (size_t)ws->char_cap * sizeof(*next_cids));
+        ivp_free(ra, ws->chars, (size_t)ws->char_cap * sizeof(*ws->chars));
+        ivp_free(ra, ws->char_client_ids, (size_t)ws->char_cap * sizeof(*ws->char_client_ids));
+    }
+    for (uint32_t i = ws->char_cap; i < new_cap; ++i) {
+        next_slots[i].gen = 1u;
+        next_slots[i].next_free = (i + 1u < new_cap) ? (i + 1u) : ws->char_free_head;
+    }
+    ws->char_free_head = ws->char_cap;
+    ws->chars = next_slots;
+    ws->char_client_ids = next_cids;
+    ws->char_cap = new_cap;
+    return true;
+}
+
+static world_char_slot_t *world_get_char_slot(const world_state_t *ws, ivp_char_h_t h)
+{
+    if (!ws || !ws->chars || !ivp_char_h_is_valid(h) || h.slot >= ws->char_cap) return NULL;
+    world_char_slot_t *s = &ws->chars[h.slot];
+    if (!s->alive || s->gen != h.gen) return NULL;
+    return s;
+}
+
+static void world_convert_char_state(const world_state_t *ws,
+                                     uint64_t cid,
+                                     const ivp_character_state_t *in,
+                                     ivp_world_char_state_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->client_id = cid;
+    out->position_ws = in->position_ws;
+    out->linear_velocity_ws = in->linear_velocity_ws;
+    out->up_dir_ws = in->up_dir_ws;
+    out->orientation_ws = in->orientation_ws;
+    out->yaw = in->yaw;
+    out->ground_state = in->ground_state;
+    out->ground_normal_ws = in->ground_normal_ws;
+    out->ground_point_ws = in->ground_point_ws;
+    out->ground_velocity_ws = in->ground_velocity_ws;
+    out->support_target = in->support_target;
+    out->support_body = ivp_body_invalid();
+#if IVP_ENABLE_SOFTBODY
+    out->support_soft = ivp_soft_invalid();
+    out->support_soft_element = in->support_soft_element;
+#endif
+    if (in->support_target == IVP_SPATIAL_HIT_RIGID && in->support_rigid_object) {
+        world_resolve_rigid_handle(ws, in->support_rigid_object,
+                                   &out->support_body, &out->support_client_id);
+    }
+#if IVP_ENABLE_SOFTBODY
+    else if (in->support_target == IVP_SPATIAL_HIT_SOFTBODY) {
+        world_resolve_soft_handle(ws, in->support_softbody,
+                                  &out->support_soft, &out->support_client_id);
+    }
+#endif
+    out->active = in->active;
+    out->is_grounded = in->is_grounded;
+    out->is_crushed = in->is_crushed;
+    out->ragdoll_recommended = in->ragdoll_recommended;
+    out->peak_impact_speed = in->peak_impact_speed;
+    out->last_impact_impulse_ws = in->last_impact_impulse_ws;
+    out->last_impact_point_ws = in->last_impact_point_ws;
+}
+
+void ivp_world_char_desc_init(ivp_world_char_desc_t *desc)
+{
+    if (!desc) return;
+    ivp_character_desc_t base;
+    ivp_character_desc_init(&base);
+    memset(desc, 0, sizeof(*desc));
+    desc->radius = base.radius;
+    desc->half_height = base.half_height;
+    desc->mass = base.mass;
+    desc->max_slope_rad = base.max_slope_rad;
+    desc->step_height = base.step_height;
+    desc->step_down_height = base.step_down_height;
+    desc->skin_width = base.skin_width;
+    desc->max_push_force = base.max_push_force;
+    desc->gravity_scale = base.gravity_scale;
+    desc->ragdoll_impact_speed = base.ragdoll_impact_speed;
+    desc->position_ws = base.position_ws;
+    desc->yaw = base.yaw;
+    desc->use_explicit_up = base.use_explicit_up;
+    desc->up_dir_ws = base.up_dir_ws;
+    desc->collision_group = base.collision_group;
+    desc->layer_mask = base.layer_mask;
+    desc->enable_softbody_coupling = base.enable_softbody_coupling;
+    desc->enable_rigid_push = base.enable_rigid_push;
+}
+
+ivp_char_h_t ivp_world_create_character(ivp_world_t *world,
+                                        const ivp_world_char_desc_t *desc,
+                                        ivp_result_t *result)
+{
+    if (!world || !desc) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return ivp_char_invalid();
+    }
+
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+
+    if (ws->char_free_head == UINT32_MAX) {
+        uint32_t next_cap = ws->char_cap ? ws->char_cap * 2u : 8u;
+        if (!world_grow_chars(ws, next_cap)) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+            return ivp_char_invalid();
+        }
+    }
+
+    ivp_character_desc_t cdesc;
+    ivp_character_desc_init(&cdesc);
+    cdesc.radius = desc->radius;
+    cdesc.half_height = desc->half_height;
+    cdesc.mass = desc->mass;
+    cdesc.max_slope_rad = desc->max_slope_rad;
+    cdesc.step_height = desc->step_height;
+    cdesc.step_down_height = desc->step_down_height;
+    cdesc.skin_width = desc->skin_width;
+    cdesc.max_push_force = desc->max_push_force;
+    cdesc.gravity_scale = desc->gravity_scale;
+    cdesc.ragdoll_impact_speed = desc->ragdoll_impact_speed;
+    cdesc.position_ws = desc->position_ws;
+    cdesc.yaw = desc->yaw;
+    cdesc.use_explicit_up = desc->use_explicit_up;
+    cdesc.up_dir_ws = desc->up_dir_ws;
+    cdesc.collision_group = desc->collision_group;
+    cdesc.layer_mask = desc->layer_mask;
+    cdesc.enable_softbody_coupling = desc->enable_softbody_coupling;
+    cdesc.enable_rigid_push = desc->enable_rigid_push;
+    cdesc.client_data = NULL;
+
+    ivp_character_handle_t env_h = ivp_character_handle_invalid();
+    ivp_result_t res = ivp_character_create(ws->env, &cdesc, &env_h);
+    if (res != IVP_OK) {
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, res);
+        return ivp_char_invalid();
+    }
+
+    if (!world_reserve_no_reloc_scratch(world, world_count_no_reloc_spans(world, ws) + 64u)) {
+        (void)ivp_character_destroy(ws->env, env_h);
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return ivp_char_invalid();
+    }
+
+    uint32_t slot = ws->char_free_head;
+    ws->char_free_head = ws->chars[slot].next_free;
+    world_char_slot_t *cs = &ws->chars[slot];
+    cs->env_handle = env_h;
+    cs->alive = 1u;
+    ws->char_client_ids[slot] = desc->client_id;
+    ws->char_count++;
+
+    ivp_char_h_t out;
+    out.slot = slot;
+    out.gen = cs->gen;
+    ivp_world_arena_tls_leave(scope);
+    ivp_result_set(result, IVP_OK);
+    return out;
+}
+
+ivp_result_t ivp_world_destroy_character(ivp_world_t *world, ivp_char_h_t ch)
+{
+    if (!world) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_char_slot_t *cs = world_get_char_slot(ws, ch);
+    if (!cs) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_NOT_FOUND;
+    }
+
+    (void)ivp_character_destroy(ws->env, cs->env_handle);
+    cs->alive = 0u;
+    cs->gen++;
+    if (cs->gen == 0u) cs->gen = 1u;
+    cs->next_free = ws->char_free_head;
+    ws->char_free_head = ch.slot;
+    ws->char_client_ids[ch.slot] = 0u;
+    if (ws->char_count > 0u) ws->char_count--;
+
+    ivp_world_arena_tls_leave(scope);
+    return IVP_OK;
+}
+
+bool ivp_world_character_is_alive(const ivp_world_t *world, ivp_char_h_t ch)
+{
+    return world && world_get_char_slot(world_state_of(world), ch) != NULL;
+}
+
+size_t ivp_world_character_count(const ivp_world_t *world)
+{
+    return world ? (size_t)world_state_of(world)->char_count : 0u;
+}
+
+ivp_result_t ivp_world_character_set_input(ivp_world_t *world,
+                                           ivp_char_h_t ch,
+                                           const ivp_character_input_t *input)
+{
+    if (!world || !input) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_char_slot_t *cs = world_get_char_slot(ws, ch);
+    ivp_result_t res = cs ? ivp_character_set_input(ws->env, cs->env_handle, input)
+                          : IVP_NOT_FOUND;
+    ivp_world_arena_tls_leave(scope);
+    return res;
+}
+
+ivp_result_t ivp_world_character_set_up_dir(ivp_world_t *world,
+                                            ivp_char_h_t ch,
+                                            const ivp_vec3r_t *up_dir_ws,
+                                            bool use_explicit_up)
+{
+    if (!world) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_char_slot_t *cs = world_get_char_slot(ws, ch);
+    ivp_result_t res = cs ? ivp_character_set_up_dir(ws->env, cs->env_handle,
+                                                     up_dir_ws, use_explicit_up)
+                          : IVP_NOT_FOUND;
+    ivp_world_arena_tls_leave(scope);
+    return res;
+}
+
+ivp_result_t ivp_world_character_teleport(ivp_world_t *world,
+                                          ivp_char_h_t ch,
+                                          const ivp_vec3r_t *position_ws,
+                                          ivp_real_t yaw,
+                                          bool reset_velocity)
+{
+    if (!world || !position_ws) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_char_slot_t *cs = world_get_char_slot(ws, ch);
+    ivp_result_t res = cs ? ivp_character_teleport(ws->env, cs->env_handle,
+                                                   position_ws, yaw, reset_velocity)
+                          : IVP_NOT_FOUND;
+    ivp_world_arena_tls_leave(scope);
+    return res;
+}
+
+ivp_result_t ivp_world_character_set_active(ivp_world_t *world,
+                                            ivp_char_h_t ch,
+                                            bool active)
+{
+    if (!world) return IVP_ERR_INVALID_ARG;
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_state_t *ws = world_state_of(world);
+    world_char_slot_t *cs = world_get_char_slot(ws, ch);
+    ivp_result_t res = cs ? ivp_character_set_active(ws->env, cs->env_handle, active)
+                          : IVP_NOT_FOUND;
+    ivp_world_arena_tls_leave(scope);
+    return res;
+}
+
+ivp_result_t ivp_world_character_get_state(const ivp_world_t *world,
+                                           ivp_char_h_t ch,
+                                           ivp_world_char_state_t *out_state)
+{
+    if (!world || !out_state) return IVP_ERR_INVALID_ARG;
+    const world_state_t *ws = world_state_of(world);
+    const world_char_slot_t *cs = world_get_char_slot(ws, ch);
+    if (!cs) return IVP_NOT_FOUND;
+    ivp_character_state_t st;
+    ivp_result_t res = ivp_character_get_state(ws->env, cs->env_handle, &st);
+    if (res != IVP_OK) return res;
+    world_convert_char_state(ws, ws->char_client_ids[ch.slot], &st, out_state);
+    return IVP_OK;
+}
+
+ivp_result_t ivp_world_character_get_state_at(const ivp_world_t *world,
+                                              ivp_char_h_t ch,
+                                              ivp_time_t at_time,
+                                              ivp_world_char_state_t *out_state)
+{
+    if (!world || !out_state) return IVP_ERR_INVALID_ARG;
+    const world_state_t *ws = world_state_of(world);
+    const world_char_slot_t *cs = world_get_char_slot(ws, ch);
+    if (!cs) return IVP_NOT_FOUND;
+    ivp_character_state_t st;
+    ivp_result_t res = ivp_character_get_state_at(ws->env, cs->env_handle, at_time, &st);
+    if (res != IVP_OK) return res;
+    world_convert_char_state(ws, ws->char_client_ids[ch.slot], &st, out_state);
+    return IVP_OK;
+}
+
+ivp_body_h_t ivp_world_character_handoff_to_body(ivp_world_t *world,
+                                                 ivp_char_h_t ch,
+                                                 ivp_shape_t *override_shape,
+                                                 uint64_t ragdoll_client_id,
+                                                 bool destroy_character,
+                                                 ivp_result_t *result)
+{
+    if (!world) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return ivp_body_invalid();
+    }
+
+    ivp_character_ragdoll_handoff_t ho;
+    int cgroup = 0;
+    uint32_t lmask = 0xFFFFFFFFu;
+    {
+        ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+        world_state_t *ws = world_state_of(world);
+        world_char_slot_t *cs = world_get_char_slot(ws, ch);
+        if (!cs) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_NOT_FOUND);
+            return ivp_body_invalid();
+        }
+        /* Keep character active until the ragdoll body is created so OOM/error is atomic. */
+        ivp_result_t hres = ivp_character_extract_ragdoll_handoff(
+            ws->env, cs->env_handle, false, &ho);
+        if (hres == IVP_OK) {
+            (void)ivp_char_get_collision_filter(ws->env, cs->env_handle, &cgroup, &lmask);
+        }
+        ivp_world_arena_tls_leave(scope);
+        if (hres != IVP_OK) {
+            ivp_result_set(result, hres);
+            return ivp_body_invalid();
+        }
+    }
+
+    ivp_shape_t *created_shape = NULL;
+    ivp_shape_t *use_shape = override_shape;
+    if (!use_shape) {
+        ivp_result_t sres = IVP_OK;
+        created_shape = ivp_shape_create_capsule(ho.radius, ho.half_height, &sres);
+        if (!created_shape) {
+            ivp_result_set(result, sres != IVP_OK ? sres : IVP_ERR_OUT_OF_MEMORY);
+            return ivp_body_invalid();
+        }
+        use_shape = created_shape;
+    }
+
+    ivp_body_desc_t bdesc;
+    ivp_body_desc_init(&bdesc);
+    bdesc.client_id = ragdoll_client_id;
+    bdesc.shape = use_shape;
+    bdesc.mass = ho.mass;
+    bdesc.position = ho.position_ws;
+    bdesc.orientation = ho.orientation_ws;
+    bdesc.collision_group = cgroup;
+    bdesc.layer_mask = lmask;
+    bdesc.unmovable = false;
+    bdesc.start_in_simulation = true;
+
+    ivp_result_t bres = IVP_OK;
+    ivp_body_h_t body = ivp_world_create_body(world, &bdesc, &bres);
+    if (created_shape) ivp_shape_release(created_shape);
+    if (!ivp_body_h_is_valid(body)) {
+        ivp_result_set(result, bres != IVP_OK ? bres : IVP_ERR_OUT_OF_MEMORY);
+        return ivp_body_invalid();
+    }
+
+    /* An override shape can have different principal axes and inertia. */
+    ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
+    world_body_slot_t *bs = world_get_body_slot(world_state_of(world), body);
+    ivp_core_t *core = ivp_object_get_core(bs->obj);
+    ivp_vec3r_t ang_cs;
+    ivp_mat3r_vimult(&ang_cs, &core->m_world_f_core_last_psi.rot, &ho.angular_velocity_ws);
+    core->speed = ho.linear_velocity_ws;
+    core->rot_speed = ivp_vec3f_from_r(&ang_cs);
+    if (ho.impact_impulse_ws.k[0] != 0 || ho.impact_impulse_ws.k[1] != 0 ||
+        ho.impact_impulse_ws.k[2] != 0)
+        ivp_core_push_ws(core, &ho.impact_point_ws, &ho.impact_impulse_ws);
+    ivp_world_arena_tls_leave(scope);
+
+    if (destroy_character) {
+        (void)ivp_world_destroy_character(world, ch);
+    } else {
+        (void)ivp_world_character_set_active(world, ch, false);
+    }
+
+    ivp_result_set(result, IVP_OK);
+    return body;
+}
+#endif /* IVP_ENABLE_CHARACTER */

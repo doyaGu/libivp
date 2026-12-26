@@ -21,6 +21,9 @@
 #if IVP_ENABLE_SOFTBODY
 #include "softbody/ivp_soft_internal.h"
 #endif
+#if IVP_ENABLE_CHARACTER
+#include "controllers/ivp_character_internal.h"
+#endif
 
 #include <float.h>
 #include <math.h>
@@ -2084,7 +2087,7 @@ static void sq_visit_rigid_convex_parts(ivp_object_t *obj,
     sq_visit_ledges_in_aabb_os(obj->surman, omin, omax, sq_visit_part, &visit);
 }
 
-#if IVP_ENABLE_SOFTBODY
+#if IVP_ENABLE_SOFTBODY || IVP_ENABLE_CHARACTER
 static bool sq_aabb_overlaps(const double amin[3], const double amax[3],
                              const double bmin[3], const double bmax[3])
 {
@@ -2098,8 +2101,14 @@ static bool sq_aabb_overlaps(const double amin[3], const double amax[3],
 
 /* Strictly read-only AT interpolation helpers (ZERO mutation of softbody arena
  * caches or dqbvh, preserving const, thread safety, and CoW snapshot identity). */
-static double sq_soft_eval_alpha(const ivp_environment_t *env, ivp_time_t at_time)
+static double sq_soft_eval_alpha(const ivp_environment_t *env,
+                                 ivp_time_t at_time,
+                                 const ivp_spatial_filter_t *filter)
 {
+    if (filter && (filter->flags & IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP) != 0u &&
+        env->pl && env->pl->in_psi) {
+        return 1.0;
+    }
     const ivp_time_t t0 = env->pl->time_of_last_psi;
     const double dt = ivp_env_get_delta_psi_time(env);
     double alpha = dt > 1.0e-12 ? (ivp_time_diff(at_time, t0) / dt) : 1.0;
@@ -2190,6 +2199,24 @@ static void sq_soft_aabb_at(const ivp_soft_system_t *sys,
 }
 
 #endif /* IVP_ENABLE_SOFTBODY */
+
+#if IVP_ENABLE_CHARACTER
+static bool sq_char_passes_filter(const ivp_char_inst_t *inst,
+                                  const ivp_spatial_filter_t *filter)
+{
+    if (!inst || !inst->num.alive || !inst->num.active) return false;
+    if ((inst->num.layer_mask & filter->layer_mask) == 0u) return false;
+    if (filter->collision_group != 0 && inst->num.collision_group == filter->collision_group) {
+        return false;
+    }
+    if (ivp_character_handle_is_valid(filter->ignore_character) &&
+        inst->num.slot == filter->ignore_character.slot &&
+        inst->num.generation == filter->ignore_character.generation) {
+        return false;
+    }
+    return true;
+}
+#endif
 
 /* ── Environment AT Raycast ─────────────────────────────────────────────── */
 
@@ -2496,7 +2523,7 @@ bool ivp_environment_raycast_at(const struct ivp_environment *env,
     if ((filter.flags & IVP_SPATIAL_INCLUDE_SOFTBODIES) != 0u &&
         env->pl && env->pl->soft_system && env->pl->soft_system->body_count > 0u) {
         const ivp_soft_system_t *sys = env->pl->soft_system;
-        const double alpha = sq_soft_eval_alpha(env, at_time);
+        const double alpha = sq_soft_eval_alpha(env, at_time, &filter);
         uint64_t best_seq = UINT64_MAX;
 
         for (uint32_t s = 0u; s < sys->body_cap; ++s) {
@@ -2578,6 +2605,50 @@ bool ivp_environment_raycast_at(const struct ivp_environment *env,
                             ctx.best.element_index = t_i;
                         }
                     }
+                }
+            }
+        }
+    }
+#endif
+
+#if IVP_ENABLE_CHARACTER
+    if ((filter.flags & IVP_SPATIAL_INCLUDE_CHARACTERS) != 0u &&
+        env->pl && env->pl->char_system && env->pl->char_system->count > 0u) {
+        const ivp_char_system_t *csys = env->pl->char_system;
+        const bool live = ((filter.flags & IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP) != 0u);
+        for (uint32_t ci = csys->first_live; ci != UINT32_MAX; ci = csys->chars[ci].num.next_live) {
+            const ivp_char_inst_t *ch = &csys->chars[ci];
+            if (!sq_char_passes_filter(ch, &filter)) continue;
+            ivp_transform_r_t cpose;
+            double cr = 0.0, chh = 0.0, cmin[3], cmax[3];
+            if (!ivp_char_eval_capsule_at(env, ci, at_time, live,
+                                          &cpose, &cr, &chh, cmin, cmax)) {
+                continue;
+            }
+            if (!sq_aabb_overlaps(cmin, cmax, ctx.box.bmin, ctx.box.bmax)) continue;
+            double ro_os[3], rd_os[3];
+            sq_inv_xform_pt(&cpose, ctx.ro, ro_os);
+            sq_inv_xform_vec(&cpose, ctx.rd, rd_os);
+            const double lim = ctx.has_hit ? (double)ctx.best.distance : ctx.max_d;
+            double t = 0.0, n_os[3];
+            if (sq_ray_vs_capsule_os(ro_os, rd_os, cr, chh, lim, &t, n_os)) {
+                if (!ctx.has_hit || t < (double)ctx.best.distance - 1.0e-7) {
+                    double n_ws[3];
+                    sq_xform_vec(&cpose, n_os, n_ws);
+                    (void)sq_norm3(n_ws);
+                    ctx.has_hit = true;
+                    memset(&ctx.best, 0, sizeof(ctx.best));
+                    ctx.best.target = IVP_SPATIAL_HIT_CHARACTER;
+                    ctx.best.distance = (ivp_real_t)t;
+                    ctx.best.toi = (ivp_real_t)(t / ctx.max_d);
+                    ctx.best.hit_point_ws = ivp_vec3r(
+                        (ivp_real_t)(ctx.ro[0] + t * ctx.rd[0]),
+                        (ivp_real_t)(ctx.ro[1] + t * ctx.rd[1]),
+                        (ivp_real_t)(ctx.ro[2] + t * ctx.rd[2]));
+                    ctx.best.hit_normal_ws = ivp_vec3r(
+                        (ivp_real_t)n_ws[0], (ivp_real_t)n_ws[1], (ivp_real_t)n_ws[2]);
+                    ctx.best.char_handle.slot = ch->num.slot;
+                    ctx.best.char_handle.generation = ch->num.generation;
                 }
             }
         }
@@ -2746,7 +2817,7 @@ bool ivp_environment_shapecast_at(const struct ivp_environment *env,
     if ((filter.flags & IVP_SPATIAL_INCLUDE_SOFTBODIES) != 0u &&
         env->pl && env->pl->soft_system && env->pl->soft_system->body_count > 0u) {
         const ivp_soft_system_t *sys = env->pl->soft_system;
-        const double alpha = sq_soft_eval_alpha(env, at_time);
+        const double alpha = sq_soft_eval_alpha(env, at_time, &filter);
         for (uint32_t s = 0u; s < sys->body_cap; ++s) {
             const ivp_softbody_inst_t *sb = &sys->bodies[s];
             if (!sq_soft_passes_filter(sb, &filter)) continue;
@@ -2787,6 +2858,51 @@ bool ivp_environment_shapecast_at(const struct ivp_environment *env,
                     sq_soft_node_pos_at(sys, sb, v1, at_time, alpha, has_anc, tri.tri[1]);
                     sq_soft_node_pos_at(sys, sb, v2, at_time, alpha, has_anc, tri.tri[2]);
                     sq_sweep_test_soft_elem(&ctx, &tri, sh, sb->create_seq, t);
+                }
+            }
+        }
+    }
+#endif
+
+#if IVP_ENABLE_CHARACTER
+    if ((filter.flags & IVP_SPATIAL_INCLUDE_CHARACTERS) != 0u &&
+        env->pl && env->pl->char_system && env->pl->char_system->count > 0u) {
+        const ivp_char_system_t *csys = env->pl->char_system;
+        const bool live = ((filter.flags & IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP) != 0u);
+        for (uint32_t ci = csys->first_live; ci != UINT32_MAX; ci = csys->chars[ci].num.next_live) {
+            const ivp_char_inst_t *ch = &csys->chars[ci];
+            if (!sq_char_passes_filter(ch, &filter)) continue;
+            ivp_transform_r_t cpose;
+            double cr = 0.0, chh = 0.0, cmin[3], cmax[3];
+            if (!ivp_char_eval_capsule_at(env, ci, at_time, live,
+                                          &cpose, &cr, &chh, cmin, cmax)) {
+                continue;
+            }
+            if (!sq_aabb_overlaps(cmin, cmax, ctx.box.bmin, ctx.box.bmax)) continue;
+            sq_convex_t cap;
+            memset(&cap, 0, sizeof(cap));
+            cap.shape = ivp_query_shape_capsule((ivp_real_t)cr, (ivp_real_t)chh);
+            cap.pose = cpose;
+            double toi = 1.0, pt_ws[3], n_ws[3], pen = 0.0;
+            bool init_ov = false;
+            if (sq_gjk_shapecast_internal(&ctx.query, ctx.delta, &cap,
+                                          &toi, pt_ws, n_ws, &init_ov, &pen)) {
+                if (!ctx.has_hit || toi < (double)ctx.best.toi ||
+                    (init_ov && ctx.best.initially_overlapping &&
+                     pen > (double)ctx.best.penetration_depth)) {
+                    ctx.has_hit = true;
+                    memset(&ctx.best, 0, sizeof(ctx.best));
+                    ctx.best.target = IVP_SPATIAL_HIT_CHARACTER;
+                    ctx.best.toi = (ivp_real_t)toi;
+                    ctx.best.distance = (ivp_real_t)(toi * ctx.max_d);
+                    ctx.best.hit_point_ws = ivp_vec3r(
+                        (ivp_real_t)pt_ws[0], (ivp_real_t)pt_ws[1], (ivp_real_t)pt_ws[2]);
+                    ctx.best.hit_normal_ws = ivp_vec3r(
+                        (ivp_real_t)n_ws[0], (ivp_real_t)n_ws[1], (ivp_real_t)n_ws[2]);
+                    ctx.best.initially_overlapping = init_ov;
+                    ctx.best.penetration_depth = (ivp_real_t)pen;
+                    ctx.best.char_handle.slot = ch->num.slot;
+                    ctx.best.char_handle.generation = ch->num.generation;
                 }
             }
         }
@@ -2913,7 +3029,7 @@ size_t ivp_environment_collide_shape_at(const struct ivp_environment *env,
     if ((filter.flags & IVP_SPATIAL_INCLUDE_SOFTBODIES) != 0u &&
         env->pl && env->pl->soft_system && env->pl->soft_system->body_count > 0u) {
         const ivp_soft_system_t *sys = env->pl->soft_system;
-        const double alpha = sq_soft_eval_alpha(env, at_time);
+        const double alpha = sq_soft_eval_alpha(env, at_time, &filter);
         for (uint32_t s = 0u; s < sys->body_cap; ++s) {
             const ivp_softbody_inst_t *sb = &sys->bodies[s];
             if (!sq_soft_passes_filter(sb, &filter)) continue;
@@ -2956,6 +3072,43 @@ size_t ivp_environment_collide_shape_at(const struct ivp_environment *env,
                     sq_collide_test_soft_elem(&ctx, &tri, sh, t);
                 }
             }
+        }
+    }
+#endif
+
+#if IVP_ENABLE_CHARACTER
+    if ((filter.flags & IVP_SPATIAL_INCLUDE_CHARACTERS) != 0u &&
+        env->pl && env->pl->char_system && env->pl->char_system->count > 0u) {
+        const ivp_char_system_t *csys = env->pl->char_system;
+        const bool live = ((filter.flags & IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP) != 0u);
+        for (uint32_t ci = csys->first_live; ci != UINT32_MAX; ci = csys->chars[ci].num.next_live) {
+            const ivp_char_inst_t *ch = &csys->chars[ci];
+            if (!sq_char_passes_filter(ch, &filter)) continue;
+            ivp_transform_r_t cpose;
+            double cr = 0.0, chh = 0.0, cmin[3], cmax[3];
+            if (!ivp_char_eval_capsule_at(env, ci, at_time, live,
+                                          &cpose, &cr, &chh, cmin, cmax)) {
+                continue;
+            }
+            if (!sq_aabb_overlaps(cmin, cmax, ctx.box.bmin, ctx.box.bmax)) continue;
+            sq_convex_t cap;
+            memset(&cap, 0, sizeof(cap));
+            cap.shape = ivp_query_shape_capsule((ivp_real_t)cr, (ivp_real_t)chh);
+            cap.pose = cpose;
+            double depth = 0.0, n_ws[3], pa[3], pb[3];
+            if (!sq_gjk_collide_internal(&ctx.query, &cap, &depth, n_ws, pa, pb)) continue;
+            if (ctx.out_hits && ctx.total_hits < ctx.max_hits) {
+                ivp_collide_shape_hit_t *h = &ctx.out_hits[ctx.total_hits];
+                memset(h, 0, sizeof(*h));
+                h->target = IVP_SPATIAL_HIT_CHARACTER;
+                h->penetration_depth = (ivp_real_t)depth;
+                h->point_on_query_ws = ivp_vec3r((ivp_real_t)pa[0], (ivp_real_t)pa[1], (ivp_real_t)pa[2]);
+                h->point_on_target_ws = ivp_vec3r((ivp_real_t)pb[0], (ivp_real_t)pb[1], (ivp_real_t)pb[2]);
+                h->normal_ws = ivp_vec3r((ivp_real_t)n_ws[0], (ivp_real_t)n_ws[1], (ivp_real_t)n_ws[2]);
+                h->char_handle.slot = ch->num.slot;
+                h->char_handle.generation = ch->num.generation;
+            }
+            ctx.total_hits++;
         }
     }
 #endif
@@ -3060,7 +3213,7 @@ size_t ivp_environment_overlap_aabb_at(const struct ivp_environment *env,
     if ((filter.flags & IVP_SPATIAL_INCLUDE_SOFTBODIES) != 0u &&
         env->pl && env->pl->soft_system && env->pl->soft_system->body_count > 0u) {
         const ivp_soft_system_t *sys = env->pl->soft_system;
-        const double alpha = sq_soft_eval_alpha(env, at_time);
+        const double alpha = sq_soft_eval_alpha(env, at_time, &filter);
         for (uint32_t s = 0u; s < sys->body_cap; ++s) {
             const ivp_softbody_inst_t *sb = &sys->bodies[s];
             if (!sq_soft_passes_filter(sb, &filter)) continue;
@@ -3073,6 +3226,32 @@ size_t ivp_environment_overlap_aabb_at(const struct ivp_environment *env,
                 ctx.entries[ctx.total].target = IVP_SPATIAL_HIT_SOFTBODY;
                 ctx.entries[ctx.total].soft_handle.slot = sb->slot;
                 ctx.entries[ctx.total].soft_handle.generation = sb->generation;
+            }
+            ctx.total++;
+        }
+    }
+#endif
+
+#if IVP_ENABLE_CHARACTER
+    if ((filter.flags & IVP_SPATIAL_INCLUDE_CHARACTERS) != 0u &&
+        env->pl && env->pl->char_system && env->pl->char_system->count > 0u) {
+        const ivp_char_system_t *csys = env->pl->char_system;
+        const bool live = ((filter.flags & IVP_SPATIAL_INTERNAL_LIVE_SUBSTEP) != 0u);
+        for (uint32_t ci = csys->first_live; ci != UINT32_MAX; ci = csys->chars[ci].num.next_live) {
+            const ivp_char_inst_t *ch = &csys->chars[ci];
+            if (!sq_char_passes_filter(ch, &filter)) continue;
+            ivp_transform_r_t cpose;
+            double cr = 0.0, chh = 0.0, cmin[3], cmax[3];
+            if (!ivp_char_eval_capsule_at(env, ci, at_time, live,
+                                          &cpose, &cr, &chh, cmin, cmax)) {
+                continue;
+            }
+            if (!sq_aabb_overlaps(cmin, cmax, ctx.box.bmin, ctx.box.bmax)) continue;
+            if (ctx.entries && ctx.total < ctx.max_entries) {
+                memset(&ctx.entries[ctx.total], 0, sizeof(ctx.entries[ctx.total]));
+                ctx.entries[ctx.total].target = IVP_SPATIAL_HIT_CHARACTER;
+                ctx.entries[ctx.total].char_handle.slot = ch->num.slot;
+                ctx.entries[ctx.total].char_handle.generation = ch->num.generation;
             }
             ctx.total++;
         }

@@ -66,6 +66,9 @@
 #if IVP_ENABLE_SOFTBODY
 #include "softbody/ivp_soft_internal.h"
 #endif
+#if IVP_ENABLE_CHARACTER
+#include "controllers/ivp_character_internal.h"
+#endif
 #include "controllers/ivp_controller_system.h"
 #include "events/ivp_event_system.h"
 #include "math/ivp_x87.h"
@@ -2292,12 +2295,21 @@ static void env_simulate_psi(ivp_environment_t *env)
     env_emit_phase(env, IVP_PSI_PHASE_PRE_CONTROLLERS, dt);
     env_emit_phase(env, IVP_PSI_PHASE_CONTROLLERS, dt);
     ivp_pvec_remove_all(&pl->touched_cores);
+#if IVP_ENABLE_CHARACTER
+    if (pl->char_system) ivp_char_system_begin_psi(env);
+#endif
 #if IVP_ENABLE_SOFTBODY
     if (pl->soft_system) ivp_soft_system_pre_psi(env);
+#endif
+#if IVP_ENABLE_CHARACTER
+    if (pl->char_system) ivp_char_system_attach_buses(env);
 #endif
     ivp_sim_units_mgr_simulate_sim_units_psi(&pl->sim_units_manager, &pl->touched_cores);
 #if IVP_ENABLE_SOFTBODY
     if (pl->soft_system) ivp_soft_system_post_sim_units(env);
+#endif
+#if IVP_ENABLE_CHARACTER
+    if (pl->char_system) ivp_char_system_post_sim_units(env);
 #endif
     env_emit_phase(env, IVP_PSI_PHASE_INTEGRATE, dt);
     ivp_pvec_remove_all(&pl->active_hulls);
@@ -2517,6 +2529,9 @@ void ivp_environment_reset_time(ivp_environment_t *env)
     ivp_sim_units_mgr_reset_time(&pl->sim_units_manager, old);
 #if IVP_ENABLE_SOFTBODY
     if (pl->soft_system) ivp_soft_system_reset_time(env, old);
+#endif
+#if IVP_ENABLE_CHARACTER
+    if (pl->char_system) ivp_char_system_reset_time(env, old);
 #endif
     {   /* IVP_Controller::reset_time of libivp controller slots (once each) */
         ivp_controller_system_t *cs = env_controller_system(env);
@@ -2889,6 +2904,9 @@ void ivp_environment_destroy(ivp_environment_t *env)
 #if IVP_ENABLE_SOFTBODY
         if (pl->soft_system) ivp_soft_system_destroy(env);
 #endif
+#if IVP_ENABLE_CHARACTER
+        if (pl->char_system) ivp_char_system_destroy(env);
+#endif
         /* ~IVP_Environment: the static object first (delete_silently), then
          * P_DELETE(cluster_manager) deletes the objects in cluster order: the
          * root cluster deletes its first object (the newest one) until it is
@@ -3128,6 +3146,9 @@ static void env_delete_object_now(ivp_environment_t *env, ivp_object_t *obj, boo
 #if IVP_ENABLE_SOFTBODY
     if (env->pl->soft_system) ivp_soft_system_on_object_deleted(env, obj);
 #endif
+#if IVP_ENABLE_CHARACTER
+    if (env->pl->char_system) ivp_char_system_on_object_deleted(env, obj);
+#endif
     env_remove_controllers_of_object(env, obj);
     /* clear_internal_references: anchors of actuators that stay registered
      * (more than 64 controllers of the object) leave the object */
@@ -3337,6 +3358,9 @@ ivp_result_t ivp_environment_mutable_terrain_set_tile(
     ivp_mutable_commit_seams(mt, patch, npatch);
     ivp_mindist_region_end_invalidation(&inv);
 
+#if IVP_ENABLE_CHARACTER
+    if (prev && prev != tile) ivp_char_system_on_tile_replaced(terrain_obj, prev);
+#endif
     if (prev && !mt->external_tile_pinning) {
         ivp_terrain_tile_release(prev);
     }

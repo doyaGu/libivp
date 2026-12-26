@@ -24,6 +24,9 @@
 #if IVP_ENABLE_TERRAIN
 #include "geometry/ivp_surman_mutable_tiles_internal.h"
 #endif
+#if IVP_ENABLE_CHARACTER
+#include "controllers/ivp_character_internal.h"
+#endif
 #include <ivp/geometry/ivp_compact_ledge_geom.h>
 #include <ivp/geometry/ivp_ledgetree.h>
 #include <ivp/geometry/ivp_surman.h>
@@ -1579,14 +1582,74 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
 
 /* ── Single interleaved K-substep solver (shared by coupled & free paths) ─ */
 
+#if IVP_ENABLE_CHARACTER
+typedef struct mp_bus_kcc_rigid_ctx {
+    mp_shadow_rigid_t *proxies;
+    uint32_t           proxy_count;
+} mp_bus_kcc_rigid_ctx_t;
+
+static void mp_bus_kcc_apply_rigid_impulse(void *opaque,
+                                           ivp_object_t *obj,
+                                           const double pt_ws[3],
+                                           const double imp_ws[3])
+{
+    if (!obj || !obj->physical_core) return;
+    ivp_core_t *core = obj->physical_core;
+    if (core->physical_unmoveable || core->pinned) return;
+
+    const mp_bus_kcc_rigid_ctx_t *ctx = (const mp_bus_kcc_rigid_ctx_t *)opaque;
+    mp_shadow_rigid_t *pr = (ctx && ctx->proxies && ctx->proxy_count > 0u)
+                                ? mp_find_proxy(ctx->proxies, ctx->proxy_count, core)
+                                : NULL;
+    if (pr && pr->movable) {
+        /* Apply directly to shadow rigid proxy (committed synchronously to core->speed) */
+        const double r[3] = {
+            pt_ws[0] - pr->pos[0],
+            pt_ws[1] - pr->pos[1],
+            pt_ws[2] - pr->pos[2]
+        };
+        double tau_ws[3], tau_cs[3];
+        mp_cross3(r, imp_ws, tau_ws);
+        mp_mat3_tmul_vec(pr->rot, tau_ws, tau_cs);
+        pr->vel[0] += imp_ws[0] * pr->inv_mass;
+        pr->vel[1] += imp_ws[1] * pr->inv_mass;
+        pr->vel[2] += imp_ws[2] * pr->inv_mass;
+        pr->omega_cs[0] += tau_cs[0] * pr->inv_inertia[0];
+        pr->omega_cs[1] += tau_cs[1] * pr->inv_inertia[1];
+        pr->omega_cs[2] += tau_cs[2] * pr->inv_inertia[2];
+        mp_shadow_project_supports(pr);
+        return;
+    }
+
+    /* Fallback for a movable rigid body outside this island's proxy set:
+     * wake and apply synchronously directly to core->speed / rot_speed (never speed_change). */
+    ivp_object_ensure_in_simulation_now(obj);
+    ivp_core_reset_freeze_check_values(core);
+    ivp_vec3r_t p = ivp_vec3r((ivp_real_t)pt_ws[0], (ivp_real_t)pt_ws[1], (ivp_real_t)pt_ws[2]);
+    ivp_vec3r_t j = ivp_vec3r((ivp_real_t)imp_ws[0], (ivp_real_t)imp_ws[1], (ivp_real_t)imp_ws[2]);
+    ivp_core_push_ws(core, &p, &j);
+    ivp_vec3f_t sp = ivp_core_speed_f(core);
+    ivp_vec3f_t rot_sp = core->rot_speed;
+    ivp_core_clip_velocity(core, &sp, &rot_sp);
+    ivp_core_set_speed_f(core, &sp);
+    core->rot_speed = rot_sp;
+}
+#endif
+
 static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
                                         ivp_softbody_inst_t **sbs,
                                         uint32_t sb_count,
+                                        const uint32_t *char_slots,
+                                        uint32_t char_count,
                                         mp_shadow_rigid_t *proxies,
                                         uint32_t proxy_count,
                                         double dt_psi,
                                         bool allow_inner_parallel)
 {
+#if !IVP_ENABLE_CHARACTER
+    (void)char_slots;
+    (void)char_count;
+#endif
     if (sb_count == 0u || dt_psi <= 0.0) return;
 
     int substeps = 1;
@@ -1718,6 +1781,19 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
                 }
             }
         }
+
+#if IVP_ENABLE_CHARACTER
+        /* 7. Step coupled KCC characters in exact substep lockstep AFTER XPBD
+         *    velocity derivation so KCC impulses (weight/push/recoil) drive
+         *    substep s+1 directly and queries see live substep sb->nodes.pos! */
+        if (char_slots && char_count > 0u) {
+            mp_bus_kcc_rigid_ctx_t kcc_rctx = { proxies, proxy_count };
+            for (uint32_t ci = 0u; ci < char_count; ++ci) {
+                ivp_char_step_substep(sys->env, char_slots[ci], h_d, (s == 0),
+                                      mp_bus_kcc_apply_rigid_impulse, &kcc_rctx);
+            }
+        }
+#endif
     }
 
     /* Post-substep fracture evaluation */
@@ -1779,7 +1855,13 @@ static void mp_bus_do_simulation(ivp_sim_ctrl_t *c, ivp_sim_es_t *es, ivp_pvec_t
     }
 
     /* Run single interleaved K-substep loop (no nested task_pool dispatch!) */
-    mp_run_interleaved_substeps(sys, sbs, sb_count, proxies, proxy_count,
+    mp_run_interleaved_substeps(sys, sbs, sb_count,
+#if IVP_ENABLE_CHARACTER
+                                ctrl->char_slots, ctrl->char_count,
+#else
+                                NULL, 0u,
+#endif
+                                proxies, proxy_count,
                                 es->delta_time, false);
 
     /* Canonical binary32 velocity commit back to core->speed & core->rot_speed */
@@ -1824,10 +1906,17 @@ bool ivp_mp_bus_ctrl_is_parallel_safe(const ivp_sim_ctrl_t *c)
 {
     if (!c || c->vt != &g_mp_bus_vt) return false;
     const ivp_mp_bus_ctrl_t *ctrl = (const ivp_mp_bus_ctrl_t *)c;
-    /* Fall back to serial main-thread dispatch if a user material_manager callback is active */
+    /* Fall back to serial main-thread dispatch if a user material_manager
+     * callback is active or characters are coupled in this island (KCC queries
+     * read the shared OV tree). */
     if (ctrl->sys && ctrl->sys->env && ctrl->sys->env->material_manager != NULL) {
         return false;
     }
+#if IVP_ENABLE_CHARACTER
+    if (ctrl->char_count > 0u) {
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -1856,6 +1945,9 @@ void ivp_mp_bus_ctrl_detach(ivp_mp_bus_ctrl_t *ctrl, bool silently)
     }
     ivp_pvec_remove_all(&ctrl->controlled_cores);
     ctrl->soft_count = 0u;
+#if IVP_ENABLE_CHARACTER
+    ctrl->char_count = 0u;
+#endif
     ctrl->attached = false;
     ctrl->in_use = false;
 }
@@ -1869,15 +1961,25 @@ void ivp_mp_bus_ctrl_destroy(ivp_mp_bus_ctrl_t *ctrl)
     if (ctrl->soft_slots) {
         ivp_free(alloc, ctrl->soft_slots, (size_t)ctrl->soft_cap * sizeof(uint32_t));
     }
+#if IVP_ENABLE_CHARACTER
+    if (ctrl->char_slots) {
+        ivp_free(alloc, ctrl->char_slots, (size_t)ctrl->char_cap * sizeof(uint32_t));
+    }
+#endif
     ivp_free(alloc, ctrl, sizeof(*ctrl));
 }
 
 bool ivp_mp_bus_ctrl_assign(ivp_mp_bus_ctrl_t *ctrl,
                             ivp_core_t *const *cores, uint32_t core_count,
                             const uint32_t *soft_slots, uint32_t soft_count,
+                            const uint32_t *char_slots, uint32_t char_count,
                             uint64_t group_seq,
                             bool wake_cores)
 {
+#if !IVP_ENABLE_CHARACTER
+    (void)char_slots;
+    (void)char_count;
+#endif
     if (!ctrl || core_count == 0u || soft_count == 0u) return false;
     ivp_soft_system_t *sys = ctrl->sys;
     /* Slot-history-independent deterministic sequence derived from min body create_seq */
@@ -1896,6 +1998,24 @@ bool ivp_mp_bus_ctrl_assign(ivp_mp_bus_ctrl_t *ctrl,
     }
     memcpy(ctrl->soft_slots, soft_slots, (size_t)soft_count * sizeof(uint32_t));
     ctrl->soft_count = soft_count;
+
+#if IVP_ENABLE_CHARACTER
+    if (char_count > ctrl->char_cap) {
+        uint32_t new_cap = ctrl->char_cap ? ctrl->char_cap * 2u : 4u;
+        while (new_cap < char_count) new_cap *= 2u;
+        uint32_t *arr = (uint32_t *)ivp_realloc(
+            sys->allocator, ctrl->char_slots,
+            (size_t)ctrl->char_cap * sizeof(uint32_t),
+            (size_t)new_cap * sizeof(uint32_t));
+        if (!arr) return false;
+        ctrl->char_slots = arr;
+        ctrl->char_cap = new_cap;
+    }
+    if (char_count > 0u && char_slots) {
+        memcpy(ctrl->char_slots, char_slots, (size_t)char_count * sizeof(uint32_t));
+    }
+    ctrl->char_count = char_count;
+#endif
     ctrl->in_use = true;
 
     /* Check if the controlled core set is unchanged */
@@ -1944,13 +2064,17 @@ bool ivp_mp_bus_ctrl_assign(ivp_mp_bus_ctrl_t *ctrl,
     return true;
 }
 
-/* Free / static-only softbody island step (runs outside rigid sim_units, parallelizable) */
+/* Free / static-only softbody island step (runs outside rigid sim_units, parallelizable
+ * when no characters are coupled in the island) */
 void ivp_mp_bus_solve_free_soft_group(ivp_soft_system_t *sys,
                                       ivp_softbody_inst_t **sbs,
                                       uint32_t sb_count,
+                                      const uint32_t *char_slots,
+                                      uint32_t char_count,
                                       double dt_psi,
                                       bool allow_inner_parallel)
 {
     if (!sys || !sbs || sb_count == 0u) return;
-    mp_run_interleaved_substeps(sys, sbs, sb_count, NULL, 0u, dt_psi, allow_inner_parallel);
+    mp_run_interleaved_substeps(sys, sbs, sb_count, char_slots, char_count,
+                                NULL, 0u, dt_psi, allow_inner_parallel);
 }

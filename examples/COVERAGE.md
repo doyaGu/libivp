@@ -4,7 +4,7 @@
 
 Which public headers the examples use. A header counts as used by an example when the example's own source mentions a function, type, macro or enum constant the header declares. `used/names` is the share of the header's names that appear in any example.
 
-Feature modules: 71 of 98 headers are used by at least one example; the 27 others are internals (see the notes).
+Feature modules: 71 of 99 headers are used by at least one example; the 28 others are internals (see the notes).
 
 ## builder
 
@@ -40,7 +40,7 @@ Feature modules: 71 of 98 headers are used by at least one example; the 27 other
 | `ivp_radar.h` | 3/4 | `sensors` |
 | `ivp_range_manager.h` | 2/11 | `sensors` |
 | `ivp_ray_solver.h` | 11/44 | `airboat`, `hover`, `jetski`, `offroad`, `raycasting`, `terrain` |
-| `ivp_spatial_query.h` | 0/35 | - |
+| `ivp_spatial_query.h` | 0/41 | - |
 | `ivp_sphere_solver.h` | 2/7 | `sensors` |
 
 ## controllers
@@ -57,6 +57,7 @@ Feature modules: 71 of 98 headers are used by at least one example; the 27 other
 | `ivp_actuator_torque.h` | 6/11 | `actuators`, `factory` |
 | `ivp_attacher_to_cores.h` | 6/10 | `waves`, `zones` |
 | `ivp_car_system.h` | 17/47 | `airboat`, `jetski`, `wheelcar` |
+| `ivp_character.h` | 0/22 | - |
 | `ivp_constraint.h` | 6/22 | `bridge`, `check_distance`, `hinge`, `maxforce`, `motor`, `rope` |
 | `ivp_constraint_car.h` | 0/13 | `wheelcar` (the solver behind ivp_car_system) |
 | `ivp_constraint_fixed_keyed.h` | 5/12 | `constraints` |
@@ -97,7 +98,7 @@ Feature modules: 71 of 98 headers are used by at least one example; the 27 other
 | `ivp_sim_unit.h` | 0/2 | - (simulation units, merged by the controllers' discovery) |
 | `ivp_time_manager.h` | 0/14 | - (the event queue behind the PSI loop) |
 | `ivp_universe_manager.h` | 3/9 | `universe` |
-| `ivp_world.h` | 0/209 | - |
+| `ivp_world.h` | 0/227 | - |
 | `ivp_world_scheduler.h` | 0/5 | - |
 
 ## events

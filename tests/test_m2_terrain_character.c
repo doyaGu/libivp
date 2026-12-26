@@ -5,6 +5,15 @@
  *             Out-of-Cell Peak Broadphase Expansion & Calm Wake, CoW Snapshot
  *             Page Sharing & Cross-World Portable Restore, and >512-Ledge
  *             Softbody-Terrain Coupling.
+ *   Domain 3: Up-Vector-Agnostic KCC Character Controller inside Priority-460
+ *             Interleaved Substep Bus (Auto-Step Up/Down + Settle-Miss Rejection,
+ *             3-Plane Corner Clip, Slope Limit & Steep-Slope Slide, Arbitrary
+ *             Gravity Up-Vector + Continuous Pole Crossing + Zero-G Safety,
+ *             Moving/Rotating Platform Following, Synchronous Rigid Push &
+ *             Seesaw Weight, Live Substep Softbody Bridge Coupling, Opposing-Wall
+ *             Crush & Stale-Impact Clearing + Atomic Filter-Preserving Ragdoll
+ *             Handoff, AT Spatial Queries against KCC + KCC-vs-KCC Collision,
+ *             Read-Only AT Interpolation & Portable CoW Determinism).
  */
 #include "ivp_test.h"
 
@@ -19,6 +28,9 @@
 #include <ivp/dynamics/ivp_world.h>
 #if IVP_ENABLE_SOFTBODY
 #include <ivp/softbody/ivp_softbody.h>
+#endif
+#if IVP_ENABLE_CHARACTER
+#include <ivp/controllers/ivp_character.h>
 #endif
 
 #include <float.h>
@@ -54,7 +66,7 @@ static ivp_world_t *make_yup_world(size_t arena_mb)
     return ivp_world_create(&cfg, NULL);
 }
 
-#if IVP_ENABLE_TERRAIN
+#if IVP_ENABLE_TERRAIN || IVP_ENABLE_CHARACTER
 
 static ivp_shape_t *make_box_shape(double hx, double hy, double hz)
 {
@@ -205,7 +217,7 @@ static ivp_soft_mesh_t *make_cloth_mesh_xz(uint32_t nx, uint32_t nz, double dx, 
 }
 #endif /* IVP_ENABLE_SOFTBODY */
 
-#endif /* IVP_ENABLE_TERRAIN */
+#endif /* IVP_ENABLE_TERRAIN || IVP_ENABLE_CHARACTER */
 
 /* ── Domain 2: Mutable Chunked Terrain Tests ────────────────────────────── */
 
@@ -903,6 +915,13 @@ IVP_TEST(terrain_cow_snapshot_mixed_world_and_threaded_restore)
     sd.self_collision = false;
     (void)ivp_world_create_softbody(w, &sd, NULL);
 #endif
+#if IVP_ENABLE_CHARACTER
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    cd.client_id = 34u;
+    cd.position_ws = ivp_vec3r(IVP_REAL(6.0), IVP_REAL(2.1), IVP_REAL(6.0));
+    (void)ivp_world_create_character(w, &cd, NULL);
+#endif
 
     for (int i = 0; i < 20; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
 
@@ -1082,6 +1101,1408 @@ IVP_TEST(softbody_on_mutable_terrain_carve_and_over_512_ledges)
 
 #endif /* IVP_ENABLE_TERRAIN */
 
+/* ── Domain 3: Up-Vector-Agnostic KCC Character Controller Tests ────────── */
+
+#if IVP_ENABLE_CHARACTER
+
+static ivp_quatr_t make_axis_angle_quat(double ax, double ay, double az, double rad)
+{
+    double half = 0.5 * rad;
+    double s = sin(half);
+    double c = cos(half);
+    return ivp_quatr_make((ivp_real_t)(ax * s), (ivp_real_t)(ay * s),
+                          (ivp_real_t)(az * s), (ivp_real_t)c);
+}
+
+static bool kcc_order_scene(bool recycle, bool ray, double *result)
+{
+    ivp_world_t *w = make_yup_world(16u);
+    if (!w) return false;
+    bool ok = false;
+    ivp_world_char_desc_t d;
+    ivp_world_char_desc_init(&d);
+    d.radius = IVP_REAL(0.35);
+    d.half_height = IVP_REAL(0.55);
+    /* Leave exactly two interacting characters, in creation order A,B.
+     * An unrelated temporary character makes B reuse a slot before A. */
+    for (int i = 0; !ray && i < 63; ++i) {
+        d.client_id = (uint64_t)i + 1u;
+        d.position_ws = ivp_vec3r((ivp_real_t)(20 + 3 * i), 0, 0);
+        if (!ivp_char_h_is_valid(ivp_world_create_character(w, &d, NULL))) goto done;
+    }
+    ivp_char_h_t spare = ivp_char_invalid(), pair[2];
+    if (recycle) {
+        d.client_id = 99;
+        d.position_ws = ivp_vec3r(-50, 0, 0);
+        spare = ivp_world_create_character(w, &d, NULL);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (recycle && i && ivp_world_destroy_character(w, spare) != IVP_OK) goto done;
+        d.client_id = 101u + (uint64_t)i;
+        d.position_ws = ivp_vec3r(ray ? 0 : (i ? 1 : -1), 0, 0);
+        pair[i] = ivp_world_create_character(w, &d, NULL);
+        if (!ivp_char_h_is_valid(pair[i])) goto done;
+        ivp_character_input_t input;
+        ivp_character_input_init(&input);
+        input.desired_velocity_ws = ivp_vec3r(i ? -4 : 4, 0, 0);
+        if (ivp_world_character_set_input(w, pair[i], &input) != IVP_OK) goto done;
+    }
+    if (ray) {
+        ivp_world_spatial_filter_t f;
+        ivp_world_spatial_filter_init(&f);
+        f.flags = IVP_SPATIAL_INCLUDE_CHARACTERS;
+        ivp_world_shapecast_hit_t hit;
+        ivp_vec3r_t a = ivp_vec3r(-3, 0, 0), b = ivp_vec3r(1, 0, 0);
+        if (!ivp_world_raycast_at(w, ivp_world_time(w), &a, &b, 6, &f, &hit)) goto done;
+        result[0] = (double)hit.client_id;
+        ivp_world_overlap_entry_t entry;
+        a = ivp_vec3r(-2, -2, -2);
+        b = ivp_vec3r(2, 2, 2);
+        if (!ivp_world_overlap_aabb_at(w, ivp_world_time(w), &a, &b, &f, &entry, 1)) goto done;
+        result[1] = (double)entry.client_id;
+    } else {
+        for (int i = 0; i < 30; ++i) if (ivp_world_step_psi(w) != IVP_OK) goto done;
+        for (int i = 0; i < 2; ++i) {
+            ivp_world_char_state_t state;
+            if (ivp_world_character_get_state(w, pair[i], &state) != IVP_OK) goto done;
+            result[i] = (double)state.position_ws.k[0];
+        }
+    }
+    ok = true;
+done:
+    ivp_world_destroy(w);
+    return ok;
+}
+
+IVP_TEST(kcc_65_characters_ignore_recycled_slots)
+{
+    double a[2], b[2];
+    IVP_ASSERT_TRUE(kcc_order_scene(false, false, a));
+    IVP_ASSERT_TRUE(kcc_order_scene(true, false, b));
+    IVP_ASSERT_EQ(memcmp(a, b, sizeof(a)), 0);
+}
+
+IVP_TEST(kcc_equal_hits_ignore_recycled_slots)
+{
+    double a[2], b[2];
+    IVP_ASSERT_TRUE(kcc_order_scene(false, true, a));
+    IVP_ASSERT_TRUE(kcc_order_scene(true, true, b));
+    IVP_ASSERT_EQ(memcmp(a, b, sizeof(a)), 0);
+}
+
+IVP_TEST(kcc_deleted_floor_cannot_launch_jump)
+{
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_shape_t *floor = make_box_shape(5, 0.25, 5);
+    ivp_body_h_t body = add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+    ivp_world_char_desc_t d;
+    ivp_world_char_desc_init(&d);
+    d.position_ws = ivp_vec3r(0, IVP_REAL(0.95), 0);
+    ivp_char_h_t ch = ivp_world_create_character(w, &d, NULL);
+    for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_char_state_t state;
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+    IVP_ASSERT_TRUE(state.is_grounded);
+    IVP_ASSERT_EQ(ivp_world_destroy_body(w, body), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+    IVP_ASSERT_FALSE(state.is_grounded);
+    IVP_ASSERT_EQ(state.ground_state, IVP_CHAR_GROUND_AIRBORNE);
+    ivp_character_input_t input;
+    ivp_character_input_init(&input);
+    input.jump_requested = true;
+    input.jump_speed = 5;
+    IVP_ASSERT_EQ(ivp_world_character_set_input(w, ch, &input), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+    IVP_ASSERT_TRUE(state.linear_velocity_ws.k[1] <= 0);
+    ivp_world_destroy(w);
+    ivp_shape_release(floor);
+}
+
+#if IVP_ENABLE_TERRAIN
+IVP_TEST(kcc_removing_tiles_only_drops_their_riders)
+{
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_terrain_desc_t td;
+    ivp_terrain_desc_init(&td);
+    td.tiles_x = 2;
+    td.tile_size[0] = td.tile_size[2] = 4;
+    td.tile_size[1] = 1;
+    td.origin_os[1] = -1;
+    ivp_terrain_h_t terrain = ivp_world_create_terrain(w, &td, NULL);
+    ivp_char_h_t riders[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        const float origin[3] = { (float)(4u * i), -1, 0 };
+        ivp_terrain_tile_asset_t *tile = make_flat_voxel_tile(4, 1, 4, 1, 1, origin, true);
+        IVP_ASSERT_NOT_NULL(tile);
+        IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, terrain, i, 0, 0, tile, NULL), IVP_OK);
+        ivp_terrain_tile_release(tile);
+        ivp_world_char_desc_t cd;
+        ivp_world_char_desc_init(&cd);
+        cd.position_ws = ivp_vec3r((ivp_real_t)(4u * i + 2u), IVP_REAL(0.95), 2);
+        riders[i] = ivp_world_create_character(w, &cd, NULL);
+    }
+    for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_char_state_t st;
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, riders[0], &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.is_grounded);
+    const ivp_vec3r_t before = st.position_ws;
+    ivp_terrain_tile_asset_t *rebuilt = make_flat_voxel_tile(4, 1, 4, 1, 1, td.origin_os, true);
+    IVP_ASSERT_NOT_NULL(rebuilt);
+    IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, terrain, 0, 0, 0, rebuilt, NULL), IVP_OK);
+    ivp_terrain_tile_release(rebuilt);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, riders[0], &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.is_grounded);
+    IVP_ASSERT_EQ(st.position_ws.k[1], before.k[1]);
+
+    /* Cross-world restore requires a portable snapshot. On wasm32 and
+     * other local-only arenas, exercise rejection and same-world restore. */
+    ivp_world_snapshot_t *snap = ivp_world_capture(w, NULL);
+    IVP_ASSERT_NOT_NULL(snap);
+    ivp_world_t *peer = make_yup_world(8u);
+    IVP_ASSERT_NOT_NULL(peer);
+    if (ivp_world_snapshot_is_portable(snap)) {
+        IVP_ASSERT_EQ(ivp_world_restore(peer, snap), IVP_OK);
+        ivp_world_destroy(w);
+        w = peer;
+    } else {
+        IVP_ASSERT_EQ(ivp_world_restore(peer, snap), IVP_ERR_INVALID_STATE);
+        ivp_world_destroy(peer);
+        IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, terrain, 0, 0, 0, NULL, NULL), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_character_get_state(w, riders[0], &st), IVP_OK);
+        IVP_ASSERT_FALSE(st.is_grounded);
+        IVP_ASSERT_EQ(ivp_world_restore(w, snap), IVP_OK);
+    }
+    IVP_ASSERT_TRUE(ivp_world_matches_snapshot(w, snap));
+    ivp_world_snapshot_release(snap);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, riders[0], &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.is_grounded);
+    IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, terrain, 0, 0, 0, NULL, NULL), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, riders[0], &st), IVP_OK);
+    IVP_ASSERT_FALSE(st.is_grounded);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, riders[1], &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.is_grounded);
+    const ivp_vec3r_t lo = ivp_vec3r(5, -1, 1), hi = ivp_vec3r(7, 0, 3);
+    IVP_ASSERT_EQ(ivp_world_terrain_update_region(w, terrain, &lo, &hi, null_tile_builder,
+                                                  NULL, NULL), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, riders[1], &st), IVP_OK);
+    IVP_ASSERT_FALSE(st.is_grounded);
+    ivp_character_input_t input;
+    ivp_character_input_init(&input);
+    input.jump_requested = true;
+    IVP_ASSERT_EQ(ivp_world_character_set_input(w, riders[1], &input), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, riders[1], &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.linear_velocity_ws.k[1] < 0);
+    ivp_world_destroy(w);
+}
+#endif
+
+#if IVP_ENABLE_SOFTBODY
+IVP_TEST(kcc_tet_support_survives_face_compaction_and_clears_on_delete)
+{
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    cfg.gravity = ivp_vec3r(0, IVP_REAL(-9.81), 0);
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    /* Three isolated tetrahedra, with the character standing on the middle one. */
+    const ivp_real_t pos[] = {
+        -10, 0,-2, -6, 0,-2, -8, 0, 2, -8,-2, 0,
+         -2, 0,-2,  2, 0,-2,  0, 0, 2,  0,-2, 0,
+          6, 0,-2, 10, 0,-2,  8, 0, 2,  8,-2, 0
+    };
+    const uint32_t tets[] = { 0,1,2,3, 4,5,6,7, 8,9,10,11 };
+    const uint8_t pins[] = { 1,1,1,1, 1,1,1,1, 1,1,1,1 };
+    ivp_soft_mesh_desc_t md;
+    ivp_soft_mesh_desc_init(&md);
+    md.kind = IVP_SOFTBODY_TET_VOLUME;
+    md.node_count = 12;
+    md.node_pinned_flags = pins;
+    md.rest_positions_os = pos;
+    md.tet_count = 3;
+    md.tet_indices = tets;
+    ivp_softbody_desc_t sd;
+    ivp_softbody_desc_init(&sd);
+    sd.mesh = ivp_soft_mesh_create(&md, NULL);
+    IVP_ASSERT_NOT_NULL(sd.mesh);
+    sd.self_collision = false;
+    sd.material.fracture_stress = IVP_REAL(1e3);
+    ivp_softbody_handle_t soft;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &sd, &soft), IVP_OK);
+    ivp_character_desc_t cd;
+    ivp_character_desc_init(&cd);
+    cd.position_ws = ivp_vec3r(0, IVP_REAL(0.98), 0);
+    ivp_character_handle_t rider;
+    IVP_ASSERT_EQ(ivp_character_create(env, &cd, &rider), IVP_OK);
+    for (int i = 0; i < 15; ++i) ivp_environment_simulate_one_psi(env);
+    ivp_character_state_t st;
+    IVP_ASSERT_EQ(ivp_character_get_state(env, rider, &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.is_grounded && st.support_target == IVP_SPATIAL_HIT_SOFTBODY);
+    const uint32_t original_face = st.support_soft_element;
+    IVP_ASSERT_TRUE(original_face >= 4 && original_face < 8);
+    /* Stretch only the first tet. The third one now occupies the old index. */
+    const ivp_vec3r_t displaced = ivp_vec3r(-8, -4, 0);
+    IVP_ASSERT_EQ(ivp_softbody_set_node_position(env, soft, 3, &displaced, true), IVP_OK);
+    ivp_environment_simulate_one_psi(env);
+    ivp_softbody_stats_t stats;
+    IVP_ASSERT_EQ(ivp_softbody_get_stats(env, soft, &stats), IVP_OK);
+    IVP_ASSERT_EQ(stats.tear_count, 1u);
+    IVP_ASSERT_EQ(ivp_character_get_state(env, rider, &st), IVP_OK);
+    IVP_ASSERT_EQ(st.support_soft_element, original_face - 4u);
+    ivp_environment_simulate_one_psi(env);
+    IVP_ASSERT_EQ(ivp_character_get_state(env, rider, &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.is_grounded);
+    IVP_ASSERT_NEAR(st.position_ws.k[0], 0, 0.01);
+    IVP_ASSERT_EQ(ivp_softbody_destroy(env, soft), IVP_OK);
+    IVP_ASSERT_EQ(ivp_character_get_state(env, rider, &st), IVP_OK);
+    IVP_ASSERT_FALSE(st.is_grounded);
+    IVP_ASSERT_EQ(st.support_target, IVP_SPATIAL_HIT_NONE);
+    ivp_character_input_t input;
+    ivp_character_input_init(&input);
+    input.jump_requested = true;
+    IVP_ASSERT_EQ(ivp_character_set_input(env, rider, &input), IVP_OK);
+    ivp_environment_simulate_one_psi(env);
+    IVP_ASSERT_EQ(ivp_character_get_state(env, rider, &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.linear_velocity_ws.k[1] < 0);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(sd.mesh);
+}
+#endif
+
+IVP_TEST(kcc_handoff_inherits_platform_motion)
+{
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_shape_t *floor = make_box_shape(3, 0.25, 3);
+    ivp_body_h_t platform = add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    cd.position_ws = ivp_vec3r(0, IVP_REAL(0.95), 0);
+    ivp_char_h_t rider = ivp_world_create_character(w, &cd, NULL);
+    for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    const ivp_vec3r_t pos = ivp_vec3r((ivp_real_t)(2.0 / 60.0), IVP_REAL(-0.25), 0);
+    const ivp_quatr_t rot = make_axis_angle_quat(0, 1, 0, 1.2 / 60.0);
+    IVP_ASSERT_EQ(ivp_world_body_beam(w, platform, &pos, &rot, true), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_char_state_t st;
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, rider, &st), IVP_OK);
+    IVP_ASSERT_TRUE(st.is_grounded);
+    IVP_ASSERT_NEAR(st.ground_velocity_ws.k[0], 2, 0.001);
+    IVP_ASSERT_NEAR(st.linear_velocity_ws.k[0], 2, 0.001);
+    ivp_body_h_t body = ivp_world_character_handoff_to_body(w, rider, NULL, 2, false, NULL);
+    ivp_vec3r_t v;
+    ivp_vec3f_t omega;
+    IVP_ASSERT_EQ(ivp_world_body_get_velocity(w, body, &v, &omega), IVP_OK);
+    IVP_ASSERT_NEAR(v.k[0], 2, 0.001);
+    IVP_ASSERT_NEAR(omega.k[1], 1.2, 0.001);
+    ivp_shape_release(floor);
+    ivp_world_destroy(w);
+}
+
+IVP_TEST(kcc_inactive_pose_does_not_replay_last_step)
+{
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    ivp_char_h_t ch = ivp_world_create_character(w, &cd, NULL);
+    ivp_character_input_t input;
+    ivp_character_input_init(&input);
+    input.desired_velocity_ws = ivp_vec3r(6, 0, 0);
+    input.yaw_rate = 2;
+    IVP_ASSERT_EQ(ivp_world_character_set_input(w, ch, &input), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_char_state_t before, paused;
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &before), IVP_OK);
+    IVP_ASSERT_TRUE(before.position_ws.k[0] > 0);
+    IVP_ASSERT_EQ(ivp_world_character_set_active(w, ch, false), IVP_OK);
+    for (int i = 0; i < 2; ++i) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        const ivp_time_t mid = ivp_world_next_psi_time(w) - 0.5 / 60.0;
+        IVP_ASSERT_EQ(ivp_world_character_get_state_at(w, ch, mid, &paused), IVP_OK);
+        IVP_ASSERT_FALSE(paused.active);
+        IVP_ASSERT_EQ(paused.position_ws.k[0], before.position_ws.k[0]);
+        IVP_ASSERT_EQ(paused.yaw, before.yaw);
+    }
+    ivp_world_destroy(w);
+}
+
+IVP_TEST(kcc_wall_impact_applied_once)
+{
+    ivp_world_t *w = make_yup_world(16u);
+    ivp_shape_t *wall = make_box_shape(0.5, 0.1, 10);
+    add_box(w, wall, 1, 1.5, 0.35, 0, 1, true, 0.5);
+    ivp_world_char_desc_t d;
+    ivp_world_char_desc_init(&d);
+    d.gravity_scale = 0;
+    d.position_ws = ivp_vec3r(0, 0, 0);
+    ivp_char_h_t ch = ivp_world_create_character(w, &d, NULL);
+    ivp_character_input_t input;
+    ivp_character_input_init(&input);
+    input.desired_velocity_ws = ivp_vec3r(10, 0, 0);
+    IVP_ASSERT_EQ(ivp_world_character_set_input(w, ch, &input), IVP_OK);
+    ivp_world_char_state_t state;
+    for (int i = 0; i < 12; ++i) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+        if (state.ragdoll_recommended) break;
+    }
+    IVP_ASSERT_TRUE(state.ragdoll_recommended);
+    ivp_shape_t *ball = ivp_shape_create_ball(IVP_REAL(0.5), NULL);
+    IVP_ASSERT_NOT_NULL(ball);
+    ivp_body_h_t b = ivp_world_character_handoff_to_body(w, ch, ball, 3, true, NULL);
+    ivp_shape_release(ball);
+    ivp_vec3r_t v;
+    ivp_vec3f_t omega;
+    IVP_ASSERT_EQ(ivp_world_body_get_velocity(w, b, &v, &omega), IVP_OK);
+    const double j = (double)state.last_impact_impulse_ws.k[0];
+    IVP_ASSERT_NEAR(v.k[0], 10.0 + j / (double)d.mass, 1e-4);
+    /* An off-center hit must use the override sphere's inertia. The norm
+     * is independent of the rotation from world space to core space. */
+    const double arm = (double)state.last_impact_point_ws.k[1] - (double)state.position_ws.k[1];
+    const double inertia = 0.4 * (double)d.mass * 0.5 * 0.5;
+    const double spin = hypot(hypot((double)omega.k[0], (double)omega.k[1]), (double)omega.k[2]);
+    IVP_ASSERT_TRUE(fabs(arm) > 0.01);
+    IVP_ASSERT_NEAR(spin, fabs(arm * j) / inertia, 0.001);
+    ivp_shape_release(wall);
+    ivp_world_destroy(w);
+}
+
+IVP_TEST(kcc_teleport_clears_support_and_handoff_retains_spin)
+{
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_shape_t *floor = make_box_shape(5, 0.25, 5);
+    add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+    ivp_world_char_desc_t d;
+    ivp_world_char_desc_init(&d);
+    d.client_id = 2;
+    d.position_ws = ivp_vec3r(0, IVP_REAL(0.95), 0);
+    ivp_char_h_t ch = ivp_world_create_character(w, &d, NULL);
+    for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_char_state_t state;
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+    IVP_ASSERT_TRUE(state.is_grounded);
+    const ivp_vec3r_t air = ivp_vec3r(0, 50, 0);
+    IVP_ASSERT_EQ(ivp_world_character_teleport(w, ch, &air, 0, true), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+    IVP_ASSERT_FALSE(state.is_grounded);
+    IVP_ASSERT_EQ(state.ground_state, IVP_CHAR_GROUND_AIRBORNE);
+    IVP_ASSERT_EQ(state.support_target, IVP_SPATIAL_HIT_NONE);
+    ivp_character_input_t input;
+    ivp_character_input_init(&input);
+    input.jump_requested = true;
+    input.jump_speed = 5;
+    input.yaw_rate = 3;
+    IVP_ASSERT_EQ(ivp_world_character_set_input(w, ch, &input), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+    IVP_ASSERT_TRUE(state.linear_velocity_ws.k[1] < 0);
+    const ivp_body_h_t body = ivp_world_character_handoff_to_body(w, ch, NULL, 3, true, NULL);
+    ivp_world_body_state_t bs;
+    IVP_ASSERT_EQ(ivp_world_body_get_state(w, body, &bs), IVP_OK);
+    IVP_ASSERT_NEAR(bs.angular_velocity.k[1], 3.0, 1e-5);
+    ivp_shape_release(floor);
+    ivp_world_destroy(w);
+}
+
+IVP_TEST(kcc_step_up_step_down_and_corner_crease)
+{
+    ivp_world_t *w = make_yup_world(16u);
+
+    ivp_shape_t *floor_sh = make_box_shape(15.0, 0.25, 10.0);
+    ivp_shape_t *step_sh  = make_box_shape(1.0, 0.125, 3.0);
+    ivp_shape_t *wall_sh  = make_box_shape(0.5, 1.5, 3.0);
+    ivp_shape_t *cwall_x  = make_box_shape(0.25, 2.0, 4.0);
+    ivp_shape_t *cwall_z  = make_box_shape(4.0, 2.0, 0.25);
+
+    add_box(w, floor_sh, 1u, 0.0, -0.25, 0.0, 1.0, true, 0.8);
+    add_box(w, step_sh,  2u, 2.0,  0.125, 0.0, 1.0, true, 0.8);
+    add_box(w, step_sh,  3u, 4.0,  0.375, 0.0, 1.0, true, 0.8);
+    add_box(w, step_sh,  4u, 6.0,  0.625, 0.0, 1.0, true, 0.8);
+    add_box(w, wall_sh,  5u, 7.6,  1.5,   0.0, 1.0, true, 0.8);
+
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    cd.client_id = 500u;
+    cd.radius = IVP_REAL(0.35);
+    cd.half_height = IVP_REAL(0.55);
+    cd.step_height = IVP_REAL(0.35);
+    cd.step_down_height = IVP_REAL(0.40);
+    cd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.95), IVP_REAL(0.0));
+
+    ivp_char_h_t ch = ivp_world_create_character(w, &cd, NULL);
+    IVP_ASSERT_TRUE(ivp_char_h_is_valid(ch));
+
+    for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_char_state_t st;
+    ivp_world_character_get_state(w, ch, &st);
+    IVP_ASSERT_TRUE(st.is_grounded && st.ground_state == IVP_CHAR_GROUND_ON_GROUND);
+
+    ivp_character_input_t inp;
+    ivp_character_input_init(&inp);
+    inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(3.5), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_world_character_set_input(w, ch, &inp);
+
+    for (int i = 0; i < 140; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_character_get_state(w, ch, &st);
+    IVP_ASSERT_TRUE((double)st.position_ws.k[0] > 5.5 && (double)st.position_ws.k[0] < 7.1);
+    IVP_ASSERT_TRUE((double)st.position_ws.k[1] > 1.55);
+    IVP_ASSERT_TRUE(st.is_grounded);
+
+    inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(-2.5), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_world_character_set_input(w, ch, &inp);
+    int grounded_down_frames = 0;
+    for (int i = 0; i < 150; ++i) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_character_get_state(w, ch, &st);
+        if (st.is_grounded) grounded_down_frames++;
+    }
+    IVP_ASSERT_TRUE((double)st.position_ws.k[0] < 1.0 && (double)st.position_ws.k[1] < 1.05);
+    IVP_ASSERT_TRUE(grounded_down_frames > 120);
+
+    /* 3-plane corner crease test: walk diagonally into 90-deg corner at x = 2.0, z = 8.0 */
+    add_box(w, cwall_x, 6u,  2.25, 1.5, 6.0, 1.0, true, 0.5); /* inner face x = 2.0 */
+    add_box(w, cwall_z, 7u,  0.0,  1.5, 8.25, 1.0, true, 0.5); /* inner face z = 8.0 */
+    cd.client_id = 501u;
+    cd.position_ws = ivp_vec3r(IVP_REAL(0.8), IVP_REAL(0.95), IVP_REAL(6.8));
+    ivp_char_h_t ch_corner = ivp_world_create_character(w, &cd, NULL);
+    inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(4.0), IVP_REAL(0.0), IVP_REAL(4.0));
+    ivp_world_character_set_input(w, ch_corner, &inp);
+    for (int i = 0; i < 60; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_character_get_state(w, ch_corner, &st);
+    IVP_ASSERT_TRUE((double)st.position_ws.k[0] <= 2.0 - 0.30);
+    IVP_ASSERT_TRUE((double)st.position_ws.k[2] <= 8.0 - 0.30);
+    IVP_ASSERT_TRUE(st.is_grounded);
+
+    /* Low ceiling over a step blocks step-up cleanly without teleporting into ceiling */
+    add_box(w, step_sh, 8u, -4.0, 0.125, 6.0, 1.0, true, 0.8); /* top y = 0.25 */
+    add_box(w, step_sh, 9u, -4.0, 2.00,  6.0, 1.0, true, 0.8); /* bottom y = 1.875 (< 0.25 + 1.80) */
+    cd.client_id = 502u;
+    cd.position_ws = ivp_vec3r(IVP_REAL(-6.2), IVP_REAL(0.95), IVP_REAL(6.0));
+    ivp_char_h_t ch_low = ivp_world_create_character(w, &cd, NULL);
+    inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_world_character_set_input(w, ch_low, &inp);
+    for (int i = 0; i < 50; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_character_get_state(w, ch_low, &st);
+    IVP_ASSERT_TRUE((double)st.position_ws.k[1] < 1.05); /* never climbed into low ceiling */
+
+    ivp_shape_release(floor_sh);
+    ivp_shape_release(step_sh);
+    ivp_shape_release(wall_sh);
+    ivp_shape_release(cwall_x);
+    ivp_shape_release(cwall_z);
+    ivp_world_destroy(w);
+}
+
+IVP_TEST(kcc_slope_limit_and_steep_slide)
+{
+    ivp_world_t *w = make_yup_world(16u);
+    ivp_shape_t *ramp_sh = make_box_shape(4.0, 0.2, 2.5);
+    ivp_shape_t *floor_sh = make_box_shape(12.0, 0.25, 12.0);
+    add_box(w, floor_sh, 1u, 0.0, -0.25, 0.0, 1.0, true, 0.8);
+
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.client_id = 10u;
+    bd.shape = ramp_sh;
+    bd.unmovable = true;
+    bd.position = ivp_vec3r(IVP_REAL(3.5), IVP_REAL(1.5), IVP_REAL(0.0));
+    bd.orientation = make_axis_angle_quat(0.0, 0.0, 1.0, 30.0 * M2_PI / 180.0);
+    ivp_world_create_body(w, &bd, NULL);
+
+    bd.client_id = 11u;
+    bd.position = ivp_vec3r(IVP_REAL(3.5), IVP_REAL(2.5), IVP_REAL(8.0));
+    bd.orientation = make_axis_angle_quat(0.0, 0.0, 1.0, 60.0 * M2_PI / 180.0);
+    ivp_world_create_body(w, &bd, NULL);
+
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    cd.client_id = 601u;
+    cd.max_slope_rad = (ivp_real_t)(45.0 * M2_PI / 180.0);
+    cd.position_ws = ivp_vec3r(IVP_REAL(1.5), IVP_REAL(1.8), IVP_REAL(0.0));
+    ivp_char_h_t ch_walk = ivp_world_create_character(w, &cd, NULL);
+
+    cd.client_id = 602u;
+    cd.position_ws = ivp_vec3r(IVP_REAL(3.2), IVP_REAL(3.2), IVP_REAL(8.0));
+    ivp_char_h_t ch_steep = ivp_world_create_character(w, &cd, NULL);
+
+    ivp_character_input_t inp;
+    ivp_character_input_init(&inp);
+    inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_world_character_set_input(w, ch_walk, &inp);
+    ivp_world_character_set_input(w, ch_steep, &inp);
+
+    bool saw_steep_state = false;
+    double steep_x0 = 0.0, steep_y0 = 0.0;
+    for (int i = 0; i < 80; ++i) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_char_state_t sb;
+        ivp_world_character_get_state(w, ch_steep, &sb);
+        if (!saw_steep_state && sb.ground_state == IVP_CHAR_GROUND_ON_STEEP_SLOPE) {
+            saw_steep_state = true;
+            steep_x0 = (double)sb.position_ws.k[0];
+            steep_y0 = (double)sb.position_ws.k[1];
+        }
+    }
+
+    ivp_world_char_state_t sa, sb;
+    ivp_world_character_get_state(w, ch_walk, &sa);
+    ivp_world_character_get_state(w, ch_steep, &sb);
+    IVP_ASSERT_TRUE(sa.is_grounded && (double)sa.position_ws.k[0] > 3.5 && (double)sa.position_ws.k[1] > 2.4);
+    IVP_ASSERT_TRUE(saw_steep_state);
+    IVP_ASSERT_TRUE((double)sb.position_ws.k[1] < steep_y0 - 0.5 &&
+                    (double)sb.position_ws.k[0] < steep_x0 - 0.25);
+
+    ivp_shape_release(ramp_sh);
+    ivp_shape_release(floor_sh);
+    ivp_world_destroy(w);
+}
+
+IVP_TEST(kcc_up_vector_pole_crossing_zero_g_and_input_validation)
+{
+    /* Part A: Sideways gravity (-X) -> automatic +X up_dir */
+    {
+        ivp_world_config_t cfg;
+        ivp_world_config_init(&cfg);
+        cfg.gravity = ivp_vec3r(IVP_REAL(-9.81), IVP_REAL(0.0), IVP_REAL(0.0));
+        cfg.delta_psi_time = (ivp_real_t)(1.0 / 60.0);
+        cfg.arena_capacity = 16u * 1024u * 1024u;
+        ivp_world_t *w = ivp_world_create(&cfg, NULL);
+
+        ivp_shape_t *wall_floor = make_box_shape(0.25, 6.0, 10.0);
+        ivp_shape_t *side_step  = make_box_shape(0.125, 4.0, 2.0);
+        add_box(w, wall_floor, 1u, -0.25, 0.0, 0.0, 1.0, true, 0.8);
+        add_box(w, side_step,  2u,  0.125, 0.0, 3.0, 1.0, true, 0.8);
+
+        ivp_world_char_desc_t cd;
+        ivp_world_char_desc_init(&cd);
+        cd.client_id = 700u;
+        cd.use_explicit_up = false;
+        cd.position_ws = ivp_vec3r(IVP_REAL(1.1), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_char_h_t ch = ivp_world_create_character(w, &cd, NULL);
+
+        for (int i = 0; i < 30; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_char_state_t st;
+        ivp_world_character_get_state(w, ch, &st);
+        IVP_ASSERT_TRUE(st.is_grounded);
+        IVP_ASSERT_NEAR(st.up_dir_ws.k[0], 1.0, 1e-4);
+
+        ivp_character_input_t inp;
+        ivp_character_input_init(&inp);
+        inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(3.0));
+        ivp_world_character_set_input(w, ch, &inp);
+        for (int i = 0; i < 60; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_character_get_state(w, ch, &st);
+        IVP_ASSERT_TRUE((double)st.position_ws.k[2] > 2.0 && (double)st.position_ws.k[0] > 1.12);
+
+        inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        inp.jump_speed = IVP_REAL(6.0);
+        inp.jump_requested = true;
+        ivp_world_character_set_input(w, ch, &inp);
+        for (int i = 0; i < 12; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_character_get_state(w, ch, &st);
+        IVP_ASSERT_TRUE(!st.is_grounded && (double)st.position_ws.k[0] > 1.6);
+
+        /* Continuous planet pole crossing via parallel-transported basis_fwd_ws:
+         * sweep up_dir_ws across +Z -> +Y -> -Z -> -Y -> +Z with zero 90-degree snap! */
+        ivp_world_char_state_t prev_st;
+        ivp_vec3r_t start_up = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0));
+        IVP_ASSERT_EQ(ivp_world_character_set_up_dir(w, ch, &start_up, true), IVP_OK);
+        ivp_world_character_get_state(w, ch, &prev_st);
+        const int pole_steps = 72; /* 5 deg per step full 360-deg meridian loop */
+        for (int s = 1; s <= pole_steps; ++s) {
+            const double ang = (2.0 * M2_PI * (double)s) / (double)pole_steps;
+            ivp_vec3r_t u = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)sin(ang), (ivp_real_t)cos(ang));
+            IVP_ASSERT_EQ(ivp_world_character_set_up_dir(w, ch, &u, true), IVP_OK);
+            ivp_world_char_state_t cur_st;
+            ivp_world_character_get_state(w, ch, &cur_st);
+            const double qdot = fabs((double)prev_st.orientation_ws.x * (double)cur_st.orientation_ws.x +
+                                     (double)prev_st.orientation_ws.y * (double)cur_st.orientation_ws.y +
+                                     (double)prev_st.orientation_ws.z * (double)cur_st.orientation_ws.z +
+                                     (double)prev_st.orientation_ws.w * (double)cur_st.orientation_ws.w);
+            IVP_ASSERT_TRUE(qdot > 0.99);
+            prev_st = cur_st;
+        }
+
+        /* Non-finite input validation & extreme finite yaw O(1) wrap */
+        {
+            const ivp_real_t inf_v = (ivp_real_t)INFINITY;
+            const ivp_real_t nan_v = (ivp_real_t)NAN;
+            ivp_world_char_desc_t bad_cd;
+            ivp_world_char_desc_init(&bad_cd);
+            bad_cd.yaw = inf_v;
+            ivp_result_t brc = IVP_OK;
+            IVP_ASSERT_FALSE(ivp_char_h_is_valid(ivp_world_create_character(w, &bad_cd, &brc)));
+            IVP_ASSERT_EQ(brc, IVP_ERR_INVALID_ARG);
+
+            ivp_character_input_t bad_inp;
+            ivp_character_input_init(&bad_inp);
+            bad_inp.desired_velocity_ws.k[0] = nan_v;
+            IVP_ASSERT_EQ(ivp_world_character_set_input(w, ch, &bad_inp), IVP_ERR_INVALID_ARG);
+
+            ivp_vec3r_t bad_up = ivp_vec3r(nan_v, IVP_REAL(1.0), IVP_REAL(0.0));
+            IVP_ASSERT_EQ(ivp_world_character_set_up_dir(w, ch, &bad_up, true), IVP_ERR_INVALID_ARG);
+
+            ivp_vec3r_t tp = ivp_vec3r(IVP_REAL(2.0), IVP_REAL(0.0), IVP_REAL(0.0));
+            IVP_ASSERT_EQ(ivp_world_character_teleport(w, ch, &tp, inf_v, true), IVP_ERR_INVALID_ARG);
+            IVP_ASSERT_EQ(ivp_world_character_teleport(w, ch, &tp, (ivp_real_t)1.0e9, true), IVP_OK);
+            ivp_world_character_get_state(w, ch, &st);
+            IVP_ASSERT_TRUE(fabs((double)st.yaw) <= M2_PI + 1e-3);
+        }
+
+        ivp_shape_release(wall_floor);
+        ivp_shape_release(side_step);
+        ivp_world_destroy(w);
+    }
+
+    /* Part B: Zero-gravity KCC must NOT apply phantom 9.81 m/s^2 downward weight! */
+    {
+        ivp_world_config_t cfg;
+        ivp_world_config_init(&cfg);
+        cfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        cfg.delta_psi_time = (ivp_real_t)(1.0 / 60.0);
+        cfg.arena_capacity = 8u * 1024u * 1024u;
+        ivp_world_t *w = ivp_world_create(&cfg, NULL);
+        ivp_shape_t *box_sh = make_box_shape(1.0, 0.25, 1.0);
+        ivp_body_h_t raft = add_box(w, box_sh, 750u, 0.0, 0.0, 0.0, 10.0, false, 0.5);
+
+        ivp_world_char_desc_t cd;
+        ivp_world_char_desc_init(&cd);
+        cd.client_id = 751u;
+        cd.mass = IVP_REAL(80.0);
+        cd.use_explicit_up = true;
+        cd.up_dir_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.0), IVP_REAL(0.0));
+        cd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.16), IVP_REAL(0.0));
+        (void)ivp_world_create_character(w, &cd, NULL);
+
+        for (int i = 0; i < 30; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_body_state_t rst;
+        ivp_world_body_get_state(w, raft, &rst);
+        IVP_ASSERT_NEAR(rst.position.k[1], 0.0, 0.02);
+        IVP_ASSERT_NEAR(rst.linear_velocity.k[1], 0.0, 0.05);
+
+        ivp_shape_release(box_sh);
+        ivp_world_destroy(w);
+    }
+}
+
+IVP_TEST(kcc_platform_and_synchronous_two_way_rigid_coupling)
+{
+    ivp_world_t *w = make_yup_world(16u);
+    ivp_shape_t *plat_sh = make_box_shape(3.0, 0.25, 3.0);
+    ivp_shape_t *floor_sh = make_box_shape(12.0, 0.25, 12.0);
+    ivp_shape_t *crate_sh = make_box_shape(0.5, 0.5, 0.5);
+    ivp_shape_t *plank_sh = make_box_shape(2.5, 0.12, 0.8);
+
+    /* Part A: Beamed moving & yaw-rotating turntable platform */
+    ivp_body_h_t plat = add_box(w, plat_sh, 801u, 0.0, 0.0, 0.0, 100.0, true, 0.8);
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    cd.client_id = 802u;
+    cd.position_ws = ivp_vec3r(IVP_REAL(1.5), IVP_REAL(1.22), IVP_REAL(0.0));
+    ivp_char_h_t ch_plat = ivp_world_create_character(w, &cd, NULL);
+
+    for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_char_state_t st0;
+    ivp_world_character_get_state(w, ch_plat, &st0);
+    IVP_ASSERT_TRUE(st0.is_grounded && ivp_body_h_eq(st0.support_body, plat));
+
+    const double dt = 1.0 / 60.0;
+    const double vx = 2.0;
+    const double omega = 1.2;
+    for (int i = 1; i <= 45; ++i) {
+        double t = (double)i * dt;
+        ivp_vec3r_t ppos = ivp_vec3r((ivp_real_t)(vx * t), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_quatr_t pq = make_axis_angle_quat(0.0, 1.0, 0.0, omega * t);
+        ivp_world_body_beam(w, plat, &ppos, &pq, true);
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    }
+    ivp_world_char_state_t st1;
+    ivp_world_character_get_state(w, ch_plat, &st1);
+    const double expected_angle = omega * 45.0 * dt;
+    IVP_ASSERT_TRUE(st1.is_grounded);
+    IVP_ASSERT_NEAR(st1.yaw, expected_angle, 0.15);
+    const double exp_x = vx * 45.0 * dt + 1.5 * cos(expected_angle);
+    const double exp_z = -1.5 * sin(expected_angle);
+    IVP_ASSERT_NEAR(st1.position_ws.k[0], exp_x, 0.25);
+    IVP_ASSERT_NEAR(st1.position_ws.k[2], exp_z, 0.25);
+
+    /* Part B: Hinged seesaw plank (two-way standing weight tips seesaw!) */
+    ivp_body_h_t seesaw = add_box(w, plank_sh, 810u, 0.0, 2.0, 12.0, 20.0, false, 0.8);
+    ivp_joint_desc_t jd;
+    ivp_joint_desc_init(&jd, IVP_JOINT_HINGE);
+    jd.body_a = ivp_body_invalid();
+    jd.body_b = seesaw;
+    jd.use_world_anchor = true;
+    jd.anchor_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(12.0));
+    jd.axis_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0));
+    ivp_joint_h_t jh = ivp_world_create_joint(w, &jd, NULL);
+    IVP_ASSERT_TRUE(ivp_joint_h_is_valid(jh));
+
+    cd.client_id = 811u;
+    cd.mass = IVP_REAL(80.0);
+    cd.position_ws = ivp_vec3r(IVP_REAL(1.8), IVP_REAL(3.08), IVP_REAL(12.0));
+    (void)ivp_world_create_character(w, &cd, NULL);
+
+    /* Part C: Dynamic crate push on floor */
+    add_box(w, floor_sh, 820u, 0.0, -0.25, 20.0, 1.0, true, 0.3);
+    ivp_body_h_t crate = add_box(w, crate_sh, 821u, 1.4, 0.51, 20.0, 8.0, false, 0.2);
+    cd.client_id = 822u;
+    cd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.92), IVP_REAL(20.0));
+    ivp_char_h_t ch_push = ivp_world_create_character(w, &cd, NULL);
+    ivp_character_input_t pinp;
+    ivp_character_input_init(&pinp);
+    pinp.desired_velocity_ws = ivp_vec3r(IVP_REAL(4.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_world_character_set_input(w, ch_push, &pinp);
+
+    for (int i = 0; i < 60; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+
+    ivp_transform_r_t sxf;
+    ivp_world_body_get_transform_at(w, seesaw, &sxf);
+    ivp_vec3r_t tip_os = ivp_vec3r(IVP_REAL(2.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_vec3r_t tip_ws;
+    ivp_transform_point(&tip_ws, &sxf, &tip_os);
+    IVP_ASSERT_TRUE((double)tip_ws.k[1] < 1.65);
+
+    ivp_world_body_state_t cst;
+    ivp_world_body_get_state(w, crate, &cst);
+    IVP_ASSERT_TRUE((double)cst.position.k[0] > 2.2);
+
+    ivp_shape_release(plat_sh);
+    ivp_shape_release(floor_sh);
+    ivp_shape_release(crate_sh);
+    ivp_shape_release(plank_sh);
+    ivp_world_destroy(w);
+
+    /* Part D: Direct ivp_environment_t Priority-460 synchronous push invariant:
+     * KCC impulses must NEVER pollute core->speed_change / rot_speed_change! */
+    {
+        ivp_environment_config_t ecfg;
+        ivp_environment_config_init(&ecfg);
+        ecfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(-9.81), IVP_REAL(0.0));
+        ecfg.delta_psi_time = (ivp_real_t)(1.0 / 60.0);
+        ivp_environment_t *env = ivp_environment_create(&ecfg);
+        IVP_ASSERT_NOT_NULL(env);
+
+        ivp_compact_surface_t *fl_s = ivp_build_box_surface(NULL, 10.0f, 0.25f, 10.0f);
+        ivp_compact_surface_t *cr_s = ivp_build_box_surface(NULL, 0.5f, 0.5f, 0.5f);
+        ivp_surman_polygon_t fl_sm, cr_sm;
+        ivp_surman_polygon_init(&fl_sm, fl_s);
+        ivp_surman_polygon_init(&cr_sm, cr_s);
+
+        ivp_object_template_t tmpl;
+        ivp_object_template_init(&tmpl);
+        tmpl.type = IVP_OBJECT_POLYGON;
+        tmpl.physical_unmoveable = true;
+        tmpl.position = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(-0.25), IVP_REAL(0.0));
+        ivp_object_t *fl_obj = ivp_environment_create_object(env, &tmpl, &fl_sm.base);
+
+        ivp_object_template_init(&tmpl);
+        tmpl.type = IVP_OBJECT_POLYGON;
+        tmpl.mass = IVP_REAL(8.0);
+        tmpl.material.friction = IVP_REAL(0.2);
+        tmpl.position = ivp_vec3r(IVP_REAL(1.0), IVP_REAL(0.51), IVP_REAL(0.0));
+        ivp_object_t *cr_obj = ivp_environment_create_object(env, &tmpl, &cr_sm.base);
+        IVP_ASSERT_NOT_NULL(fl_obj);
+        IVP_ASSERT_NOT_NULL(cr_obj);
+
+        ivp_character_desc_t cdesc;
+        ivp_character_desc_init(&cdesc);
+        cdesc.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.92), IVP_REAL(0.0));
+        ivp_character_handle_t ch = ivp_character_handle_invalid();
+        IVP_ASSERT_EQ(ivp_character_create(env, &cdesc, &ch), IVP_OK);
+
+        ivp_character_input_t cin;
+        ivp_character_input_init(&cin);
+        cin.desired_velocity_ws = ivp_vec3r(IVP_REAL(4.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        IVP_ASSERT_EQ(ivp_character_set_input(env, ch, &cin), IVP_OK);
+
+        for (int i = 0; i < 30; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            const ivp_core_t *cc = ivp_object_get_core_const(cr_obj);
+            IVP_ASSERT_EQ((double)cc->speed_change.k[0], 0.0);
+            IVP_ASSERT_EQ((double)cc->speed_change.k[1], 0.0);
+            IVP_ASSERT_EQ((double)cc->speed_change.k[2], 0.0);
+            IVP_ASSERT_EQ((double)cc->rot_speed_change.k[0], 0.0);
+            IVP_ASSERT_EQ((double)cc->rot_speed_change.k[1], 0.0);
+            IVP_ASSERT_EQ((double)cc->rot_speed_change.k[2], 0.0);
+        }
+        ivp_vec3r_t cr_pos;
+        ivp_object_get_position(cr_obj, &cr_pos);
+        IVP_ASSERT_TRUE((double)cr_pos.k[0] > 1.3);
+
+        ivp_environment_destroy(env);
+        ivp_compact_surface_free(NULL, cr_s);
+        ivp_compact_surface_free(NULL, fl_s);
+    }
+}
+
+#if IVP_ENABLE_SOFTBODY
+IVP_TEST(kcc_two_way_softbody_bridge_in_bus)
+{
+    double unloaded_mid_y = 0.0;
+    double loaded_mid_y = 0.0;
+    double char_y = 0.0;
+    bool char_on_soft = false;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        ivp_world_t *w = make_yup_world(16u);
+        ivp_soft_mesh_t *bm = make_cloth_mesh_xz(7u, 3u, 0.8, 0.8);
+        IVP_ASSERT_NOT_NULL(bm);
+
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.client_id = 900u;
+        sd.mesh = bm;
+        sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(3.0), IVP_REAL(0.0));
+        sd.material.density = IVP_REAL(600.0);
+        sd.material.youngs_modulus = IVP_REAL(4.0e5);
+        sd.material.bending_stiffness = IVP_REAL(2.0e2);
+        sd.material.thickness = IVP_REAL(0.08);
+        sd.material.strain_rate_damping = IVP_REAL(0.15);
+        sd.self_collision = false;
+
+        ivp_soft_h_t sh = ivp_world_create_softbody(w, &sd, NULL);
+        IVP_ASSERT_TRUE(ivp_soft_h_is_valid(sh));
+
+        for (uint32_t iz = 0u; iz < 3u; ++iz) {
+            uint32_t left_node = iz * 7u + 0u;
+            uint32_t right_node = iz * 7u + 6u;
+            ivp_vec3r_t pl = ivp_vec3r(IVP_REAL(-2.4), IVP_REAL(3.0), (ivp_real_t)((double)iz * 0.8 - 0.8));
+            ivp_vec3r_t pr = ivp_vec3r(IVP_REAL( 2.4), IVP_REAL(3.0), (ivp_real_t)((double)iz * 0.8 - 0.8));
+            (void)ivp_world_attach_soft_node(w, sh, left_node, ivp_body_invalid(), &pl, IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+            (void)ivp_world_attach_soft_node(w, sh, right_node, ivp_body_invalid(), &pr, IVP_REAL(0.0), IVP_REAL(0.0), NULL);
+        }
+
+        ivp_char_h_t ch = ivp_char_invalid();
+        if (pass == 1) {
+            ivp_world_char_desc_t cd;
+            ivp_world_char_desc_init(&cd);
+            cd.client_id = 901u;
+            cd.mass = IVP_REAL(75.0);
+            cd.radius = IVP_REAL(0.35);
+            cd.half_height = IVP_REAL(0.50);
+            cd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(4.0), IVP_REAL(0.0));
+            ch = ivp_world_create_character(w, &cd, NULL);
+        }
+
+        for (int i = 0; i < 90; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+
+        ivp_softbody_stats_t sstat;
+        ivp_world_softbody_get_stats(w, sh, &sstat);
+        if (pass == 0) {
+            unloaded_mid_y = (double)sstat.center_of_mass_ws.k[1];
+        } else {
+            loaded_mid_y = (double)sstat.center_of_mass_ws.k[1];
+            ivp_world_char_state_t cst;
+            ivp_world_character_get_state(w, ch, &cst);
+            char_y = (double)cst.position_ws.k[1];
+            char_on_soft = (cst.is_grounded && cst.support_target == IVP_SPATIAL_HIT_SOFTBODY);
+        }
+
+        ivp_soft_mesh_release(bm);
+        ivp_world_destroy(w);
+    }
+
+    IVP_ASSERT_TRUE(loaded_mid_y < unloaded_mid_y - 0.08);
+    IVP_ASSERT_TRUE(char_on_soft && char_y > 2.0);
+}
+#endif /* IVP_ENABLE_SOFTBODY */
+
+IVP_TEST(kcc_crush_impact_stale_clear_and_atomic_ragdoll_handoff)
+{
+    ivp_world_t *w = make_yup_world(16u);
+    ivp_shape_t *floor_sh = make_box_shape(12.0, 0.25, 12.0);
+    ivp_shape_t *wall_sh  = make_box_shape(0.5, 2.0, 2.0);
+    ivp_shape_t *ball_sh  = ivp_shape_create_ball(IVP_REAL(0.45), NULL);
+    add_box(w, floor_sh, 1u, 0.0, -0.25, 0.0, 1.0, true, 0.7);
+
+    /* Part A: Opposing crushing walls -> crush detection AND symmetric centering */
+    ivp_body_h_t wleft  = add_box(w, wall_sh, 1001u, -1.2, 1.5, 0.0, 1.0, true, 0.5);
+    ivp_body_h_t wright = add_box(w, wall_sh, 1002u,  1.2, 1.5, 0.0, 1.0, true, 0.5);
+
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    cd.client_id = 1003u;
+    cd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.95), IVP_REAL(0.0));
+    ivp_char_h_t ch_crush = ivp_world_create_character(w, &cd, NULL);
+
+    ivp_quatr_t qid = ivp_quatr_identity();
+    for (int i = 1; i <= 25; ++i) {
+        double off = 1.2 - (double)i * 0.025;
+        ivp_vec3r_t pl = ivp_vec3r((ivp_real_t)(-off), IVP_REAL(1.5), IVP_REAL(0.0));
+        ivp_vec3r_t pr = ivp_vec3r((ivp_real_t)( off), IVP_REAL(1.5), IVP_REAL(0.0));
+        ivp_world_body_beam(w, wleft,  &pl, &qid, true);
+        ivp_world_body_beam(w, wright, &pr, &qid, true);
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    }
+    ivp_world_char_state_t cst;
+    ivp_world_character_get_state(w, ch_crush, &cst);
+    IVP_ASSERT_TRUE(cst.is_crushed && cst.ground_state == IVP_CHAR_GROUND_CRUSHED && cst.ragdoll_recommended);
+    IVP_ASSERT_NEAR(cst.position_ws.k[0], 0.0, 0.25);
+
+    /* Part B: High-speed projectile impact & filter-preserving Active Ragdoll handoff */
+    cd.client_id = 1010u;
+    cd.ragdoll_impact_speed = IVP_REAL(8.0);
+    cd.collision_group = 42;
+    cd.layer_mask = 0x5u;
+    cd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.95), IVP_REAL(6.0));
+    ivp_char_h_t ch_hit = ivp_world_create_character(w, &cd, NULL);
+
+    ivp_body_h_t proj = add_box(w, ball_sh, 1011u, -2.0, 1.15, 6.0, 80.0, false, 0.4);
+    ivp_vec3r_t pvel = ivp_vec3r(IVP_REAL(18.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_world_body_set_velocity(w, proj, &pvel, NULL);
+
+    bool recommended = false;
+    for (int i = 0; i < 20 && !recommended; ++i) {
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_char_state_t hst;
+        ivp_world_character_get_state(w, ch_hit, &hst);
+        if (hst.ragdoll_recommended) recommended = true;
+    }
+    IVP_ASSERT_TRUE(recommended);
+
+    ivp_result_t hres = IVP_OK;
+    ivp_body_h_t ragdoll = ivp_world_character_handoff_to_body(
+        w, ch_hit, NULL, 1012u, true, &hres);
+    IVP_ASSERT_EQ(hres, IVP_OK);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(ragdoll));
+    IVP_ASSERT_FALSE(ivp_world_character_is_alive(w, ch_hit));
+
+    /* Verify spawned ragdoll inherited collision_group = 42 & layer_mask = 0x5u via spatial filter */
+    {
+        ivp_world_body_state_t rst0;
+        ivp_world_body_get_state(w, ragdoll, &rst0);
+        IVP_ASSERT_TRUE((double)rst0.linear_velocity.k[0] > 4.0);
+
+        ivp_vec3r_t rmin = ivp_vec3r(rst0.position.k[0] - IVP_REAL(1.0),
+                                     rst0.position.k[1] - IVP_REAL(1.5),
+                                     rst0.position.k[2] - IVP_REAL(1.0));
+        ivp_vec3r_t rmax = ivp_vec3r(rst0.position.k[0] + IVP_REAL(1.0),
+                                     rst0.position.k[1] + IVP_REAL(1.5),
+                                     rst0.position.k[2] + IVP_REAL(1.0));
+        ivp_world_spatial_filter_t f_same, f_layer_miss, f_layer_hit;
+        ivp_world_spatial_filter_init(&f_same);
+        f_same.collision_group = 42; /* must skip ragdoll */
+        ivp_world_spatial_filter_init(&f_layer_miss);
+        f_layer_miss.layer_mask = 0x2u; /* disjoint from 0x5u -> must skip ragdoll */
+        ivp_world_spatial_filter_init(&f_layer_hit);
+        f_layer_hit.layer_mask = 0x4u; /* overlaps 0x5u -> must find ragdoll */
+
+        ivp_world_overlap_entry_t entries[16];
+        const ivp_time_t now = ivp_world_time(w);
+        size_t n_same = ivp_world_overlap_aabb_at(w, now, &rmin, &rmax, &f_same, entries, 16u);
+        for (size_t i = 0u; i < n_same && i < 16u; ++i) {
+            IVP_ASSERT_FALSE(entries[i].target == IVP_SPATIAL_HIT_RIGID && ivp_body_h_eq(entries[i].body, ragdoll));
+        }
+        size_t n_miss = ivp_world_overlap_aabb_at(w, now, &rmin, &rmax, &f_layer_miss, entries, 16u);
+        for (size_t i = 0u; i < n_miss && i < 16u; ++i) {
+            IVP_ASSERT_FALSE(entries[i].target == IVP_SPATIAL_HIT_RIGID && ivp_body_h_eq(entries[i].body, ragdoll));
+        }
+        size_t n_hit = ivp_world_overlap_aabb_at(w, now, &rmin, &rmax, &f_layer_hit, entries, 16u);
+        bool found_ragdoll = false;
+        for (size_t i = 0u; i < n_hit && i < 16u; ++i) {
+            if (entries[i].target == IVP_SPATIAL_HIT_RIGID && ivp_body_h_eq(entries[i].body, ragdoll)) {
+                found_ragdoll = true;
+            }
+        }
+        IVP_ASSERT_TRUE(found_ragdoll);
+
+        for (int i = 0; i < 25; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_body_state_t rst1;
+        ivp_world_body_get_state(w, ragdoll, &rst1);
+        IVP_ASSERT_TRUE((double)rst1.position.k[0] > (double)rst0.position.k[0] + 1.0);
+    }
+
+    /* Part C: Stale impact impulse MUST clear on calm subsequent PSIs */
+    {
+        ivp_world_char_desc_t scd;
+        ivp_world_char_desc_init(&scd);
+        scd.client_id = 1020u;
+        scd.ragdoll_impact_speed = IVP_REAL(6.0);
+        scd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.95), IVP_REAL(-6.0));
+        ivp_char_h_t ch_stale = ivp_world_create_character(w, &scd, NULL);
+
+        ivp_body_h_t proj2 = add_box(w, ball_sh, 1021u, -2.0, 1.15, -6.0, 60.0, false, 0.4);
+        ivp_world_body_set_velocity(w, proj2, &pvel, NULL);
+
+        bool got_hit = false;
+        for (int i = 0; i < 20 && !got_hit; ++i) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            ivp_world_char_state_t sst;
+            ivp_world_character_get_state(w, ch_stale, &sst);
+            if (sst.ragdoll_recommended) got_hit = true;
+        }
+        IVP_ASSERT_TRUE(got_hit);
+        /* Destroy projectile and step 3 calm PSIs -> stale impact impulse must be zeroed! */
+        IVP_ASSERT_EQ(ivp_world_destroy_body(w, proj2), IVP_OK);
+        for (int i = 0; i < 3; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_char_state_t calm_st;
+        ivp_world_character_get_state(w, ch_stale, &calm_st);
+        IVP_ASSERT_FALSE(calm_st.ragdoll_recommended);
+        IVP_ASSERT_NEAR(calm_st.last_impact_impulse_ws.k[0], 0.0, 1e-9);
+        IVP_ASSERT_NEAR(calm_st.last_impact_impulse_ws.k[1], 0.0, 1e-9);
+        IVP_ASSERT_NEAR(calm_st.last_impact_impulse_ws.k[2], 0.0, 1e-9);
+    }
+
+    ivp_shape_release(floor_sh);
+    ivp_shape_release(wall_sh);
+    ivp_shape_release(ball_sh);
+    ivp_world_destroy(w);
+
+    /* Part D: Atomic handoff failure under OOM leaves character alive and active! */
+    {
+        ivp_world_config_t tiny_cfg;
+        ivp_world_config_init(&tiny_cfg);
+        tiny_cfg.arena_capacity = 256u * 1024u;
+        tiny_cfg.initial_body_capacity = 8u;
+        tiny_cfg.initial_joint_capacity = 4u;
+        tiny_cfg.event_ring_capacity = 16u;
+        ivp_world_t *tw = ivp_world_create(&tiny_cfg, NULL);
+        IVP_ASSERT_NOT_NULL(tw);
+
+        ivp_world_char_desc_t tcd;
+        ivp_world_char_desc_init(&tcd);
+        tcd.client_id = 1099u;
+        tcd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.0), IVP_REAL(0.0));
+        ivp_char_h_t tch = ivp_world_create_character(tw, &tcd, NULL);
+        IVP_ASSERT_TRUE(ivp_char_h_is_valid(tch));
+
+        /* Exhaust tiny arena with rigid balls until body creation fails with OOM */
+        ivp_shape_t *bsh = ivp_shape_create_ball(IVP_REAL(0.2), NULL);
+        for (uint64_t k = 0u; k < 2000u; ++k) {
+            ivp_body_desc_t bd;
+            ivp_body_desc_init(&bd);
+            bd.client_id = 2000u + k;
+            bd.shape = bsh;
+            bd.position = ivp_vec3r((ivp_real_t)((double)k * 3.0), IVP_REAL(10.0), IVP_REAL(0.0));
+            bd.start_in_simulation = false;
+            ivp_result_t brc = IVP_OK;
+            if (!ivp_body_h_is_valid(ivp_world_create_body(tw, &bd, &brc))) break;
+        }
+        ivp_result_t hrc = IVP_OK;
+        ivp_body_h_t fail_rb = ivp_world_character_handoff_to_body(
+            tw, tch, bsh, 9999u, true, &hrc);
+        IVP_ASSERT_FALSE(ivp_body_h_is_valid(fail_rb));
+        IVP_ASSERT_EQ(hrc, IVP_ERR_OUT_OF_MEMORY);
+        /* Character MUST still be alive AND active! */
+        IVP_ASSERT_TRUE(ivp_world_character_is_alive(tw, tch));
+        ivp_world_char_state_t tst;
+        IVP_ASSERT_EQ(ivp_world_character_get_state(tw, tch, &tst), IVP_OK);
+        IVP_ASSERT_TRUE(tst.active);
+
+        ivp_shape_release(bsh);
+        ivp_world_destroy(tw);
+    }
+}
+
+IVP_TEST(kcc_at_spatial_queries_kcc_vs_kcc_and_cow_determinism)
+{
+    ivp_world_t *w = make_yup_world(16u);
+    ivp_shape_t *floor_sh = make_box_shape(15.0, 0.25, 15.0);
+    add_box(w, floor_sh, 1u, 0.0, -0.25, 0.0, 1.0, true, 0.8);
+
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    cd.client_id = 1100u;
+    cd.radius = IVP_REAL(0.35);
+    cd.half_height = IVP_REAL(0.55);
+    cd.position_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.95), IVP_REAL(0.0));
+    ivp_char_h_t ch = ivp_world_create_character(w, &cd, NULL);
+
+    ivp_character_input_t inp;
+    ivp_character_input_init(&inp);
+    inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(4.0), IVP_REAL(0.0), IVP_REAL(1.5));
+    inp.yaw_rate = IVP_REAL(1.0);
+    ivp_world_character_set_input(w, ch, &inp);
+
+    for (int i = 0; i < 20; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+
+    ivp_world_snapshot_t *snap = ivp_world_capture(w, NULL);
+    IVP_ASSERT_NOT_NULL(snap);
+
+    const double dt = 1.0 / 60.0;
+    const ivp_time_t t1 = ivp_world_next_psi_time(w);
+    const ivp_time_t t0 = t1 - dt;
+    const ivp_time_t tm = t1 - 0.5 * dt;
+    ivp_world_char_state_t s0, sm, s1;
+    IVP_ASSERT_EQ(ivp_world_character_get_state_at(w, ch, t0, &s0), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state_at(w, ch, tm, &sm), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_get_state_at(w, ch, t1, &s1), IVP_OK);
+
+    const double mid_x = 0.5 * ((double)s0.position_ws.k[0] + (double)s1.position_ws.k[0]);
+    const double mid_z = 0.5 * ((double)s0.position_ws.k[2] + (double)s1.position_ws.k[2]);
+    IVP_ASSERT_NEAR(sm.position_ws.k[0], mid_x, 1e-6);
+    IVP_ASSERT_NEAR(sm.position_ws.k[2], mid_z, 1e-6);
+    IVP_ASSERT_TRUE((double)s1.position_ws.k[0] > (double)s0.position_ws.k[0] + 0.04);
+
+    /* Verify ALL 4 AT spatial queries hit the AT-interpolated KCC at mid-PSI `tm`! */
+    {
+        ivp_world_spatial_filter_t f_char;
+        ivp_world_spatial_filter_init(&f_char);
+        f_char.flags = IVP_SPATIAL_INCLUDE_CHARACTERS;
+
+        /* 1. raycast_at */
+        ivp_vec3r_t ro = ivp_vec3r(sm.position_ws.k[0] - IVP_REAL(3.0), sm.position_ws.k[1], sm.position_ws.k[2]);
+        ivp_vec3r_t rd = ivp_vec3r(IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_world_shapecast_hit_t hit;
+        IVP_ASSERT_TRUE(ivp_world_raycast_at(w, tm, &ro, &rd, IVP_REAL(6.0), &f_char, &hit));
+        IVP_ASSERT_EQ(hit.target, IVP_SPATIAL_HIT_CHARACTER);
+        IVP_ASSERT_TRUE(ivp_char_h_eq(hit.ch, ch));
+        IVP_ASSERT_EQ(hit.client_id, 1100u);
+        IVP_ASSERT_NEAR(hit.distance, 3.0 - 0.35, 0.05);
+
+        /* ignore_char skips the character */
+        f_char.ignore_char = ch;
+        IVP_ASSERT_FALSE(ivp_world_raycast_at(w, tm, &ro, &rd, IVP_REAL(6.0), &f_char, &hit));
+        f_char.ignore_char = ivp_char_invalid();
+
+        /* 2. shapecast_at */
+        ivp_query_shape_t qsph = ivp_query_shape_sphere(IVP_REAL(0.25));
+        ivp_transform_r_t qpose;
+        ivp_transform_identity(&qpose);
+        qpose.pos = ro;
+        IVP_ASSERT_TRUE(ivp_world_shapecast_at(w, tm, &qsph, &qpose, &rd, IVP_REAL(6.0), &f_char, &hit));
+        IVP_ASSERT_EQ(hit.target, IVP_SPATIAL_HIT_CHARACTER);
+        IVP_ASSERT_TRUE(ivp_char_h_eq(hit.ch, ch));
+        IVP_ASSERT_NEAR(hit.distance, 3.0 - 0.35 - 0.25, 0.05);
+
+        /* 3. collide_shape_at */
+        qpose.pos = ivp_vec3r(sm.position_ws.k[0] + IVP_REAL(0.45), sm.position_ws.k[1], sm.position_ws.k[2]);
+        ivp_world_collide_shape_hit_t chits[4];
+        size_t nch = ivp_world_collide_shape_at(w, tm, &qsph, &qpose, &f_char, chits, 4u);
+        IVP_ASSERT_EQ(nch, 1u);
+        IVP_ASSERT_EQ(chits[0].target, IVP_SPATIAL_HIT_CHARACTER);
+        IVP_ASSERT_TRUE(ivp_char_h_eq(chits[0].ch, ch));
+        IVP_ASSERT_TRUE((double)chits[0].penetration_depth > 0.10);
+
+        /* 4. overlap_aabb_at */
+        ivp_vec3r_t bmin = ivp_vec3r(sm.position_ws.k[0] - IVP_REAL(0.5),
+                                     sm.position_ws.k[1] - IVP_REAL(0.5),
+                                     sm.position_ws.k[2] - IVP_REAL(0.5));
+        ivp_vec3r_t bmax = ivp_vec3r(sm.position_ws.k[0] + IVP_REAL(0.5),
+                                     sm.position_ws.k[1] + IVP_REAL(0.5),
+                                     sm.position_ws.k[2] + IVP_REAL(0.5));
+        ivp_world_overlap_entry_t ov[4];
+        size_t nov = ivp_world_overlap_aabb_at(w, tm, &bmin, &bmax, &f_char, ov, 4u);
+        IVP_ASSERT_EQ(nov, 1u);
+        IVP_ASSERT_EQ(ov[0].target, IVP_SPATIAL_HIT_CHARACTER);
+        IVP_ASSERT_TRUE(ivp_char_h_eq(ov[0].ch, ch));
+        IVP_ASSERT_EQ(ov[0].client_id, 1100u);
+    }
+
+    /* All read-only AT queries MUST preserve snapshot byte equality! */
+    IVP_ASSERT_TRUE(ivp_world_matches_snapshot(w, snap));
+
+    if (ivp_world_snapshot_is_portable(snap)) {
+        uint64_t h1 = 0u, h2 = 0u;
+        IVP_ASSERT_TRUE(run_two_peer_restores(snap, 30, &h1, &h2));
+        IVP_ASSERT_EQ(h1, h2);
+
+        for (int i = 0; i < 30; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_state_hash(w), h1);
+    }
+
+    /* KCC-vs-KCC collision: two characters walking head-on must block each other! */
+    {
+        cd.client_id = 1201u;
+        cd.position_ws = ivp_vec3r(IVP_REAL(-2.0), IVP_REAL(0.95), IVP_REAL(-6.0));
+        ivp_char_h_t ca = ivp_world_create_character(w, &cd, NULL);
+        cd.client_id = 1202u;
+        cd.position_ws = ivp_vec3r(IVP_REAL( 2.0), IVP_REAL(0.95), IVP_REAL(-6.0));
+        ivp_char_h_t cb = ivp_world_create_character(w, &cd, NULL);
+
+        ivp_character_input_t ia, ib;
+        ivp_character_input_init(&ia);
+        ivp_character_input_init(&ib);
+        ia.desired_velocity_ws = ivp_vec3r(IVP_REAL(3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ib.desired_velocity_ws = ivp_vec3r(IVP_REAL(-3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_world_character_set_input(w, ca, &ia);
+        ivp_world_character_set_input(w, cb, &ib);
+
+        for (int i = 0; i < 60; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_char_state_t sa, sb;
+        ivp_world_character_get_state(w, ca, &sa);
+        ivp_world_character_get_state(w, cb, &sb);
+        const double dx = (double)sb.position_ws.k[0] - (double)sa.position_ws.k[0];
+        const double dz = (double)sb.position_ws.k[2] - (double)sa.position_ws.k[2];
+        const double sep = sqrt(dx * dx + dz * dz);
+        /* Two radius-0.35 capsules must not pass through each other */
+        IVP_ASSERT_TRUE(dx > 0.55 && sep >= 0.65);
+    }
+
+    ivp_world_snapshot_release(snap);
+    ivp_shape_release(floor_sh);
+    ivp_world_destroy(w);
+}
+
+IVP_TEST(kcc_stair_grounding_seam_vertex_and_curved_obstacle_no_launch)
+{
+    /* Part A: Multi-step staircase (including a narrow 0.35m tread) + analytic
+     * curved cylinder obstacle -> KCC must stay solidly grounded while climbing
+     * stairs (zero stair-lip catapult / cooldown air frames) and must never
+     * launch upward when walking into a curved horizontal cylinder. */
+    {
+        ivp_world_t *w = make_yup_world(16u);
+        ivp_shape_t *floor_sh = make_box_shape(12.0, 0.25, 6.0);
+        ivp_shape_t *s1_sh = make_box_shape(2.5, 0.175, 2.0);
+        ivp_shape_t *s2_sh = make_box_shape(2.15, 0.175, 2.0);
+        ivp_shape_t *s3_sh = make_box_shape(1.975, 0.175, 2.0); /* 0.35m narrow tread before s3! */
+        ivp_shape_t *cyl_sh = ivp_shape_create_cylinder(IVP_REAL(0.26), IVP_REAL(0.30), IVP_REAL(0.045), NULL);
+        IVP_ASSERT_NOT_NULL(cyl_sh);
+
+        add_box(w, floor_sh, 1u, 3.0, -0.25, 0.0, 1.0, true, 0.8);
+        add_box(w, s1_sh,    2u, 3.5,  0.175, 0.0, 1.0, true, 0.8); /* x in [1.0, 6.0], top y = 0.35 */
+        add_box(w, s2_sh,    3u, 3.85, 0.525, 0.0, 1.0, true, 0.8); /* x in [1.7, 6.0], top y = 0.70 */
+        add_box(w, s3_sh,    4u, 4.025,0.875, 0.0, 1.0, true, 0.8); /* x in [2.05, 6.0], top y = 1.05 */
+
+        /* Static horizontal curved cylinder obstacle sitting at z = 4.0 */
+        ivp_body_desc_t cbd;
+        ivp_body_desc_init(&cbd);
+        cbd.client_id = 5u;
+        cbd.shape = cyl_sh;
+        cbd.unmovable = true;
+        cbd.position = ivp_vec3r(IVP_REAL(2.2), IVP_REAL(0.26), IVP_REAL(4.0));
+        cbd.orientation = make_axis_angle_quat(1.0, 0.0, 0.0, 0.5 * M2_PI);
+        IVP_ASSERT_TRUE(ivp_body_h_is_valid(ivp_world_create_body(w, &cbd, NULL)));
+
+        ivp_world_char_desc_t cd;
+        ivp_world_char_desc_init(&cd);
+        cd.client_id = 1301u;
+        cd.radius = IVP_REAL(0.26);
+        cd.half_height = IVP_REAL(0.38);
+        cd.max_slope_rad = (ivp_real_t)(52.0 * M2_PI / 180.0);
+        cd.step_height = IVP_REAL(0.52);
+        cd.step_down_height = IVP_REAL(0.52);
+        cd.position_ws = ivp_vec3r(IVP_REAL(0.5), IVP_REAL(0.68), IVP_REAL(0.0));
+        ivp_char_h_t ch_stair = ivp_world_create_character(w, &cd, NULL);
+
+        cd.client_id = 1302u;
+        cd.step_height = IVP_REAL(0.15); /* lower than cylinder height so KCC slides instead of stepping over */
+        cd.position_ws = ivp_vec3r(IVP_REAL(1.2), IVP_REAL(0.68), IVP_REAL(4.0));
+        ivp_char_h_t ch_cyl = ivp_world_create_character(w, &cd, NULL);
+
+        for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+
+        ivp_character_input_t inp;
+        ivp_character_input_init(&inp);
+        inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(4.8), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_world_character_set_input(w, ch_stair, &inp);
+        ivp_world_character_set_input(w, ch_cyl, &inp);
+
+        int stair_grounded = 0;
+        double max_stair_vy = 0.0;
+        double max_cyl_vy = 0.0;
+        double max_cyl_y = 0.0;
+        for (int i = 0; i < 60; ++i) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            ivp_world_char_state_t ss, sc;
+            ivp_world_character_get_state(w, ch_stair, &ss);
+            ivp_world_character_get_state(w, ch_cyl, &sc);
+            if (ss.is_grounded) stair_grounded++;
+            if ((double)ss.linear_velocity_ws.k[1] > max_stair_vy) max_stair_vy = (double)ss.linear_velocity_ws.k[1];
+            if ((double)sc.linear_velocity_ws.k[1] > max_cyl_vy) max_cyl_vy = (double)sc.linear_velocity_ws.k[1];
+            if ((double)sc.position_ws.k[1] > max_cyl_y) max_cyl_y = (double)sc.position_ws.k[1];
+        }
+        ivp_world_char_state_t end_stair;
+        ivp_world_character_get_state(w, ch_stair, &end_stair);
+        /* Climbed all 3 steps including narrow 0.35m tread with solid grounding & zero catapult */
+        IVP_ASSERT_TRUE((double)end_stair.position_ws.k[0] > 3.5);
+        IVP_ASSERT_TRUE((double)end_stair.position_ws.k[1] > 1.65);
+        IVP_ASSERT_TRUE(stair_grounded >= 58);
+        IVP_ASSERT_TRUE(max_stair_vy < 0.25);
+        /* Walking into curved cylinder never launches skyward */
+        IVP_ASSERT_TRUE(max_cyl_vy < 0.25);
+        IVP_ASSERT_TRUE(max_cyl_y < 0.85);
+
+        ivp_shape_release(floor_sh);
+        ivp_shape_release(s1_sh);
+        ivp_shape_release(s2_sh);
+        ivp_shape_release(s3_sh);
+        ivp_shape_release(cyl_sh);
+        ivp_world_destroy(w);
+    }
+
+#if IVP_ENABLE_TERRAIN
+    /* Part B: Sideways -X gravity KCC climbing a stepped mutable voxel wall
+     * directly on a sub-tile seam (z = tile boundary) must NOT freeze on a
+     * seam-clamped step-lip vertex normal! */
+    {
+        ivp_world_config_t cfg;
+        ivp_world_config_init(&cfg);
+        cfg.gravity = ivp_vec3r(IVP_REAL(-9.81), IVP_REAL(0.0), IVP_REAL(0.0));
+        cfg.delta_psi_time = (ivp_real_t)(1.0 / 60.0);
+        cfg.arena_capacity = 16u * 1024u * 1024u;
+        ivp_world_t *w = ivp_world_create(&cfg, NULL);
+        IVP_ASSERT_NOT_NULL(w);
+
+        ivp_terrain_desc_t td;
+        ivp_terrain_desc_init(&td);
+        td.client_id = 1350u;
+        td.tiles_x = 1u; td.tiles_y = 2u; td.tiles_z = 2u;
+        td.tile_size[0] = 2.8f; td.tile_size[1] = 2.8f; td.tile_size[2] = 2.8f;
+        ivp_terrain_h_t th = ivp_world_create_terrain(w, &td, NULL);
+        IVP_ASSERT_TRUE(ivp_terrain_h_is_valid(th));
+
+        /* Two adjacent Z tiles meeting right at z = 2.80m, each containing the
+         * vertical -X wall (x=0..1) plus a 1-voxel protruding step at y>=5 (1.75m). */
+        uint8_t occ[8 * 8 * 8];
+        memset(occ, 0, sizeof(occ));
+        for (int y = 0; y < 8; ++y) {
+            for (int z = 0; z < 8; ++z) {
+                occ[(y * 8 + z) * 8 + 0] = 1u;
+                occ[(y * 8 + z) * 8 + 1] = 1u;
+                if (y >= 5) occ[(y * 8 + z) * 8 + 2] = 1u;
+            }
+        }
+        for (uint32_t tz = 0u; tz < 2u; ++tz) {
+            float org[3] = { 0.0f, 0.0f, (float)tz * 2.8f };
+            ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_build_from_voxels(
+                occ, 8, 8, 8, IVP_REAL(0.35), org, true, NULL);
+            IVP_ASSERT_NOT_NULL(tile);
+            IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, th, 0u, 0u, tz, tile, NULL), IVP_OK);
+            ivp_terrain_tile_release(tile);
+        }
+
+        ivp_world_char_desc_t cd;
+        ivp_world_char_desc_init(&cd);
+        cd.client_id = 1351u;
+        cd.radius = IVP_REAL(0.28);
+        cd.half_height = IVP_REAL(0.40);
+        cd.max_slope_rad = (ivp_real_t)(52.0 * M2_PI / 180.0);
+        cd.step_height = IVP_REAL(0.50);
+        cd.step_down_height = IVP_REAL(0.50);
+        cd.use_explicit_up = false;
+        /* Exact Z = 2.80m sub-tile seam! */
+        cd.position_ws = ivp_vec3r(IVP_REAL(1.48), IVP_REAL(1.45), IVP_REAL(2.80));
+        ivp_char_h_t ch = ivp_world_create_character(w, &cd, NULL);
+
+        for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_character_input_t inp;
+        ivp_character_input_init(&inp);
+        inp.desired_velocity_ws = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(3.6), IVP_REAL(0.0));
+        ivp_world_character_set_input(w, ch, &inp);
+
+        /* Walk 20 PSIs (~1.20m) so KCC climbs onto the y in [1.75, 2.80] step right on the z=2.80m seam */
+        int gnd_frames = 0;
+        for (int i = 0; i < 20; ++i) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            ivp_world_char_state_t st;
+            ivp_world_character_get_state(w, ch, &st);
+            if (st.is_grounded) gnd_frames++;
+        }
+        ivp_world_char_state_t st;
+        ivp_world_character_get_state(w, ch, &st);
+        /* Stepped cleanly up the wall ledge right on the z=2.80m seam! */
+        IVP_ASSERT_TRUE((double)st.position_ws.k[1] > 2.25);
+        IVP_ASSERT_TRUE((double)st.position_ws.k[0] > 1.65);
+        IVP_ASSERT_TRUE(gnd_frames >= 18);
+
+        ivp_world_destroy(w);
+    }
+#endif
+}
+
+#endif /* IVP_ENABLE_CHARACTER */
+
 IVP_TEST(m2_feature_toggle_sanity)
 {
     ivp_world_t *w = make_yup_world(4u);
@@ -1107,6 +2528,31 @@ int main(void)
     IVP_REGISTER(cloth_on_thin_and_dense_heightfields);
     IVP_REGISTER(softbody_on_mutable_terrain_carve_and_over_512_ledges);
 #endif
+#endif
+#if IVP_ENABLE_CHARACTER
+    IVP_REGISTER(kcc_65_characters_ignore_recycled_slots);
+    IVP_REGISTER(kcc_equal_hits_ignore_recycled_slots);
+    IVP_REGISTER(kcc_deleted_floor_cannot_launch_jump);
+#if IVP_ENABLE_TERRAIN
+    IVP_REGISTER(kcc_removing_tiles_only_drops_their_riders);
+#endif
+#if IVP_ENABLE_SOFTBODY
+    IVP_REGISTER(kcc_tet_support_survives_face_compaction_and_clears_on_delete);
+#endif
+    IVP_REGISTER(kcc_handoff_inherits_platform_motion);
+    IVP_REGISTER(kcc_inactive_pose_does_not_replay_last_step);
+    IVP_REGISTER(kcc_wall_impact_applied_once);
+    IVP_REGISTER(kcc_teleport_clears_support_and_handoff_retains_spin);
+    IVP_REGISTER(kcc_step_up_step_down_and_corner_crease);
+    IVP_REGISTER(kcc_slope_limit_and_steep_slide);
+    IVP_REGISTER(kcc_up_vector_pole_crossing_zero_g_and_input_validation);
+    IVP_REGISTER(kcc_platform_and_synchronous_two_way_rigid_coupling);
+#if IVP_ENABLE_SOFTBODY
+    IVP_REGISTER(kcc_two_way_softbody_bridge_in_bus);
+#endif
+    IVP_REGISTER(kcc_crush_impact_stale_clear_and_atomic_ragdoll_handoff);
+    IVP_REGISTER(kcc_at_spatial_queries_kcc_vs_kcc_and_cow_determinism);
+    IVP_REGISTER(kcc_stair_grounding_seam_vertex_and_curved_obstacle_no_launch);
 #endif
     IVP_RUN_ALL();
 }

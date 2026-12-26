@@ -156,6 +156,11 @@ typedef struct ivp_env_pipeline {
      * (remains NULL until the first ivp_softbody_create call). */
     struct ivp_soft_system  *soft_system;
 #endif
+#if IVP_ENABLE_CHARACTER
+    /* Lazy up-vector-agnostic KCC character manager
+     * (remains NULL until the first ivp_character_create call). */
+    struct ivp_char_system  *char_system;
+#endif
 } ivp_env_pipeline_t;
 
 /* object pipeline (ivp_object_pipeline.c) */
