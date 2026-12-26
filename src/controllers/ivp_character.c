@@ -489,6 +489,26 @@ static void kcc_reset_ground(ivp_char_inst_t *inst)
     kcc_clear_support(inst);
 }
 
+static bool kcc_rigid_matches_filter(const ivp_char_numeric_t *n, const ivp_object_t *obj)
+{
+    return obj && obj->physical_core && obj->collision_detection_enabled &&
+           !obj->controller_phantom && (obj->layer_mask & n->layer_mask) != 0u &&
+           (n->collision_group == 0 || obj->collision_group != n->collision_group);
+}
+
+/* A cached contact can become ineligible between PSIs, before the next
+ * ground probe. Discard it before coupling, platform carry or jump recoil. */
+static void kcc_revalidate_ground(ivp_char_inst_t *inst)
+{
+    const ivp_char_numeric_t *n = &inst->num;
+    if (!n->is_grounded) return;
+    if (kcc_dot(n->ground_normal_ws, n->up_dir_ws) < n->cos_max_slope ||
+        (n->support_target == IVP_SPATIAL_HIT_RIGID &&
+         !kcc_rigid_matches_filter(n, inst->support_obj))) {
+        kcc_reset_ground(inst);
+    }
+}
+
 static void kcc_store_ground_contact(ivp_char_numeric_t *n, const ivp_shapecast_hit_t *hit)
 {
     for (int k = 0; k < 3; ++k) {
@@ -1042,7 +1062,8 @@ void ivp_char_step_substep(ivp_environment_t *env,
     kcc_depenetrate(env, inst, at_time, &capsule, &filter);
     if (n->is_crushed) {
         n->vel_ws[0] = n->vel_ws[1] = n->vel_ws[2] = 0.0;
-        n->is_grounded = 0u;
+        kcc_reset_ground(inst);
+        n->ground_state = IVP_CHAR_GROUND_CRUSHED;
         return;
     }
 
@@ -1715,11 +1736,7 @@ static bool kcc_ov_node_overlap(void *opaque, const ivp_ov_node_t *node)
 static bool kcc_ov_obj_filter(void *opaque, ivp_object_t *obj)
 {
     const kcc_ov_probe_ctx_t *ctx = (const kcc_ov_probe_ctx_t *)opaque;
-    if (!obj || !obj->physical_core || obj->physical_core->physical_unmoveable) return false;
-    const ivp_char_numeric_t *n = &ctx->inst->num;
-    if ((obj->layer_mask & n->layer_mask) == 0u) return false;
-    if (n->collision_group != 0 && obj->collision_group == n->collision_group) return false;
-    return true;
+    return kcc_rigid_matches_filter(&ctx->inst->num, obj) && !obj->physical_core->physical_unmoveable;
 }
 
 static void kcc_ov_obj_visit(void *opaque, ivp_object_t *obj)
@@ -1771,7 +1788,6 @@ void ivp_char_system_begin_psi(ivp_environment_t *env)
         }
         n->prev_yaw = n->yaw;
         n->has_prev_psi = 1u;
-        n->was_grounded_psi = n->is_grounded;
 
         /* Clear per-PSI transient impact/crush state so ragdoll handoff never uses stale points */
         n->is_crushed = 0u;
@@ -1794,6 +1810,9 @@ void ivp_char_system_begin_psi(ivp_environment_t *env)
             n->up_dir_ws[1] = new_up[1];
             n->up_dir_ws[2] = new_up[2];
         }
+
+        kcc_revalidate_ground(inst);
+        n->was_grounded_psi = n->is_grounded;
 
         /* Compute conservative swept PSI AABB for broadphase coupling discovery */
         const double max_v = kcc_len(n->vel_ws) + kcc_len(n->desired_vel_ws) + fabs(n->jump_speed);
@@ -2485,6 +2504,7 @@ ivp_result_t ivp_character_set_up_dir(ivp_environment_t *env,
     n->up_dir_ws[0] = new_up[0];
     n->up_dir_ws[1] = new_up[1];
     n->up_dir_ws[2] = new_up[2];
+    kcc_revalidate_ground(inst);
     return IVP_OK;
 }
 

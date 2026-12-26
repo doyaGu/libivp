@@ -1282,6 +1282,64 @@ IVP_TEST(kcc_equal_hits_ignore_recycled_slots)
     IVP_ASSERT_EQ(memcmp(a, b, sizeof(a)), 0);
 }
 
+IVP_TEST(kcc_invalid_floor_cannot_carry_or_launch)
+{
+    enum { MASK, GROUP, DISABLED, NEW_UP, CRUSH };
+    for (int mode = MASK; mode <= CRUSH; ++mode) {
+        ivp_world_t *w = make_yup_world(16u);
+        ivp_shape_t *floor = make_box_shape(12, 0.25, 12);
+        ivp_body_h_t body = add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+        ivp_world_char_desc_t d;
+        ivp_world_char_desc_init(&d);
+        d.position_ws = ivp_vec3r(0, IVP_REAL(0.95), 0);
+        d.collision_group = 42;
+        ivp_char_h_t ch = ivp_world_create_character(w, &d, NULL);
+        for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_world_char_state_t state;
+        IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+        IVP_ASSERT_TRUE(state.is_grounded && ivp_body_h_eq(state.support_body, body));
+        if (mode == CRUSH) {
+            ivp_shape_t *wall = make_box_shape(0.5, 2, 2);
+            add_box(w, wall, 2, -0.575, 1.5, 0, 1, true, 0.5);
+            add_box(w, wall, 3,  0.575, 1.5, 0, 1, true, 0.5);
+            ivp_shape_release(wall);
+        } else {
+            if (mode == MASK) {
+                IVP_ASSERT_EQ(ivp_world_body_set_layer_mask(w, body, 0), IVP_OK);
+            } else if (mode == GROUP) {
+                IVP_ASSERT_EQ(ivp_world_body_set_collision_group(w, body, 42), IVP_OK);
+            } else if (mode == DISABLED) {
+                IVP_ASSERT_EQ(ivp_world_body_set_collision_enabled(w, body, false), IVP_OK);
+            } else {
+                ivp_vec3r_t up = ivp_vec3r(1, 0, 0);
+                IVP_ASSERT_EQ(ivp_world_character_set_up_dir(w, ch, &up, true), IVP_OK);
+            }
+            const ivp_vec3r_t pos = ivp_vec3r(1, IVP_REAL(-0.25), 0);
+            const ivp_quatr_t rot = ivp_quatr_identity();
+            IVP_ASSERT_EQ(ivp_world_body_beam(w, body, &pos, &rot, true), IVP_OK);
+            ivp_character_input_t input;
+            ivp_character_input_init(&input);
+            input.jump_requested = true;
+            input.jump_speed = 5;
+            IVP_ASSERT_EQ(ivp_world_character_set_input(w, ch, &input), IVP_OK);
+        }
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch, &state), IVP_OK);
+        if (mode == CRUSH) {
+            IVP_ASSERT_TRUE(state.is_crushed && state.ragdoll_recommended);
+            IVP_ASSERT_EQ(state.ground_state, IVP_CHAR_GROUND_CRUSHED);
+        } else {
+            IVP_ASSERT_TRUE(state.linear_velocity_ws.k[mode == NEW_UP ? 0 : 1] <= 0);
+            IVP_ASSERT_NEAR(state.position_ws.k[0], 0, 0.01);
+        }
+        IVP_ASSERT_FALSE(state.is_grounded);
+        IVP_ASSERT_EQ(state.support_target, IVP_SPATIAL_HIT_NONE);
+        IVP_ASSERT_FALSE(ivp_body_h_is_valid(state.support_body));
+        ivp_world_destroy(w);
+        ivp_shape_release(floor);
+    }
+}
+
 IVP_TEST(kcc_deleted_floor_cannot_launch_jump)
 {
     ivp_world_t *w = make_yup_world(8u);
@@ -2665,6 +2723,7 @@ int main(void)
 #if IVP_ENABLE_CHARACTER
     IVP_REGISTER(kcc_65_characters_ignore_recycled_slots);
     IVP_REGISTER(kcc_equal_hits_ignore_recycled_slots);
+    IVP_REGISTER(kcc_invalid_floor_cannot_carry_or_launch);
     IVP_REGISTER(kcc_deleted_floor_cannot_launch_jump);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(kcc_removing_tiles_only_drops_their_riders);
