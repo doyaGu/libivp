@@ -3,6 +3,7 @@
  * pointsoup builder for its point order, edge indices and mass properties.
  */
 #include "ivp_test.h"
+#include "builder/ivp_build_polygon_convex_internal.h"
 #include <ivp/builder/ivp_build_surface.h>
 #include <ivp/builder/ivp_build_ledge.h>
 #include <ivp/geometry/ivp_compact_surface.h>
@@ -314,6 +315,86 @@ IVP_TEST(triangle_ledge_layout)
     IVP_ASSERT_NULL(ivp_build_convex_ledge_d(NULL, d, 3));
 }
 
+/* fast_impacts, ledges[7]. The ordered facets, oriented normals and
+ * triangle starts were captured from IVP_SurfaceBuilder_Pointsoup in the
+ * native C++ runner (e739979, libqhull_r 8.0.2). Indices refer to the
+ * input points, since compact ledges renumber them on first use. */
+static const double plate_points[8 * 3] = {
+    -1.5, 0.5, -2.4, -1.5, 0.5, 2.4, -3.0, -1.5, -2.4, -3.0, -1.5, 2.4,
+    -1.54, 0.53, -2.4, -1.54, 0.53, 2.4, -3.04, -1.47, -2.4, -3.04, -1.47, 2.4
+};
+
+static void check_plate_triangles(int *_fail_count, const ivp_compact_ledge_t *ledge)
+{
+    static const int expected[12][3] = {
+        {3, 0, 1}, {3, 2, 0}, {1, 7, 3}, {1, 5, 7}, {5, 1, 4}, {4, 1, 0},
+        {7, 2, 3}, {7, 6, 2}, {7, 5, 6}, {6, 5, 4}, {6, 4, 0}, {6, 0, 2}
+    };
+    IVP_ASSERT_NOT_NULL(ledge);
+    IVP_ASSERT_EQ(ivp_ledge_get_n_points(ledge), 8);
+    IVP_ASSERT_EQ(ivp_ledge_get_n_triangles(ledge), 12);
+    IVP_ASSERT_TRUE(ivp_compact_ledge_check(ledge));
+    const ivp_compact_triangle_t *tris = ivp_ledge_get_first_triangle(ledge);
+    const ivp_compact_poly_point_t *points = ivp_ledge_get_point_array(ledge);
+    for (int i = 0; i < 12; ++i) {
+        for (int e = 0; e < 3; ++e) {
+            int p = ivp_edge_get_start_point_index(&tris[i].edges[e]);
+            const double *v = &plate_points[3 * expected[i][e]];
+            for (int k = 0; k < 3; ++k)
+                IVP_ASSERT_EQ(f_bits(points[p].k[k]), f_bits((float)v[k]));
+        }
+    }
+}
+
+IVP_TEST(tilted_plate_reference_facets)
+{
+    /* Replay the same faces in every domain to isolate polygon conversion
+     * from Qhull's choice of the first vertex of each quad. */
+    static const int ids[6][4] = {
+        {4, 6, 2, 0}, {5, 7, 6, 4}, {7, 3, 2, 6},
+        {1, 5, 4, 0}, {1, 3, 7, 5}, {3, 1, 0, 2}
+    };
+    static const ivp_pc_plane_t planes[6] = {
+        {{0, 0, -1}, 4, ids[0]},
+        {{-0x1.9999999999999p-1, 0x1.3333333333333p-1, 0}, 4, ids[1]},
+        {{-0x1.3333333333333p-1, -0x1.999999999999ap-1, 0}, 4, ids[2]},
+        {{0x1.3333333333334p-1, 0x1.999999999999ap-1, -0.0}, 4, ids[3]},
+        {{0, -0.0, 1}, 4, ids[4]},
+        {{0x1.9999999999999p-1, -0x1.3333333333333p-1, -0.0}, 4, ids[5]}
+    };
+    ivp_pc_templ_polygon_t templ;
+    IVP_ASSERT_TRUE(ivp_pc_planes_to_template(&templ, NULL, plate_points, 8, planes, 6));
+    ivp_compact_ledge_t *ledge = ivp_pc_template_to_ledge(NULL, &templ);
+    ivp_pc_template_destroy(&templ);
+    check_plate_triangles(_fail_count, ledge);
+    ivp_compact_ledge_free(NULL, ledge);
+}
+
+IVP_TEST(tilted_plate_pointsoup_layout)
+{
+    /* Duplicate removal must preserve the input order. Even rotating the
+     * vertex list of a quad can change its diagonal and the impact. */
+    double repeated[16 * 3];
+    for (int i = 0; i < 16; ++i)
+        memcpy(&repeated[3 * i], &plate_points[3 * (i / 2)], 3 * sizeof(double));
+
+    ivp_compact_ledge_t *a = ivp_build_convex_ledge_d(NULL, plate_points, 8);
+    ivp_compact_ledge_t *b = ivp_build_convex_ledge_d(NULL, repeated, 16);
+    IVP_ASSERT_NOT_NULL(a);
+    IVP_ASSERT_NOT_NULL(b);
+    IVP_ASSERT_TRUE(ivp_compact_ledge_check(a));
+    IVP_ASSERT_EQ(ivp_ledge_get_n_points(a), 8);
+    IVP_ASSERT_EQ(ivp_ledge_get_n_triangles(a), 12);
+    IVP_ASSERT_EQ(ivp_ledge_get_size(a), ivp_ledge_get_size(b));
+    IVP_ASSERT_EQ(memcmp(a, b, (size_t)ivp_ledge_get_size(a)), 0);
+#if IVP_TEST_REENTRANT_QHULL && !IVP_STABLE_INTERNAL_STATE && !IVP_X87_ARITHMETIC
+    /* This is the configuration that produced the C++ facet fixture. */
+    check_plate_triangles(_fail_count, a);
+#endif
+    ivp_compact_ledge_free(NULL, b);
+    ivp_compact_ledge_free(NULL, a);
+}
+
 IVP_TEST(prism16_valid_ledge)
 {
     /* 16-gon caps are triangulated by P_Sur_2D (ear cutting in the face
@@ -420,6 +501,8 @@ int main(void)
     IVP_REGISTER(box_0_4_mass_center);
     IVP_REGISTER(box_builder_uses_pointsoup_layout);
     IVP_REGISTER(triangle_ledge_layout);
+    IVP_REGISTER(tilted_plate_reference_facets);
+    IVP_REGISTER(tilted_plate_pointsoup_layout);
     IVP_REGISTER(prism16_valid_ledge);
     IVP_REGISTER(pointsoup_selects_extended_host_precision);
     IVP_REGISTER(octagonal_prism_coplanar_merge_preserves_mass_center);
