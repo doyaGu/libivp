@@ -33,6 +33,17 @@ cmake --build build
 ctest --test-dir build
 ```
 
+With `IVP_BUILD_BENCHMARKS=ON`, build the optional world snapshot benchmark
+explicitly. It reports median times in microseconds for 8, 30 and 120 moving
+balls. The branch column measures capture after restoring into a second
+world and stepping it once. Cross-world measurements show `NA` on targets
+without portable snapshots.
+
+```bash
+cmake --build build --target ivp_world_benchmark
+./build/ivp_world_benchmark
+```
+
 To use libivp from another CMake project, add it as a subdirectory and link
 the `ivp` target:
 
