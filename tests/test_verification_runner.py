@@ -33,6 +33,7 @@ class VerificationRunnerTests(unittest.TestCase):
                 "determinism-features-unit",
                 "examples-headless",
                 "parity",
+                "parity-reentrant",
                 "reference-unit",
                 "release-unit",
                 "scenario-invariants",
@@ -43,6 +44,29 @@ class VerificationRunnerTests(unittest.TestCase):
             },
             set(suites),
         )
+
+    def test_parity_suites_require_both_builds_of_the_selected_backend(self):
+        data = verification.load_json(ROOT / "tools" / "verification_suites.json")
+        _, suites = verification.validate_manifest(data)
+        for name, backend, args, identical in (
+            ("parity", "OFF", [], 26),
+            ("parity-reentrant", "ON", ["--reentrant-qhull"], 25),
+        ):
+            with self.subTest(suite=name):
+                suite = suites[name]
+                self.assertEqual(suite["command"], ["tools/parity/check.sh", *args])
+                checks = suite["output_assertions"]
+                gaps = 49 - identical
+                banner = f"=== Qhull: IVP_REENTRANT_QHULL={backend} on both engines ===\n"
+                build = (
+                    "=== 49/49 identical ===\n"
+                    f"=== {identical}/49 identical; {gaps}/{gaps} expected differences ===\n"
+                    "=== 10/49 identical; 39/39 expected differences ===\n"
+                )
+                verification.check_output_assertions(banner + build * 2 + "PARITY OK", checks)
+                for partial in (banner + build, build * 2):
+                    with self.assertRaises(verification.VerificationError):
+                        verification.check_output_assertions(partial + "PARITY OK", checks)
 
     def test_cache_parser_and_boolean_comparison(self):
         with tempfile.TemporaryDirectory() as directory:

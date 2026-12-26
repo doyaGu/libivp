@@ -1,0 +1,27 @@
+# Stable internal state, Qhull 8.0.2 libqhull_r on both engines (ON).
+# Exact set for standard Release and Debug runs without edit locality.
+# fast_impacts diverges from frame 10 with this backend (see README.md).
+springs
+rope
+motor
+buoyancy
+cubes
+check_distance
+vehicle
+concave_static
+compound_dynamic
+convex_hulls
+grid_terrain
+hull_pile
+galton
+fast_impacts
+spawn_remove
+long_range
+hull_budget
+world_friction
+golem
+fixed_keyed
+constraint_break
+fake_jetski
+merge_objects
+object_attach

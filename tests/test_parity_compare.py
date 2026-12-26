@@ -14,11 +14,12 @@ COMPARE = REPO / "tools" / "parity" / "compare.sh"
 SCENARIO = "freefall"
 
 
-def frame(x):
+def frame(x, step=0):
     zero = {"x": 0.0, "y": 0.0, "z": 0.0}
     return {
-        "frame": 0,
+        "step": step, "scenario": 1, "dt": 0.01, "time": step * 0.01,
         "objects": [{
+            "id": 0, "type": "ball",
             "pos": {"x": x, "y": 0.0, "z": 0.0},
             "quat": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
             "lin_vel": zero,
@@ -42,16 +43,18 @@ class ParityCompareTest(unittest.TestCase):
         self.temp.cleanup()
 
     @staticmethod
-    def write_run(directory, x, return_code):
-        payload = json.dumps(frame(x)) + "\n"
-        (directory / f"{SCENARIO}.jsonl").write_text(payload)
-        (directory / f"{SCENARIO}.out").write_text(payload)
-        (directory / f"{SCENARIO}.err").write_text("")
-        (directory / f"{SCENARIO}.rc").write_text(f"{return_code}\n")
+    def write_run(directory, x, return_code, scenario=SCENARIO):
+        steps = next(int(row.split()[2]) for row in (REPO / "tools/scenarios.txt").read_text().splitlines()
+                     if row.split()[:1] == [scenario])
+        payload = "".join(json.dumps(frame(x, i)) + "\n" for i in range(steps + 1))
+        (directory / f"{scenario}.jsonl").write_text(payload)
+        (directory / f"{scenario}.out").write_text(payload)
+        (directory / f"{scenario}.err").write_text("")
+        (directory / f"{scenario}.rc").write_text(f"{return_code}\n")
 
-    def compare(self, *options):
+    def compare(self, *options, scenario=SCENARIO):
         environment = os.environ.copy()
-        environment["SCENARIOS"] = SCENARIO
+        environment["SCENARIOS"] = scenario
         return subprocess.run(
             [str(COMPARE), *options,
              str(self.reference), str(self.candidate)],
@@ -65,6 +68,43 @@ class ParityCompareTest(unittest.TestCase):
         path = self.root / "expected.txt"
         path.write_text(f"{scenario}\n")
         return path
+
+    def test_backend_mainline_contracts(self):
+        def entries(path):
+            return {line.strip() for line in path.read_text().splitlines()
+                    if line.strip() and not line.startswith("#")}
+
+        lists = {}
+        for backend in ("OFF", "ON"):
+            path = subprocess.check_output(
+                ["bash", "-uc", 'source "$1"; echo "$EXPECTED_MAINLINE"',
+                 "bash", str(COMPARE.with_name("common.sh"))],
+                env=dict(os.environ, PARITY_REENTRANT_QHULL=backend),
+                text=True,
+            ).strip()
+            lists[backend] = entries(Path(path))
+            scenario = "fast_impacts"
+            self.write_run(self.reference, 0.0, 0, scenario)
+            for changed in (False, True):
+                with self.subTest(backend=backend, changed=changed):
+                    self.write_run(self.candidate, float(changed), 0, scenario)
+                    exact = self.compare("--expect-differences", path,
+                                         scenario=scenario)
+                    self.assertEqual(exact.returncode == 0,
+                                     changed == (backend == "ON"),
+                                     exact.stdout + exact.stderr)
+                    sweep = self.compare("--allow-differences", path,
+                                         scenario=scenario)
+                    self.assertEqual(sweep.returncode == 0,
+                                     not changed or backend == "ON",
+                                     sweep.stdout + sweep.stderr)
+
+        self.assertEqual(len(lists["OFF"]), 23)
+        self.assertEqual(lists["ON"], lists["OFF"] | {"fast_impacts"})
+        locality = entries(COMPARE.with_name("edit_locality_expected_differences.txt"))
+        self.assertEqual(len(locality), 39)
+        self.assertTrue(lists["ON"] < locality)
+        self.assertFalse(entries(COMPARE.with_name("mainline_debug_text_differences.txt")))
 
     def test_identical_runs_pass_without_expectations(self):
         result = self.compare("--text", "--stderr")

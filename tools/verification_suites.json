@@ -213,7 +213,22 @@
       "type": "command",
       "command": ["tools/parity/check.sh"],
       "output_assertions": [
+        {"count": 1, "text": "=== Qhull: IVP_REENTRANT_QHULL=OFF on both engines ==="},
         {"count": 2, "text": "=== 26/49 identical; 23/23 expected differences ==="},
+        {"count": 2, "text": "=== 10/49 identical; 39/39 expected differences ==="},
+        {"count": 2, "text": "=== 49/49 identical ==="},
+        {"count": 1, "text": "PARITY OK"}
+      ],
+      "platforms": ["Darwin"],
+      "required_env": ["IVP_REF_SRC"]
+    },
+    {
+      "id": "parity-reentrant",
+      "type": "command",
+      "command": ["tools/parity/check.sh", "--reentrant-qhull"],
+      "output_assertions": [
+        {"count": 1, "text": "=== Qhull: IVP_REENTRANT_QHULL=ON on both engines ==="},
+        {"count": 2, "text": "=== 25/49 identical; 24/24 expected differences ==="},
         {"count": 2, "text": "=== 10/49 identical; 39/39 expected differences ==="},
         {"count": 2, "text": "=== 49/49 identical ==="},
         {"count": 1, "text": "PARITY OK"}

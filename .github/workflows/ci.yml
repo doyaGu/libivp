@@ -197,14 +197,17 @@ jobs:
           path: build/verification/*.json
           if-no-files-found: warn
 
-  # Keep the native C++ reference runner pinned and compare both libivp
-  # internal-state policies on macOS arm64, then run the software x87 unit and
+  # Compare all three policies against the pinned C++ reference for both
+  # Qhull backends on macOS arm64, then run the software x87 unit and
   # scenario suite on the same macos-15 runner so CI only requests one macos-15
   # VM per run.
   parity:
     name: parity and software x87 (macOS arm64)
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
+    env:
+      IVP_REF_SRC: ${{ github.workspace }}/reference/ivp
+      IVP_JOBS: 3
     steps:
       - uses: actions/checkout@v7
       - name: Check out reference engine
@@ -213,13 +216,15 @@ jobs:
           repository: doyaGu/ivp
           ref: 8edf73431b272e31e9b6259a25cab426ab140ea1
           path: reference/ivp
-      - name: Release and Debug parity
-        env:
-          IVP_REF_SRC: ${{ github.workspace }}/reference/ivp
-          IVP_JOBS: 3
+      - name: Release and Debug parity (bundled Qhull)
         run: |
           test "$(uname -m)" = arm64
           python tools/run_verification.py --suite parity --result-file build/verification/parity.json
+      - name: Release and Debug parity (reentrant Qhull)
+        if: ${{ !cancelled() }}
+        run: |
+          test "$(uname -m)" = arm64
+          python tools/run_verification.py --suite parity-reentrant --result-file build/verification/parity-reentrant.json
       - name: Upload parity verification results
         if: always()
         uses: actions/upload-artifact@v7
@@ -227,7 +232,9 @@ jobs:
           name: verification-parity
           path: |
             build/verification/parity.json
+            build/verification/parity-reentrant.json
             build/parity/out/*.txt
+            build/parity_reentrant/out/*.txt
           if-no-files-found: warn
       # SOFT is not the default, so its unit tests, test_x87_certified among
       # them, run here alongside all 49 software x87 scenarios.

@@ -22,9 +22,8 @@
 # are taken from $IVP_REF_SRC (default ../ivp).  Exit code 1 if any
 # comparison violates its policy.  The reference-development build uses the
 # same Qhull as the reference and must be 49/49 identical.
-# The mainline build must differ in exactly the scenarios
-# listed by mainline_expected_differences.txt, and the mainline build with
-# IVP_EDIT_LOCALITY in exactly those of
+# Mainline must match the exact difference set selected for this Qhull
+# backend in common.sh. Both backends with IVP_EDIT_LOCALITY use
 # edit_locality_expected_differences.txt.  Debug mainline runs may differ
 # in debug text only for the scenarios of
 # mainline_debug_text_differences.txt.  The scenario list is
@@ -49,7 +48,6 @@ echo "=== Qhull: IVP_REENTRANT_QHULL=$PARITY_REENTRANT_QHULL on both engines ===
 [ $DO_REL = 0 ] && [ $DO_DBG = 0 ] && { DO_REL=1; DO_DBG=1; }
 parity_check_ref_src
 FAIL=0
-EXPECTED_MAINLINE="$HERE/mainline_expected_differences.txt"
 EXPECTED_LOCALITY="$HERE/edit_locality_expected_differences.txt"
 EXPECTED_MAINLINE_DEBUG_TEXT="$HERE/mainline_debug_text_differences.txt"
 

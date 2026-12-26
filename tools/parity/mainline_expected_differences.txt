@@ -1,9 +1,5 @@
-# Default engine behavior versus the reference engine.  Both sides use the
-# same Qhull.  With reference internals enabled all 49 scenarios
-# match; this exact 23-scenario set comes from the mainline internal-state
-# rules (history-independent ordering, cleared arenas) rather than from a
-# Qhull version difference.  IVP_EDIT_LOCALITY builds have their own set
-# (edit_locality_expected_differences.txt).
+# Stable internal state, bundled Ipion Qhull on both engines (OFF).
+# Exact set for standard Release and Debug runs without edit locality.
 springs
 rope
 motor

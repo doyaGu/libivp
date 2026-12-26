@@ -11,7 +11,8 @@ The 49 parity scenarios exercise two arithmetic modes:
 - With `IVP_REFERENCE_TARGET=NATIVE`, x87 emulation off and
   `IVP_STABLE_INTERNAL_STATE=OFF`, libivp
   is compared bit for bit with the original C++ IVP using native arithmetic
-  on the same platform. The macOS arm64 CI runs this check in Release and Debug.
+  on the same platform. The macOS arm64 CI checks both Qhull backends in
+  Release and Debug.
 - With software x87 arithmetic and transcendentals enabled, compare libivp
   trajectories across platforms using the same internal-state policy.
 
@@ -218,8 +219,9 @@ The default `IVP_STABLE_INTERNAL_STATE=OFF` preserves the reference's address
 and allocation-history sensitivity. Scheduling one world on a different
 worker does not change its result, but independently reconstructed worlds
 need not match. Select `IVP_STABLE_INTERNAL_STATE=ON` when equivalent search
-slots must agree despite those histories; it deliberately differs from the
-reference in the 23 registered native arithmetic scenarios. Use reference
+slots must agree despite those histories. With native arithmetic, this mode
+differs from the reference in 23 scenarios with bundled Qhull and 24 with
+reentrant Qhull. Only the latter includes `fast_impacts`. Use reference
 internal state and disable x87 emulation for native C++ IVP parity.
 
 ### Graphical examples
@@ -268,12 +270,16 @@ out next to this repository, a C++17 compiler and Python 3:
 
 ```bash
 git clone https://github.com/doyaGu/ivp.git ../ivp
+git -C ../ivp checkout 8edf734  # reference revision pinned by CI
 tools/regen_reference.sh     # build the reference, write tools/testdata/ref_*.jsonl
-tools/parity/check.sh        # reference-development 49/49 + mainline difference gate
+tools/parity/check.sh                    # bundled Qhull
+tools/parity/check.sh --reentrant-qhull  # Qhull 8.0.2
 ```
 
-`tools/parity/README.md` describes the checks and how to chase a
-difference down to the first differing value.
+Both commands check all 49 scenarios in Release and Debug. Reference
+internals must match every scenario. Stable internals must reproduce the
+[exact difference set for the selected backend](tools/parity/README.md).
+With edit locality enabled, both backends must reproduce the same 39 differences.
 
 ## License
 

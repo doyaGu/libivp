@@ -4,6 +4,8 @@
 #   IVP_PARITY_DIR  work directory for builds and outputs (default: build/parity)
 #   IVP_JOBS        parallel jobs (default: 8)
 
+parity_die() { echo "parity: $*" >&2; exit 1; }
+
 PARITY_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IVP_REF_SRC="${IVP_REF_SRC:-$(cd "$PARITY_REPO/.." && pwd)/ivp}"
 # Both engines default to their bundled Qhull (IVP_REENTRANT_QHULL=OFF);
@@ -12,8 +14,12 @@ IVP_REF_SRC="${IVP_REF_SRC:-$(cd "$PARITY_REPO/.." && pwd)/ivp}"
 PARITY_REENTRANT_QHULL="${PARITY_REENTRANT_QHULL:-OFF}"
 if [ "$PARITY_REENTRANT_QHULL" = ON ]; then
   IVP_PARITY_DIR="${IVP_PARITY_DIR:-$PARITY_REPO/build/parity_reentrant}"
-else
+  EXPECTED_MAINLINE="$PARITY_REPO/tools/parity/mainline_reentrant_expected_differences.txt"
+elif [ "$PARITY_REENTRANT_QHULL" = OFF ]; then
   IVP_PARITY_DIR="${IVP_PARITY_DIR:-$PARITY_REPO/build/parity}"
+  EXPECTED_MAINLINE="$PARITY_REPO/tools/parity/mainline_expected_differences.txt"
+else
+  parity_die "PARITY_REENTRANT_QHULL must be ON or OFF"
 fi
 IVP_JOBS="${IVP_JOBS:-8}"
 PARITY_SCENARIO_LIST="$PARITY_REPO/tools/scenarios.txt"
@@ -33,8 +39,6 @@ PARITY_REF_LIBS="libivp_physics.a libivp_compact_builder.a libivp_collision.a li
 # reference CMake project), used for instrumented override files.
 PARITY_OVERRIDE_FLAGS_RELEASE="-DAPPLE -DIVP_VERSION_SDK -DUNIX $PARITY_REF_DEFS -ffp-contract=off -O3 -DNDEBUG -std=c++98 -w -fno-strict-aliasing"
 PARITY_OVERRIDE_FLAGS_DEBUG="-DAPPLE -DIVP_VERSION_SDK -DUNIX $PARITY_REF_DEFS -ffp-contract=off -DDEBUG -O3 -std=c++98 -w -fno-strict-aliasing"
-
-parity_die() { echo "parity: $*" >&2; exit 1; }
 
 parity_check_ref_src() {
   [ -d "$IVP_REF_SRC/tools/ivp_reference_runner" ] ||

@@ -1,24 +1,24 @@
 # tools/parity — 与原版 IVP 的逐位对照
 
-本工具同时检查 libivp 的三个构建域：
+每次运行都让 libivp 和原版使用同一 Qhull 后端、关闭 x87 模拟，并在原版
+Release（`-ffp-contract=off`）和 Debug（定义 `DEBUG`，不定义 `NDEBUG`）下分别对照。
+下表是标准步数下逐位一致的场景数。两个构建类型各自都必须满足这份契约。
 
-- **reference-development（默认配置）：**使用
-  `IVP_STABLE_INTERNAL_STATE=OFF`，Release/Debug 必须 49/49 逐位一致。
-- **mainline：**使用 `IVP_STABLE_INTERNAL_STATE=ON`，必须恰好只有
-  `mainline_expected_differences.txt` 登记的 23 个场景不同；多一个或少一个都失败。
-  Debug 主线另外只允许 `mainline_debug_text_differences.txt` 登记的场景在调试文本上
-  不同（JSONL 仍须逐位一致），同样多一个或少一个都失败。
-- **edit-locality：**主线加 `IVP_EDIT_LOCALITY=ON`，必须恰好只有
-  `edit_locality_expected_differences.txt` 登记的 39 个场景不同。
+| Qhull 后端 | 参考模式 | 主线 | 主线 + 编辑局部性 | 主线精确差异清单 |
+|---|---:|---:|---:|---|
+| 内置 Ipion（默认） | 49/49 | 26/49 | 10/49 | [23 项](mainline_expected_differences.txt) |
+| 可重入 8.0.2 `libqhull_r` | 49/49 | 25/49 | 10/49 | [24 项](mainline_reentrant_expected_differences.txt) |
 
-三个域都对照同一个原版引擎（默认 `../ivp`）。Release 对照
-`-ffp-contract=off` 原版；Debug 对照不定义 `NDEBUG`、定义 `DEBUG` 的原版。
-两端使用同一个 Qhull：默认都是原版自带的 Qhull（`IVP_REENTRANT_QHULL=OFF`，
-libivp 的 `src/builder/qhull_ipion`）；`check.sh --reentrant-qhull` 两端都改用
-Qhull 8.0.2 `libqhull_r`，构建放在 `build/parity_reentrant`。两种 Qhull 下三个域的
-结果和登记的差异集合相同。
+参考模式使用 `IVP_STABLE_INTERNAL_STATE=OFF`。主线开启稳定内部状态，
+并按后端逐场景核对清单，新增或缺失任何一项都失败。再开启 `IVP_EDIT_LOCALITY`
+时，两端都精确核对[同一份 39 项清单](edit_locality_expected_differences.txt)。
+Debug 主线另行核对 [JSONL 相同、仅调试文本不同的清单](mainline_debug_text_differences.txt)，
+目前两个后端均为空。
 
-本目录的脚本用来构建原版、批量运行场景，并比较输出。
+两份主线清单只差 `fast_impacts`。用 CI 固定的原版复测 `efa5287` 时，内置后端已逐位
+一致，可重入后端仍从第 10 帧分叉。主线按输入计算 Qhull 舍入阈值，原版使用固定值。
+在可重入后端，这会改变倾斜板的面顺序，进而改变最小距离搜索的起始边。
+因此该场景只登记在可重入主线清单中，两个后端的编辑局部性清单均包含它。
 
 ## 准备
 
@@ -30,6 +30,7 @@ Qhull 8.0.2 `libqhull_r`，构建放在 `build/parity_reentrant`。两种 Qhull 
 
 ```bash
 git clone https://github.com/doyaGu/ivp.git ../ivp
+git -C ../ivp checkout 8edf734
 ```
 
 放在别处时用 `IVP_REF_SRC` 指定路径。构建原版需要 C++17 编译器，比较脚本需要 python3。
@@ -37,15 +38,20 @@ git clone https://github.com/doyaGu/ivp.git ../ivp
 ## 一键检查
 
 ```bash
-tools/parity/check.sh                      # release + debug
+tools/parity/check.sh                      # 内置，Release + Debug
+tools/parity/check.sh --reentrant-qhull    # 可重入，Release + Debug
 tools/parity/check.sh --release
 tools/parity/check.sh --debug
 tools/parity/check.sh --sweep "0.016666666666666666:900 0.0125:1200"   # 另加步长扫描（release）
 ```
 
-退出码为 0 表示三个域都满足各自要求。结果写在
-`build/parity/out/{release,debug}_{reference,mainline,locality}.txt`；步长扫描只比较
-reference-development 和主线，写入 `build/parity/out/sweep_*/{reference,mainline}.txt`。
+退出码为 0 表示所选检查均通过。内置后端默认使用 `build/parity`，可重入后端使用
+`build/parity_reentrant`。各自的 `out/{release,debug}_{reference,mainline,locality}.txt`
+记录逐场景结果。步长扫描只比较参考模式和主线，写入 `out/sweep_*/{reference,mainline}.txt`。
+
+macOS arm64 CI 在同一台机器上分别运行 `tools/run_verification.py --suite parity` 和
+`--suite parity-reentrant`，核对后端标识、两个构建的三组结果和最终成功标记。
+`verification-parity` 产物包含两份验证 JSON 和两个后端的逐场景报告。
 
 各项检查比较的内容：
 
@@ -53,14 +59,15 @@ reference-development 和主线，写入 `build/parity/out/sweep_*/{reference,ma
 |---|---|
 | release | 三个构建域各自的 JSONL 帧（pos、quat、lin_vel、ang_vel 逐位）、stdout 中的非 JSON 行、stderr、退出码 |
 | debug | 三个构建域各自的 JSONL 帧、调试输出文本、stderr 中 `ASSERTION FAILURE: <expr>` 报告序列、退出码 |
-| sweep | 两个构建域中每个场景在给定步长和步数下的 JSONL 帧；主线差异必须是登记集合的子集，因为不同步数可能尚未到达首个分叉 |
+| sweep | 两个构建域中每个场景在给定步长和步数下的 JSONL 帧；主线差异必须是所选后端登记集合的子集，因为不同步数可能尚未到达首个分叉 |
 
 ## 环境变量
 
 | 变量 | 默认值 | 作用 |
 |---|---|---|
 | `IVP_REF_SRC` | `../ivp` | 原版源码 |
-| `IVP_PARITY_DIR` | `build/parity` | 构建和输出目录 |
+| `PARITY_REENTRANT_QHULL` | `OFF` | `ON` 与 `--reentrant-qhull` 等效 |
+| `IVP_PARITY_DIR` | 按后端选择 | 覆盖构建和输出目录，两个后端请分开指定 |
 | `IVP_JOBS` | 8 | 并行数 |
 | `SCENARIOS` | 全部 | 以空格分隔的场景子集 |
 
@@ -99,6 +106,6 @@ reference-development 和主线，写入 `build/parity/out/sweep_*/{reference,ma
 - **runner 的位置：**原版 runner 不能和 libivp 的 `test_scenarios` 放在同一目录，否则它会改为调用后者
   （`main.cxx` 中的 `run_c17_test_scenarios`）。本目录的脚本把两者分开放置。
 - **与 regen_reference.sh 的关系：**`tools/regen_reference.sh` 生成的是仓库里的参考数据（`tools/testdata`，strict release）。
-  这里的脚本只在 `build/parity` 下生成临时输出，不改动仓库内容。
+  这里的脚本只在各自的构建目录下生成临时输出，不改动仓库内容。
 - **平台：**逐位一致在 macOS arm64 上验证过。覆盖文件的编译选项（`-DAPPLE -DUNIX`）定义在 `common.sh` 中，
   其它平台需要按原版 CMake 生成的选项调整。

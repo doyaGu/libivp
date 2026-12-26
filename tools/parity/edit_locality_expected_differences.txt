@@ -1,7 +1,5 @@
-# Default engine with IVP_EDIT_LOCALITY versus the reference engine.  The
-# 24 scenarios of mainline_expected_differences.txt plus the 15 whose
-# trajectories change because movement checks are paced per simulation unit
-# instead of by the reference's shared countdown.
+# Stable internal state with IVP_EDIT_LOCALITY, both Qhull backends.
+# Exact set for standard Release and Debug runs, including fast_impacts.
 springs
 rope
 motor
