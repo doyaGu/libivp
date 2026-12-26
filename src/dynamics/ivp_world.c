@@ -2652,7 +2652,7 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
     }
 
     ivp_world_snapshot_t *snap =
-        (ivp_world_snapshot_t *)ivp_world_aligned64_alloc(sizeof(*snap));
+        (ivp_world_snapshot_t *)ivp_host_aligned64_alloc(sizeof(*snap));
     if (!snap) {
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
         return NULL;
@@ -2666,7 +2666,7 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
         ivp_shape_t **tmp = (ivp_shape_t **)ivp_alloc(
             host, (size_t)ws->body_count * sizeof(*tmp));
         if (!tmp) {
-            ivp_world_aligned64_free(snap, sizeof(*snap));
+            ivp_host_aligned64_free(snap, sizeof(*snap));
             ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
             return NULL;
         }
@@ -2690,7 +2690,7 @@ ivp_world_snapshot_t *ivp_world_capture_with_parent(ivp_world_t *world,
                 host, unique_shapes * sizeof(*snap->shapes));
             if (!snap->shapes) {
                 ivp_free(host, tmp, (size_t)ws->body_count * sizeof(*tmp));
-                ivp_world_aligned64_free(snap, sizeof(*snap));
+                ivp_host_aligned64_free(snap, sizeof(*snap));
                 ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
                 return NULL;
             }
@@ -2915,7 +2915,7 @@ void ivp_world_snapshot_release(ivp_world_snapshot_t *snap)
                      snap->soft_mesh_count * sizeof(*snap->soft_meshes));
         }
 #endif
-        ivp_world_aligned64_free(snap, sizeof(*snap));
+        ivp_host_aligned64_free(snap, sizeof(*snap));
     }
 }
 

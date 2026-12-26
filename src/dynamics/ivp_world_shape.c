@@ -10,38 +10,12 @@
 #include <ivp/geometry/ivp_edge_weld.h>
 #include <ivp/geometry/ivp_qbvh.h>
 
+#include "base/ivp_reloc_internal.h"
 #include "dynamics/ivp_world_shape_internal.h"
 #include "math/ivp_finite.h"
 
 #include <math.h>
 #include <string.h>
-
-/* ── Portable 64-byte aligned host allocation ───────────────────────────── */
-
-void *ivp_world_aligned64_alloc(size_t size)
-{
-    const ivp_allocator_t *host = ivp_default_allocator();
-    const size_t align = 64u;
-    const size_t total = size + align + sizeof(void *);
-    unsigned char *raw = (unsigned char *)ivp_alloc(host, total);
-    if (!raw) return NULL;
-    uintptr_t addr = (uintptr_t)(raw + sizeof(void *));
-    uintptr_t aligned = (addr + (align - 1u)) & ~(align - 1u);
-    void **back = (void **)(aligned - sizeof(void *));
-    *back = raw;
-    memset((void *)aligned, 0, size);
-    return (void *)aligned;
-}
-
-void ivp_world_aligned64_free(void *ptr, size_t size)
-{
-    if (!ptr) return;
-    const ivp_allocator_t *host = ivp_default_allocator();
-    const size_t align = 64u;
-    const size_t total = size + align + sizeof(void *);
-    void **back = (void **)((uintptr_t)ptr - sizeof(void *));
-    ivp_free(host, *back, total);
-}
 
 /* ── Procedural single-convex regular N-gon prism builder ───────────────── */
 
@@ -111,7 +85,7 @@ ivp_shape_t *ivp_shape_create_ball(ivp_real_t radius, ivp_result_t *result)
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
-    ivp_shape_t *shape = (ivp_shape_t *)ivp_world_aligned64_alloc(sizeof(*shape));
+    ivp_shape_t *shape = (ivp_shape_t *)ivp_host_aligned64_alloc(sizeof(*shape));
     if (!shape) {
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
         return NULL;
@@ -136,7 +110,7 @@ ivp_shape_t *ivp_shape_create_polygon_rounded(ivp_compact_surface_t *surface,
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
-    ivp_shape_t *shape = (ivp_shape_t *)ivp_world_aligned64_alloc(sizeof(*shape));
+    ivp_shape_t *shape = (ivp_shape_t *)ivp_host_aligned64_alloc(sizeof(*shape));
     if (!shape) {
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
         return NULL;
@@ -162,7 +136,7 @@ ivp_shape_t *ivp_shape_create_polygon_rounded(ivp_compact_surface_t *surface,
                 ivp_surman_polygon_set_qbvh(&shape->poly_surman, NULL);
                 ivp_qbvh_destroy(shape->qbvh, ivp_default_allocator());
             }
-            ivp_world_aligned64_free(shape, sizeof(*shape));
+            ivp_host_aligned64_free(shape, sizeof(*shape));
             ivp_result_set(result, wrc == IVP_OK ? IVP_ERR_OUT_OF_MEMORY : wrc);
             return NULL;
         }
@@ -395,7 +369,7 @@ ivp_shape_t *ivp_shape_create_from_raw_internal(const ivp_shape_raw_desc_t *desc
         return NULL;
     }
     const ivp_allocator_t *alloc = ivp_default_allocator();
-    ivp_shape_t *shape = (ivp_shape_t *)ivp_world_aligned64_alloc(sizeof(*shape));
+    ivp_shape_t *shape = (ivp_shape_t *)ivp_host_aligned64_alloc(sizeof(*shape));
     if (!shape) {
         if (desc->weld_owned) ivp_edge_weld_destroy(desc->weld_owned, alloc);
         if (desc->qbvh_owned) ivp_qbvh_destroy(desc->qbvh_owned, alloc);
@@ -461,7 +435,7 @@ void ivp_shape_release(ivp_shape_t *shape)
         if (shape->owns_surface && shape->surface) {
             ivp_compact_surface_free(ivp_default_allocator(), shape->surface);
         }
-        ivp_world_aligned64_free(shape, sizeof(*shape));
+        ivp_host_aligned64_free(shape, sizeof(*shape));
     }
 }
 

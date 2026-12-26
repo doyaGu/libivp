@@ -14,8 +14,42 @@
 #ifndef IVP_RELOC_INTERNAL_H
 #define IVP_RELOC_INTERNAL_H
 
+#include <ivp/base/ivp_allocator.h>
+
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+typedef struct ivp_no_reloc_span {
+    size_t start; /* inclusive byte offset inside arena */
+    size_t end;   /* exclusive byte offset inside arena */
+} ivp_no_reloc_span_t;
+
+static inline void *ivp_host_aligned64_alloc(size_t size)
+{
+    const ivp_allocator_t *host = ivp_default_allocator();
+    const size_t align = 64u;
+    if (size > SIZE_MAX - align - sizeof(void *)) return NULL;
+    const size_t total = size + align + sizeof(void *);
+    unsigned char *raw = (unsigned char *)ivp_alloc(host, total);
+    if (!raw) return NULL;
+    const uintptr_t addr = (uintptr_t)(raw + sizeof(void *));
+    const uintptr_t aligned = (addr + (align - 1u)) & ~(align - 1u);
+    void **back = (void **)(aligned - sizeof(void *));
+    *back = raw;
+    memset((void *)aligned, 0, size);
+    return (void *)aligned;
+}
+
+static inline void ivp_host_aligned64_free(void *ptr, size_t size)
+{
+    if (!ptr) return;
+    const ivp_allocator_t *host = ivp_default_allocator();
+    const size_t align = 64u;
+    const size_t total = size + align + sizeof(void *);
+    void **back = (void **)((uintptr_t)ptr - sizeof(void *));
+    ivp_free(host, *back, total);
+}
 
 #if defined(_MSC_VER)
 #define IVP_RELOC_THREAD_LOCAL __declspec(thread)

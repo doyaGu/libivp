@@ -39,10 +39,6 @@ typedef struct ivp_shape_raw_desc {
     ivp_edge_weld_t       *weld_owned;
 } ivp_shape_raw_desc_t;
 
-/* Portable 64-byte aligned host allocation shared by shapes and snapshots. */
-void *ivp_world_aligned64_alloc(size_t size);
-void  ivp_world_aligned64_free(void *ptr, size_t size);
-
 const ivp_qbvh_t *ivp_shape_get_qbvh_internal(const ivp_shape_t *shape);
 
 /* Construct an immutable ivp_shape_t taking ownership of desc->surface_owned,

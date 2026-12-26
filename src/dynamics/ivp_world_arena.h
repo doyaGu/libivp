@@ -6,6 +6,7 @@
 
 #include <ivp/base/ivp_allocator.h>
 #include <ivp/base/ivp_result.h>
+#include "base/ivp_reloc_internal.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -18,11 +19,6 @@
 #define IVP_MAX_NO_RELOC_SPANS 8u
 
 typedef struct ivp_world_arena ivp_world_arena_t;
-
-typedef struct ivp_no_reloc_span {
-    size_t start; /* inclusive byte offset inside arena */
-    size_t end;   /* exclusive byte offset inside arena */
-} ivp_no_reloc_span_t;
 
 typedef struct ivp_cow_page {
     atomic_uint_fast32_t refcount;
