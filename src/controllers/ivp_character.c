@@ -15,6 +15,7 @@
 #include <ivp/dynamics/ivp_core.h>
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_object.h>
+#include <ivp/math/ivp_fast_math.h>
 #include <ivp/math/ivp_transform.h>
 
 #include "collision/ivp_ov_query.h"
@@ -204,8 +205,8 @@ static void kcc_build_basis(const double up_in[3],
     kcc_cross(u, f0, r0);
     (void)kcc_norm(r0);
 
-    const double c = cos(yaw);
-    const double s = sin(yaw);
+    const double c = ivp_cosd(yaw);
+    const double s = ivp_sind(yaw);
     for (int k = 0; k < 3; ++k) {
         out_right[k] = kcc_canon(c * r0[k] - s * f0[k]);
         out_up[k]    = u[k];
@@ -672,7 +673,7 @@ static void kcc_carry_with_support(const ivp_environment_t *env,
             kcc_cross(f_cur, f_rot, cr);
             const double sin_dy = kcc_dot(cr, u_cur);
             const double cos_dy = kcc_dot(f_cur, f_rot);
-            delta_yaw = atan2(sin_dy, cos_dy);
+            delta_yaw = ivp_atan2d(sin_dy, cos_dy);
         }
         if (dt > 1.0e-9) {
             const double psi_dt = ivp_env_get_delta_psi_time(env);
@@ -2354,7 +2355,7 @@ ivp_result_t ivp_character_create(ivp_environment_t *env,
     n->max_slope_rad = (double)desc->max_slope_rad;
     if (n->max_slope_rad < 0.0) n->max_slope_rad = 0.0;
     if (n->max_slope_rad > 1.55) n->max_slope_rad = 1.55;
-    n->cos_max_slope = cos(n->max_slope_rad);
+    n->cos_max_slope = ivp_cosd(n->max_slope_rad);
     n->step_height = (double)desc->step_height > 0.0 ? (double)desc->step_height : 0.0;
     n->step_down_height = (double)desc->step_down_height > 0.0 ? (double)desc->step_down_height : 0.0;
     n->skin_width = (double)desc->skin_width;

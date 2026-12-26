@@ -31,6 +31,9 @@
 #endif
 #if IVP_ENABLE_CHARACTER
 #include <ivp/controllers/ivp_character.h>
+#include <ivp/math/ivp_fast_math.h>
+#include "controllers/ivp_character_internal.h"
+#include "dynamics/ivp_env_pipeline.h"
 #endif
 
 #include <float.h>
@@ -1404,6 +1407,34 @@ IVP_TEST(kcc_tet_support_survives_face_compaction_and_clears_on_delete)
 }
 #endif
 
+IVP_TEST(kcc_basis_and_slope_use_selected_math)
+{
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    IVP_ASSERT_NOT_NULL(env);
+    ivp_character_desc_t cd;
+    ivp_character_desc_init(&cd);
+    cd.use_explicit_up = true;
+    cd.up_dir_ws = ivp_vec3r(0, 1, 0);
+    /* With +Y up the initial forward is +Z. Check the actual capsule frame
+     * and double slope cutoff without a quaternion round trip. */
+    for (int i = 1; i <= 96; ++i) {
+        cd.yaw = cd.max_slope_rad = (ivp_real_t)i / 64;
+        ivp_character_handle_t ch;
+        IVP_ASSERT_EQ(ivp_character_create(env, &cd, &ch), IVP_OK);
+        ivp_transform_r_t pose;
+        IVP_ASSERT_TRUE(ivp_char_eval_capsule_at(env, ch.slot, 0, true, &pose,
+                                                 NULL, NULL, NULL, NULL));
+        IVP_ASSERT_EQ(pose.rot.rows[0].k[2], (ivp_real_t)ivp_sind(cd.yaw));
+        IVP_ASSERT_EQ(pose.rot.rows[2].k[2], (ivp_real_t)ivp_cosd(cd.yaw));
+        IVP_ASSERT_EQ(env->pl->char_system->chars[ch.slot].num.cos_max_slope,
+                      ivp_cosd(cd.max_slope_rad));
+        IVP_ASSERT_EQ(ivp_character_destroy(env, ch), IVP_OK);
+    }
+    ivp_environment_destroy(env);
+}
+
 IVP_TEST(kcc_handoff_inherits_platform_motion)
 {
     ivp_world_t *w = make_yup_world(8u);
@@ -1847,8 +1878,19 @@ IVP_TEST(kcc_platform_and_synchronous_two_way_rigid_coupling)
         double t = (double)i * dt;
         ivp_vec3r_t ppos = ivp_vec3r((ivp_real_t)(vx * t), IVP_REAL(0.0), IVP_REAL(0.0));
         ivp_quatr_t pq = make_axis_angle_quat(0.0, 1.0, 0.0, omega * t);
-        ivp_world_body_beam(w, plat, &ppos, &pq, true);
+        IVP_ASSERT_EQ(ivp_world_body_beam(w, plat, &ppos, &pq, true), IVP_OK);
         IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        if (i == 1) {
+            /* From rest on an unrotated platform the yaw is the heading
+             * of its normalized +Z axis, using the selected math backend. */
+            ivp_transform_r_t pose;
+            IVP_ASSERT_EQ(ivp_world_body_get_transform_at(w, plat, &pose), IVP_OK);
+            const double x = pose.rot.rows[0].k[2], z = pose.rot.rows[2].k[2];
+            const double inv = 1.0 / sqrt(x * x + z * z);
+            ivp_world_char_state_t carried;
+            IVP_ASSERT_EQ(ivp_world_character_get_state(w, ch_plat, &carried), IVP_OK);
+            IVP_ASSERT_EQ(carried.yaw, (ivp_real_t)ivp_atan2d(x * inv, z * inv));
+        }
     }
     ivp_world_char_state_t st1;
     ivp_world_character_get_state(w, ch_plat, &st1);
@@ -2574,6 +2616,7 @@ int main(void)
 #if IVP_ENABLE_SOFTBODY
     IVP_REGISTER(kcc_tet_support_survives_face_compaction_and_clears_on_delete);
 #endif
+    IVP_REGISTER(kcc_basis_and_slope_use_selected_math);
     IVP_REGISTER(kcc_handoff_inherits_platform_motion);
     IVP_REGISTER(kcc_inactive_pose_does_not_replay_last_step);
     IVP_REGISTER(kcc_wall_impact_applied_once);
