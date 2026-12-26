@@ -2193,102 +2193,65 @@ void ivp_mindist_mgr_enable_collision_detection_for_object(ivp_mindist_mgr_t *mm
 #if IVP_ENABLE_TERRAIN
 /* ── Surgical local region invalidation for mutable tiled terrain ───────── */
 
-static void region_push_watcher(ivp_region_invalidation_t *inv, ivp_oo_watcher_t *w)
+static void region_record_partner(ivp_region_partners_t *list, const ivp_object_t *obj)
 {
-    for (uint32_t i = 0u; i < inv->watcher_count; ++i) {
-        if (inv->watchers[i] == w) return;
-    }
-    if (inv->watcher_count == inv->watcher_cap) {
+    const uint64_t key = ivp_object_order_key(obj);
+    uint32_t at = list->count;
+    while (at && list->items[at - 1u].order > key) --at;
+    if (at && list->items[at - 1u].order == key) return;
+
+    if (list->count == list->capacity) {
         const ivp_allocator_t *alloc = ivp_default_allocator();
-        const uint32_t new_cap = inv->watcher_cap ? inv->watcher_cap * 2u : 64u;
-        ivp_oo_watcher_t **arr = (ivp_oo_watcher_t **)ivp_alloc(
-            alloc, (size_t)new_cap * sizeof(*arr));
-        if (!arr) {
-            inv->watcher_oom = true;
+        const uint32_t capacity = list->capacity * 2u;
+        ivp_region_partner_t *items = ivp_alloc(alloc, (size_t)capacity * sizeof(*items));
+        if (!items) {
+            list->oom = true;
             return;
         }
-        if (inv->watcher_count > 0u) {
-            memcpy(arr, inv->watchers, (size_t)inv->watcher_count * sizeof(*arr));
-        }
-        if (inv->using_heap) {
-            ivp_free(alloc, inv->watchers, (size_t)inv->watcher_cap * sizeof(*arr));
-        }
-        inv->watchers = arr;
-        inv->watcher_cap = new_cap;
-        inv->using_heap = true;
+        memcpy(items, list->items, (size_t)list->count * sizeof(*items));
+        if (list->items != list->local)
+            ivp_free(alloc, list->items, (size_t)list->capacity * sizeof(*items));
+        list->items = items;
+        list->capacity = capacity;
     }
-    inv->watchers[inv->watcher_count++] = w;
+    memmove(list->items + at + 1u, list->items + at,
+            (size_t)(list->count - at) * sizeof(*list->items));
+    list->items[at].handle = ivp_environment_get_object_handle(obj);
+    list->items[at].order = key;
+    ++list->count;
+}
+
+static void region_clear_partners(ivp_region_partners_t *list)
+{
+    if (list->items != list->local)
+        ivp_free(ivp_default_allocator(), list->items, (size_t)list->capacity * sizeof(*list->items));
+    list->items = list->local;
+    list->capacity = IVP_REGION_INLINE_WATCHERS;
+    list->count = 0u;
+    list->oom = false;
 }
 
 static void region_push_body(ivp_region_invalidation_t *inv, ivp_object_t *obj)
 {
-    if (!obj || obj == inv->terrain_obj || !obj->physical_core ||
-        obj->physical_core->physical_unmoveable) {
-        return;
-    }
-    for (uint32_t i = 0u; i < inv->body_count; ++i) {
-        if (inv->bodies[i] == obj) return;
-    }
-    if (inv->body_count == inv->body_cap) {
-        const ivp_allocator_t *alloc = ivp_default_allocator();
-        const uint32_t new_cap = inv->body_cap ? inv->body_cap * 2u : 64u;
-        ivp_object_t **arr = (ivp_object_t **)ivp_alloc(
-            alloc, (size_t)new_cap * sizeof(*arr));
-        if (!arr) {
-            inv->body_oom = true;
+    if (obj && obj != inv->terrain_obj && obj->physical_core && !obj->physical_core->physical_unmoveable)
+        region_record_partner(&inv->wake, obj);
+}
+
+static void region_refresh_watcher(ivp_object_t *terrain, ivp_object_handle_t partner)
+{
+    ivp_object_t *other = ivp_environment_get_object_by_handle(terrain->owner, partner);
+    if (!other || !other->ov_element) return;
+    /* Both objects register the pair. Search the partner's current list
+     * rather than rescanning all pairs on a large terrain for each edit. */
+    const ivp_coll_fvector_t *pairs = &other->ov_element->collision_fvector;
+    for (int i = 0; i < pairs->n; ++i) {
+        ivp_collision_t *coll = pairs->elems[i];
+        if (!coll || coll->cvt != &oo_collision_vt) continue;
+        ivp_oo_watcher_t *w = (ivp_oo_watcher_t *)coll;
+        if (w->synapses[0].object == terrain || w->synapses[1].object == terrain) {
+            oo_hull_limit_exceeded(w);
             return;
         }
-        if (inv->body_count > 0u) {
-            memcpy(arr, inv->bodies, (size_t)inv->body_count * sizeof(*arr));
-        }
-        if (inv->bodies_using_heap) {
-            ivp_free(alloc, inv->bodies, (size_t)inv->body_cap * sizeof(*arr));
-        }
-        inv->bodies = arr;
-        inv->body_cap = new_cap;
-        inv->bodies_using_heap = true;
-    }
-    inv->bodies[inv->body_count++] = obj;
-}
-
-static uint64_t region_watcher_order_key(const ivp_oo_watcher_t *w,
-                                         const ivp_object_t *terrain_obj)
-{
-    if (!w) return UINT64_MAX;
-    const ivp_object_t *other = (w->synapses[0].object == terrain_obj)
-                                    ? w->synapses[1].object
-                                    : w->synapses[0].object;
-    return other ? ivp_object_order_key(other) : UINT64_MAX;
-}
-
-static void region_sort_watchers(ivp_oo_watcher_t **watchers,
-                                 uint32_t count,
-                                 const ivp_object_t *terrain_obj)
-{
-    for (uint32_t i = 1u; i < count; ++i) {
-        ivp_oo_watcher_t *cur = watchers[i];
-        const uint64_t key = region_watcher_order_key(cur, terrain_obj);
-        uint32_t j = i;
-        while (j > 0u && region_watcher_order_key(watchers[j - 1u], terrain_obj) > key) {
-            watchers[j] = watchers[j - 1u];
-            j--;
-        }
-        watchers[j] = cur;
-    }
-}
-
-static void region_sort_bodies(ivp_object_t **bodies, uint32_t count)
-{
-    for (uint32_t i = 1u; i < count; ++i) {
-        ivp_object_t *cur = bodies[i];
-        const uint64_t key = cur ? ivp_object_order_key(cur) : UINT64_MAX;
-        uint32_t j = i;
-        while (j > 0u &&
-               (bodies[j - 1u] ? ivp_object_order_key(bodies[j - 1u]) : UINT64_MAX) > key) {
-            bodies[j] = bodies[j - 1u];
-            j--;
-        }
-        bodies[j] = cur;
     }
 }
 
@@ -2414,10 +2377,9 @@ void ivp_mindist_region_begin_invalidation(ivp_region_invalidation_t *inv,
 {
     memset(inv, 0, sizeof(*inv));
     inv->terrain_obj = terrain_obj;
-    inv->watchers = inv->inline_watchers;
-    inv->watcher_cap = IVP_REGION_INLINE_WATCHERS;
-    inv->bodies = inv->inline_bodies;
-    inv->body_cap = IVP_REGION_INLINE_WATCHERS;
+    inv->refresh.items = inv->refresh.local;
+    inv->wake.items = inv->wake.local;
+    inv->refresh.capacity = inv->wake.capacity = IVP_REGION_INLINE_WATCHERS;
     if (!terrain_obj || !terrain_obj->owner || !region || !region->count) return;
 
     struct ivp_environment *env = terrain_obj->owner;
@@ -2506,7 +2468,7 @@ void ivp_mindist_region_begin_invalidation(ivp_region_invalidation_t *inv,
             }
 
             if (touched || region_overlaps_body(inv, other)) {
-                region_push_watcher(inv, w);
+                region_record_partner(&inv->refresh, other);
                 region_push_body(inv, other);
             }
         }
@@ -2543,7 +2505,7 @@ void ivp_mindist_region_end_invalidation(ivp_region_invalidation_t *inv)
         }
     }
 
-    if (inv->watcher_oom && tobj && tobj->ov_element) {
+    if (inv->refresh.oom && tobj && tobj->ov_element) {
         /* OOM fallback: safely refresh every active OO watcher on terrain_obj */
         ivp_ov_element_t *ov = tobj->ov_element;
         for (int i = ov->collision_fvector.n - 1; i >= 0; --i) {
@@ -2554,18 +2516,15 @@ void ivp_mindist_region_end_invalidation(ivp_region_invalidation_t *inv)
             }
         }
     } else {
-        region_sort_watchers(inv->watchers, inv->watcher_count, tobj);
-        for (uint32_t i = 0u; i < inv->watcher_count; ++i) {
-            ivp_oo_watcher_t *w = inv->watchers[i];
-            if (w) oo_hull_limit_exceeded(w);
-        }
+        for (uint32_t i = 0u; i < inv->refresh.count; ++i)
+            region_refresh_watcher(tobj, inv->refresh.items[i].handle);
     }
 
-    region_sort_bodies(inv->bodies, inv->body_count);
-    for (uint32_t i = 0u; i < inv->body_count; ++i) {
-        region_wake_body_now(inv->bodies[i], &inv->woken_bodies);
+    for (uint32_t i = 0u; i < inv->wake.count; ++i) {
+        ivp_object_t *other = ivp_environment_get_object_by_handle(tobj->owner, inv->wake.items[i].handle);
+        region_wake_body_now(other, &inv->woken_bodies);
     }
-    if (inv->body_oom && tobj && tobj->owner && tobj->owner->pl && tobj->owner->pl->ov_tree.root) {
+    if (inv->wake.oom && tobj && tobj->owner && tobj->owner->pl && tobj->owner->pl->ov_tree.root) {
         /* OOM fallback: wake every movable body overlapping dirty region directly */
         region_ov_ctx_t wctx = { &tobj->owner->pl->ov_tree, inv, true };
         ivp_ov_query_visit_objects(wctx.tree, wctx.tree->root, IVP_OV_QUERY_FORWARD,
@@ -2573,23 +2532,7 @@ void ivp_mindist_region_end_invalidation(ivp_region_invalidation_t *inv)
                                    region_ov_visit_obj, &wctx);
     }
 
-    if (inv->using_heap && inv->watchers) {
-        ivp_free(ivp_default_allocator(), inv->watchers,
-                 (size_t)inv->watcher_cap * sizeof(*inv->watchers));
-    }
-    if (inv->bodies_using_heap && inv->bodies) {
-        ivp_free(ivp_default_allocator(), inv->bodies,
-                 (size_t)inv->body_cap * sizeof(*inv->bodies));
-    }
-    inv->watchers = NULL;
-    inv->watcher_count = 0u;
-    inv->watcher_cap = 0u;
-    inv->using_heap = false;
-    inv->watcher_oom = false;
-    inv->bodies = NULL;
-    inv->body_count = 0u;
-    inv->body_cap = 0u;
-    inv->bodies_using_heap = false;
-    inv->body_oom = false;
+    region_clear_partners(&inv->refresh);
+    region_clear_partners(&inv->wake);
 }
 #endif /* IVP_ENABLE_TERRAIN */

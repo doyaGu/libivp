@@ -11,6 +11,7 @@
 
 #include <ivp/base/ivp_types.h>
 #include <ivp/collision/ivp_collision_core.h>
+#include <ivp/dynamics/ivp_handle.h>
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/geometry/ivp_compact_edge.h>
 #include <ivp/math/ivp_transform.h>
@@ -41,24 +42,28 @@ bool ivp_region_tile_overlaps_aabb(const ivp_transform_r_t *pose,
                                   const ivp_dirty_tile_box_t *tile,
                                   const double min_ws[3], const double max_ws[3]);
 
+/* Rechecking a growing terrain can delete a collision and its watcher.
+ * Keep partner identities across that callback boundary, in creation order. */
+typedef struct ivp_region_partner {
+    ivp_object_handle_t handle;
+    uint64_t order;
+} ivp_region_partner_t;
+
+typedef struct ivp_region_partners {
+    ivp_region_partner_t local[IVP_REGION_INLINE_WATCHERS];
+    ivp_region_partner_t *items;
+    uint32_t count, capacity;
+    bool oom;
+} ivp_region_partners_t;
+
 typedef struct ivp_region_invalidation {
     ivp_object_t      *terrain_obj;
     const ivp_dirty_region_t *region;
     double             margin;
     double             dirty_min_ws[3];
     double             dirty_max_ws[3];
-    ivp_oo_watcher_t  *inline_watchers[IVP_REGION_INLINE_WATCHERS];
-    ivp_oo_watcher_t **watchers;
-    uint32_t           watcher_count;
-    uint32_t           watcher_cap;
-    bool               using_heap;
-    bool               watcher_oom;
-    ivp_object_t      *inline_bodies[IVP_REGION_INLINE_WATCHERS];
-    ivp_object_t     **bodies;
-    uint32_t           body_count;
-    uint32_t           body_cap;
-    bool               bodies_using_heap;
-    bool               body_oom;
+    ivp_region_partners_t refresh;
+    ivp_region_partners_t wake;
     uint32_t           invalidated_contacts;
     uint32_t           invalidated_mindists;
     uint32_t           woken_bodies;

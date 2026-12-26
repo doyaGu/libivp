@@ -1291,6 +1291,56 @@ static void record_terrain_deletion(void *ctx, const ivp_friction_event_t *event
     ++log->count;
 }
 
+static bool terrain_pair_enabled(const ivp_object_t *a, const ivp_object_t *b, void *ctx)
+{
+    (void)a;
+    (void)b;
+    return *(const bool *)ctx;
+}
+
+IVP_TEST(terrain_growth_rechecks_filtered_watcher)
+{
+    bool enabled = true;
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    cfg.collision_filter = ivp_collision_filter_callback(terrain_pair_enabled, &enabled);
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    IVP_ASSERT_NOT_NULL(env);
+    ivp_surman_mutable_tiles_desc_t d;
+    ivp_surman_mutable_tiles_desc_init(&d);
+    d.tiles_x = d.tiles_y = d.tiles_z = 1;
+    for (int k = 0; k < 3; ++k) {
+        d.tile_size[k] = 2;
+        d.origin_os[k] = -1;
+    }
+    ivp_surman_mutable_tiles_t sm;
+    IVP_ASSERT_EQ(ivp_surman_mutable_tiles_init(&sm, &d, NULL), IVP_OK);
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_POLYGON;
+    t.physical_unmoveable = true;
+    t.start_in_simulation = false;
+    ivp_object_t *ground = ivp_environment_create_object(env, &t, &sm.base);
+    IVP_ASSERT_NOT_NULL(ground);
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_BALL;
+    t.ball_radius = IVP_REAL(0.5);
+    t.position = ivp_vec3r(0, -1, 0);
+    IVP_ASSERT_NOT_NULL(ivp_environment_create_object(env, &t, NULL));
+    IVP_ASSERT_EQ(ground->ov_element->collision_fvector.n, 1);
+
+    /* Expanding the OV sphere rechecks the filter during the tile edit. */
+    enabled = false;
+    ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_create_from_surface(
+        ivp_build_box_surface(NULL, 1, 5, 1), true, false, false, NULL);
+    IVP_ASSERT_NOT_NULL(tile);
+    IVP_ASSERT_EQ(ivp_environment_mutable_terrain_set_tile(env, ground, 0, 0, 0, tile), IVP_OK);
+    IVP_ASSERT_EQ(ground->ov_element->collision_fvector.n, 0);
+    ivp_terrain_tile_release(tile);
+    ivp_environment_destroy(env);
+    ivp_surman_mutable_tiles_destroy(&sm);
+}
+
 IVP_TEST(terrain_edit_orders_friction_events_before_next_psi)
 {
     ivp_environment_t *env = strong_gravity_environment_create();
@@ -2224,6 +2274,7 @@ int main(void)
     IVP_REGISTER(worker_count_does_not_change_visible_state);
     IVP_REGISTER(relocated_and_shared_geometry_do_not_change_visible_state);
 #if IVP_ENABLE_TERRAIN
+    IVP_REGISTER(terrain_growth_rechecks_filtered_watcher);
     IVP_REGISTER(terrain_edit_orders_friction_events_before_next_psi);
 #endif
     IVP_REGISTER(friction_ties_use_contact_creation_sequence);
