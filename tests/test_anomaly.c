@@ -3,9 +3,13 @@
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/dynamics/ivp_core.h>
+#include <ivp/builder/ivp_build_surface.h>
 #include <ivp/collision/ivp_hull_mgr.h>
+#include <ivp/diagnostics/ivp_statistic_manager.h>
+#include <ivp/geometry/ivp_surman.h>
 #include <ivp/math/ivp_vec3.h>
 #include <ivp/math/ivp_quat.h>
+#include <limits.h>
 #include <math.h>
 
 /* Callback tracking for tests */
@@ -357,6 +361,89 @@ IVP_TEST(anomaly_hull_check_budget) {
     }
 }
 
+IVP_TEST(anomaly_wedged_body_collision_cap_no_overflow) {
+    /* Exercise the same per-core increments as the anomaly API, including
+     * the reference short conversion and the full mainline limit. */
+    ivp_environment_t *env0 = create_test_env();
+    ivp_object_t *obj0 = create_test_object(env0);
+    ivp_anomaly_manager_t mgr;
+    ivp_anomaly_config_t config;
+    ivp_anomaly_config_init(&config);
+    ivp_anomaly_manager_init(&mgr, &config);
+    IVP_ASSERT_EQ(config.max_collisions_per_psi, 70000);
+    for (int i = 0; i < config.max_collisions_per_psi; ++i) {
+        IVP_ASSERT_TRUE(ivp_anomaly_manager_count_collision(&mgr, obj0));
+#if !IVP_STABLE_INTERNAL_STATE
+        IVP_ASSERT_EQ(obj0->physical_core->impacts_since_last_PSI, (short)(i + 1));
+#endif
+    }
+#if IVP_STABLE_INTERNAL_STATE
+    IVP_ASSERT_EQ(obj0->physical_core->impacts_since_last_PSI, config.max_collisions_per_psi);
+    IVP_ASSERT_FALSE(ivp_anomaly_manager_count_collision(&mgr, obj0));
+#endif
+    ivp_environment_destroy(env0);
+
+    /* Wedge a 0.52m-diameter ball into a 0.35m static wall slot and verify
+     *    max_collisions_per_psi cleanly pauses the body for the PSI instead of
+     *    spinning through millions of impacts. */
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    cfg.delta_psi_time = IVP_REAL(1.0) / IVP_REAL(60.0);
+    ivp_vec3r_set(&cfg.gravity, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+#if IVP_STABLE_INTERNAL_STATE
+    cfg.anomaly_config.max_collisions_per_psi = SHRT_MAX + 1;
+#else
+    cfg.anomaly_config.max_collisions_per_psi = 256;
+#endif
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    IVP_ASSERT_TRUE(env != NULL);
+
+    ivp_compact_surface_t *wall_surf = ivp_build_box_surface(NULL, 1.0f, 1.0f, 0.5f);
+    IVP_ASSERT_TRUE(wall_surf != NULL);
+    ivp_surman_polygon_t wall_sm0, wall_sm1;
+    ivp_surman_polygon_init(&wall_sm0, wall_surf);
+    ivp_surman_polygon_init(&wall_sm1, wall_surf);
+
+    ivp_object_template_t wt;
+    ivp_object_template_init(&wt);
+    wt.type = IVP_OBJECT_POLYGON;
+    wt.mass = IVP_REAL(1e6);
+    wt.physical_unmoveable = true;
+    wt.start_in_simulation = false;
+    ivp_vec3r_set(&wt.position, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(-0.675));
+    IVP_ASSERT_TRUE(ivp_environment_create_object(env, &wt, &wall_sm0.base) != NULL);
+    ivp_vec3r_set(&wt.position, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.675));
+    IVP_ASSERT_TRUE(ivp_environment_create_object(env, &wt, &wall_sm1.base) != NULL);
+
+    ivp_object_template_t bt;
+    ivp_object_template_init(&bt);
+    bt.type = IVP_OBJECT_BALL;
+    bt.ball_radius = IVP_REAL(0.26);
+    bt.mass = IVP_REAL(1.0);
+    bt.material.elasticity = IVP_REAL(0.5);
+    ivp_vec3r_set(&bt.position, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_object_t *ball = ivp_environment_create_object(env, &bt, NULL);
+    IVP_ASSERT_TRUE(ball != NULL);
+    ivp_vec3r_t v0 = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.5));
+    ivp_object_async_add_speed_ws(ball, &v0);
+
+    ivp_statistic_manager_t *sm = ivp_environment_get_statistic_manager(env);
+    int total_unmov = 0;
+    int max_impacts = 0;
+    for (int f = 0; f < 5; ++f) {
+        ivp_statistic_manager_clear(sm);
+        ivp_environment_simulate_dtime(env, IVP_REAL(1.0) / IVP_REAL(60.0));
+        IVP_ASSERT_TRUE(sm->impact_counter <= 2 * cfg.anomaly_config.max_collisions_per_psi);
+        if (sm->impact_counter > max_impacts) max_impacts = sm->impact_counter;
+        total_unmov += sm->impact_unmov;
+    }
+    IVP_ASSERT_TRUE(total_unmov >= 1);
+    IVP_ASSERT_TRUE(max_impacts >= cfg.anomaly_config.max_collisions_per_psi);
+
+    ivp_environment_destroy(env);
+    ivp_compact_surface_free(NULL, wall_surf);
+}
+
 int main(void) {
     IVP_REGISTER(anomaly_detect_nan_velocity);
     IVP_REGISTER(anomaly_detect_nan_position);
@@ -370,6 +457,7 @@ int main(void) {
     IVP_REGISTER(hull_prediction_matches_next_accumulation);
     IVP_REGISTER(hull_swept_distance_rounding);
     IVP_REGISTER(anomaly_hull_check_budget);
+    IVP_REGISTER(anomaly_wedged_body_collision_cap_no_overflow);
 
     IVP_RUN_ALL();
 }

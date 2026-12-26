@@ -224,6 +224,10 @@ differs from the reference in 23 scenarios with bundled Qhull and 24 with
 reentrant Qhull. Only the latter includes `fast_impacts`. Use reference
 internal state and disable x87 emulation for native C++ IVP parity.
 
+Reference mode retains the C++ engine's `short` impact counter per core.
+The configured default limit of 70,000 collisions per PSI exceeds its range.
+Stable mode uses an `int` counter so that limit can take effect.
+
 ### Graphical examples
 
 `examples/` has 51 examples on an SDL3 GPU renderer, from falling balls and

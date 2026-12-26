@@ -117,7 +117,12 @@ typedef struct ivp_core {
     /* IVP_Core_Fast_PSI */
     ivp_movement_type_t movement_state;
     bool             temporarily_unmovable;
-    short            impacts_since_last_PSI;
+#if IVP_STABLE_INTERNAL_STATE
+    /* Mainline can enforce the configured default of 70000 per PSI. */
+    int              impacts_since_last_PSI;
+#else
+    short            impacts_since_last_PSI; /* IVP_Core_Fast_PSI, ivp_core.hxx */
+#endif
     ivp_time_t       time_of_last_psi;
     float            i_delta_time;
     ivp_vec3r_t      rot_speed_change;

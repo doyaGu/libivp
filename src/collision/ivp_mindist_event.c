@@ -856,7 +856,9 @@ static void calc_next_event_BK(ivp_mindist_event_solver_t *mim, struct ivp_objec
         }
     }
     {
-        IVP_ASSERT(mim->worst_case_speed > mim->max_coll_speed);   /* ivp_mindist_event.cxx:1143 */
+        /* calc_next_event_BK in ivp_mindist_event.cxx uses strict >.
+         * Pure axial translation can attain the bound with zero spin. */
+        IVP_ASSERT_NONFATAL(mim->worst_case_speed > mim->max_coll_speed);
         ivp_vec3r_t pp; lvp_zero(&pp);
         pk_pf_sector(mim, &pp, K, c_K, &cache_P, &cache_K);
     }

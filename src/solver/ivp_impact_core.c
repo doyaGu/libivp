@@ -337,8 +337,8 @@ static void is_delay_of_impact(impact_solver_t *s, int delayed_core_nr)
 
 static void is_delay_decision(impact_solver_t *s, ivp_core_t *pushed_cores[2])
 {
-    s->core[0]->impacts_since_last_PSI = (short)(s->core[0]->impacts_since_last_PSI + (1 - (int)s->core[0]->physical_unmoveable));
-    s->core[1]->impacts_since_last_PSI = (short)(s->core[1]->impacts_since_last_PSI + (1 - (int)s->core[1]->physical_unmoveable));
+    if (!s->core[0]->physical_unmoveable) s->core[0]->impacts_since_last_PSI++;
+    if (!s->core[1]->physical_unmoveable) s->core[1]->impacts_since_last_PSI++;
     if (s->delaying_is_allowed) {
         int try_to_delay_core, other_core;
         if (s->virt_mass[0] > s->virt_mass[1]) {
