@@ -280,6 +280,12 @@ Both commands check all 49 scenarios in Release and Debug. Reference
 internals must match every scenario. Stable internals must reproduce the
 [exact difference set for the selected backend](tools/parity/README.md).
 With edit locality enabled, both backends must reproduce the same 39 differences.
+Every run must exit successfully and produce a complete trace. Release
+stderr must match. Debug compares assertion expressions in order, including
+repetitions. For `grid_terrain`, the [Debug baseline](tools/parity/grid_terrain_debug_assertions.py)
+pins both sides independently. The C++ runner and reference mode each report
+20,576 alignment assertions, mainline 20,659 and edit locality 20,695 on
+both Qhull backends. All other Debug scenarios compare directly with C++.
 
 ## License
 

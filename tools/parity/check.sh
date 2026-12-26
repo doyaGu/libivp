@@ -78,6 +78,8 @@ run_policy() {
 }
 
 report_comparison() { # <result file> <compare exit code>
+  # Expose the actual baseline checks to the outer verification suites.
+  grep '^grid_terrain .* asserts:BASELINE(' "$1" || true
   tail -1 "$1"
   if [ "$2" != 0 ]; then
     FAIL=1
@@ -122,9 +124,9 @@ if [ $DO_REL = 1 ]; then
     "$HERE/run_scenarios.sh" lib \
       "$IVP_PARITY_DIR/lib_mainline_release/test_scenarios" \
       "$o/mainline" "$dt" "$steps"
-    "$HERE/compare.sh" "$o/ref" "$o/reference" > "$o/reference.txt"; r=$?
+    "$HERE/compare.sh" --steps "$steps" "$o/ref" "$o/reference" > "$o/reference.txt"; r=$?
     report_comparison "$o/reference.txt" "$r"
-    "$HERE/compare.sh" --allow-differences "$EXPECTED_MAINLINE" \
+    "$HERE/compare.sh" --steps "$steps" --allow-differences "$EXPECTED_MAINLINE" \
       "$o/ref" "$o/mainline" > "$o/mainline.txt"; r=$?
     report_comparison "$o/mainline.txt" "$r"
   done
@@ -144,17 +146,17 @@ if [ $DO_DBG = 1 ]; then
   "$HERE/run_scenarios.sh" lib \
     "$IVP_PARITY_DIR/lib_reference_debug/test_scenarios" \
     "$IVP_PARITY_DIR/out/lib_reference_debug"
-  "$HERE/compare.sh" --text --asserts \
+  "$HERE/compare.sh" --text --asserts --assert-policy reference \
     "$IVP_PARITY_DIR/out/ref_debug" \
     "$IVP_PARITY_DIR/out/lib_reference_debug" \
     > "$IVP_PARITY_DIR/out/debug_reference.txt"; r=$?
   report_comparison "$IVP_PARITY_DIR/out/debug_reference.txt" "$r"
 
   echo "=== debug: mainline policy ==="
-  run_policy debug mainline "$EXPECTED_MAINLINE" --text --asserts \
+  run_policy debug mainline "$EXPECTED_MAINLINE" --text --asserts --assert-policy mainline \
     --expect-text-differences "$EXPECTED_MAINLINE_DEBUG_TEXT"
   echo "=== debug: edit-locality policy ==="
-  run_policy debug locality "$EXPECTED_LOCALITY" --text --asserts
+  run_policy debug locality "$EXPECTED_LOCALITY" --text --asserts --assert-policy locality
 fi
 
 [ $FAIL = 0 ] && echo "PARITY OK" || echo "PARITY FAILED (details in $IVP_PARITY_DIR/out/*.txt)"

@@ -63,8 +63,16 @@ class VerificationRunnerTests(unittest.TestCase):
                     f"=== {identical}/49 identical; {gaps}/{gaps} expected differences ===\n"
                     "=== 10/49 identical; 39/39 expected differences ===\n"
                 )
-                verification.check_output_assertions(banner + build * 2 + "PARITY OK", checks)
-                for partial in (banner + build, build * 2):
+                diagnostics = (
+                    "asserts:BASELINE(cpp=20576,reference=20576)\n"
+                    "asserts:BASELINE(cpp=20576,mainline=20659)\n"
+                    "asserts:BASELINE(cpp=20576,locality=20695)\n"
+                )
+                full = banner + build * 2 + diagnostics
+                verification.check_output_assertions(full + "PARITY OK", checks)
+                for partial in (banner + build + diagnostics, build * 2 + diagnostics,
+                                banner + build * 2, full.replace("20659", "20695"),
+                                full + diagnostics):
                     with self.assertRaises(verification.VerificationError):
                         verification.check_output_assertions(partial + "PARITY OK", checks)
 

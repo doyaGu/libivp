@@ -217,6 +217,9 @@
         {"count": 2, "text": "=== 26/49 identical; 23/23 expected differences ==="},
         {"count": 2, "text": "=== 10/49 identical; 39/39 expected differences ==="},
         {"count": 2, "text": "=== 49/49 identical ==="},
+        {"count": 1, "text": "asserts:BASELINE(cpp=20576,reference=20576)"},
+        {"count": 1, "text": "asserts:BASELINE(cpp=20576,mainline=20659)"},
+        {"count": 1, "text": "asserts:BASELINE(cpp=20576,locality=20695)"},
         {"count": 1, "text": "PARITY OK"}
       ],
       "platforms": ["Darwin"],
@@ -231,6 +234,9 @@
         {"count": 2, "text": "=== 25/49 identical; 24/24 expected differences ==="},
         {"count": 2, "text": "=== 10/49 identical; 39/39 expected differences ==="},
         {"count": 2, "text": "=== 49/49 identical ==="},
+        {"count": 1, "text": "asserts:BASELINE(cpp=20576,reference=20576)"},
+        {"count": 1, "text": "asserts:BASELINE(cpp=20576,mainline=20659)"},
+        {"count": 1, "text": "asserts:BASELINE(cpp=20576,locality=20695)"},
         {"count": 1, "text": "PARITY OK"}
       ],
       "platforms": ["Darwin"],

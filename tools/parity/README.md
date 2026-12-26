@@ -50,7 +50,7 @@ tools/parity/check.sh --sweep "0.016666666666666666:900 0.0125:1200"   # 另加�
 记录逐场景结果。步长扫描只比较参考模式和主线，写入 `out/sweep_*/{reference,mainline}.txt`。
 
 macOS arm64 CI 在同一台机器上分别运行 `tools/run_verification.py --suite parity` 和
-`--suite parity-reentrant`，核对后端标识、两个构建的三组结果和最终成功标记。
+`--suite parity-reentrant`，核对后端标识、两个构建的三组结果、三个构建域各一次的 `grid_terrain` 断言基准结果和最终成功标记。
 `verification-parity` 产物包含两份验证 JSON 和两个后端的逐场景报告。
 
 各项检查比较的内容：
@@ -60,6 +60,45 @@ macOS arm64 CI 在同一台机器上分别运行 `tools/run_verification.py --su
 | release | 三个构建域各自的 JSONL 帧（pos、quat、lin_vel、ang_vel 逐位）、stdout 中的非 JSON 行、stderr、退出码 |
 | debug | 三个构建域各自的 JSONL 帧、调试输出文本、stderr 中 `ASSERTION FAILURE: <expr>` 报告序列、退出码 |
 | sweep | 两个构建域中每个场景在给定步长和步数下的 JSONL 帧；主线差异必须是所选后端登记集合的子集，因为不同步数可能尚未到达首个分叉 |
+
+每个场景的两次运行都必须正常退出并写齐所需文件。比较器检查从第 0 帧到指定
+步数的连续记录、有限的运动数据，以及两端的场景编号、步长和逐帧对象身份。
+缺帧、损坏的 JSONL 和非零退出码都直接失败，即使两端以相同方式失败。
+
+清单只登记有效轨迹的差异。轨迹分叉时，报告保留随轨迹变化的 stdout 文本差异。
+Release 的 stderr 和 Debug 的断言序列始终独立检查。断言按出现顺序逐条比较，
+保留重复次数。即使场景在清单中，诊断不一致仍会报 `UNEXPECTED_DIAGNOSTIC`
+并使检查失败。
+
+### `grid_terrain` 的 Debug 断言基准
+
+标准运行中，另外 48 个场景直接与原版逐条对照。`grid_terrain` 在标准步长
+1/180 秒、480 步时使用[独立的断言基准](grid_terrain_debug_assertions.py)。
+每次比较都分别检查 C++ runner 和当前构建域，两个 Qhull 后端共用以下序列。
+
+| 构建域 | C++ runner | libivp |
+|---|---:|---:|
+| `reference` | 20,576 | 20,576 |
+| `mainline` | 20,576 | 20,659 |
+| `locality` | 20,576 | 20,695 |
+
+表中每一项表示同一行 `ASSERTION FAILURE: (intp(res) & 15) == 0`
+连续重复的次数。比较器逐条校验整行内容（含换行），再核对次数。源文件名和行号
+不参与比较。任一侧增加、遗漏或替换报告都失败，即使两端同时发生相同变化。
+成功时逐场景报告会显示例如 `asserts:BASELINE(cpp=20576,mainline=20659)`。
+轨迹差异清单、退出码、帧完整性、文本和 Release stderr 仍各自检查。
+
+原版 `8edf734` 中，网格点数组紧跟在 81 个四字节单元之后，点地址模 16 为 4。
+`give_object_coords` 的缓存点重载仍检查 16 字节对齐。主线与编辑局部性的运动轨迹
+发生分叉后，网格点访问次数随碰撞查询发生变化。复测 `efa5287` 与当前版本时，
+两个后端均得到表中序列。主线在第 281 步首次多出四条报告，编辑局部性在第 97 步
+首次少三条。基准锁定整个场景的断言序列，不检查报告发生的具体帧。
+
+`check.sh` 为 Debug 比较明确传入 `--asserts --assert-policy <构建域>`。
+单独使用 `--asserts` 仍直接比较两端序列。`--assert-policy` 不能用于 `--steps`
+或 `--allow-differences`。主线和编辑局部性还须传入对应的 `--expect-differences`
+清单。若原版或场景变更，先复查两端的首次分叉、表达式和调用路径，再单独评审
+基准变更。验证脚本不会从本次运行的输出生成基准。
 
 ## 环境变量
 
@@ -77,8 +116,8 @@ macOS arm64 CI 在同一台机器上分别运行 `tools/run_verification.py --su
 |---|---|
 | `build_reference.sh [release\|debug\|fma]` | 构建原版库（CMake）和 runner，输出 `build/parity/ref_<flavor>/runner/legacy_runner` |
 | `run_scenarios.sh <ref\|lib> <binary> <out_dir> [dt steps]` | 运行全部场景，写出 `<scenario>.{jsonl,out,err,rc}` |
-| `compare.sh [--text] [--stderr] [--asserts] [--expect-differences file\|--allow-differences file] <ref_dir> <lib_dir>` | 逐场景比较；可要求差异集合等于或包含于清单 |
-| `cmp_jsonl.py <ref.jsonl> <lib.jsonl>` | 逐位比较两个 JSONL，给出第一个不同的帧 |
+| `compare.sh [--steps N] [--text] [--stderr] [--asserts [--assert-policy policy]] [--expect-differences file\|--allow-differences file] <ref_dir> <lib_dir>` | 逐场景比较；可要求差异集合等于或包含于清单 |
+| `cmp_jsonl.py <ref.jsonl> <lib.jsonl> [steps]` | 逐位比较两个 JSONL，给出第一个不同的帧 |
 | `build_override_runner.sh <release\|debug> <out_dir> <file.cxx>...` | 用插桩后的原版源文件替换库中的同名对象，链接新的 runner |
 
 两种场景程序的运行方式：
