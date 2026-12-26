@@ -91,13 +91,13 @@ Feature modules: 71 of 99 headers are used by at least one example; the 28 other
 | `ivp_environment.h` | 22/103 | `3ds_import`, `active_value`, `actuators`, `airboat`, `black_hole`, `boat`, `bridge`, `buoyancy`, `callback`, `check_distance`, `collision_filter`, `compound`, `constraints`, `contacts`, `cubes`, `factory`, `force_actuator`, `forcefield`, `freefall`, `friction`, `hinge`, `hover`, `jetski`, `maxforce`, `motion_controller`, `motor`, `offroad`, `onthefly`, `phantom`, `platform`, `psi_listener`, `push`, `rolling_ball`, `rope`, `sensors`, `snowflake`, `springs`, `stiff_spring`, `terrain`, `universe`, `vehicle`, `waves`, `wheelcar`, `workshop`, `zones` |
 | `ivp_handle.h` | 2/12 | `black_hole`, `boat`, `factory`, `friction`, `hover`, `platform`, `rolling_ball`, `zones` |
 | `ivp_merge_core.h` | 0/3 | `compound` (behind ivp_object_attach_object) |
-| `ivp_object.h` | 11/49 | `3ds_import`, `active_value`, `actuators`, `airboat`, `black_hole`, `boat`, `bridge`, `buoyancy`, `callback`, `check_distance`, `collision_filter`, `compound`, `concave`, `constraints`, `contacts`, `cubes`, `cut`, `domino`, `factory`, `force_actuator`, `forcefield`, `freefall`, `friction`, `hinge`, `hover`, `jetski`, `maxforce`, `motion_controller`, `motor`, `offroad`, `onthefly`, `phantom`, `platform`, `psi_listener`, `push`, `raycasting`, `ring`, `rolling_ball`, `rope`, `sensors`, `shapes`, `snowflake`, `springs`, `stiff_spring`, `terrain`, `universe`, `vehicle`, `waves`, `wheelcar`, `workshop`, `zones` |
+| `ivp_object.h` | 12/49 | `3ds_import`, `active_value`, `actuators`, `airboat`, `black_hole`, `boat`, `bridge`, `buoyancy`, `callback`, `check_distance`, `collision_filter`, `compound`, `concave`, `constraints`, `contacts`, `cubes`, `cut`, `domino`, `factory`, `force_actuator`, `forcefield`, `freefall`, `friction`, `hinge`, `hover`, `jetski`, `maxforce`, `motion_controller`, `motor`, `offroad`, `onthefly`, `phantom`, `platform`, `psi_listener`, `push`, `raycasting`, `ring`, `rolling_ball`, `rope`, `sensors`, `shapes`, `snowflake`, `springs`, `stiff_spring`, `terrain`, `universe`, `vehicle`, `waves`, `wheelcar`, `workshop`, `zones` |
 | `ivp_object_attach.h` | 3/4 | `compound` |
 | `ivp_phantom.h` | 7/17 | `zones` |
 | `ivp_rewind.h` | 0/11 | - (rewinding, built only with IVP_ENABLE_CHECKPOINTS, which the examples leave off) |
 | `ivp_sim_unit.h` | 0/2 | - (simulation units, merged by the controllers' discovery) |
 | `ivp_time_manager.h` | 0/14 | - (the event queue behind the PSI loop) |
-| `ivp_universe_manager.h` | 3/9 | `universe` |
+| `ivp_universe_manager.h` | 4/9 | `universe` |
 | `ivp_world.h` | 0/227 | - |
 | `ivp_world_scheduler.h` | 0/5 | - |
 

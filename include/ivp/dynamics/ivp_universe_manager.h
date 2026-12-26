@@ -7,7 +7,7 @@
  *                inside which all objects should be in the environment;
  *   evict_fn   - IVP_Universe_Manager::object_no_longer_needed, called at the
  *                start of each PSI (IVP_Cluster_Manager::check_for_unused_objects)
- *                for objects nobody checks for collision
+ *                for objects with zero or one collision checks
  *                (ivp_object_get_collision_check_reference_count() == 0, or
  *                == 1 above the second object count threshold);
  *   deleted_fn - IVP_Universe_Manager::event_object_deleted.
@@ -37,10 +37,10 @@ typedef void (*ivp_universe_ensure_fn_t)(void *ctx,
                                          double sphere_radius);
 
 /* IVP_Universe_Manager::object_no_longer_needed: called at the start of a
- * PSI for objects nobody checks for collision; the objects are visited in
+ * PSI for objects with zero or one collision checks; the objects are visited in
  * cluster tree order (ivp_environment_get_root_cluster), a limited number
  * per PSI, resuming where the previous PSI stopped.  The callback may
- * delete the object. */
+ * decline eviction, e.g. to keep a box still checked by a moving ball. */
 typedef void (*ivp_universe_evict_fn_t)(void *ctx,
                                         ivp_object_t *object);
 

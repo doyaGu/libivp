@@ -49,6 +49,7 @@ typedef struct universe {
     world_box_t   boxes[WORLD_TOTAL];
     int           objects_in_sim;
     int           objects_outside;
+    int           n_overlapping_insertions;
     int           n_created;   /* ensure_fn insertions */
     int           n_evicted;   /* evict_fn removals    */
     ball_entry_t  balls[MAX_BALLS];
@@ -68,7 +69,6 @@ typedef struct universe {
 static void um_ensure(void *ctx, ivp_object_t *requester, const float *center, double radius)
 {
     universe_t *u = (universe_t *)ctx;
-    (void)requester;
     double r = radius + WORLD_BOX_HS * sqrt(3.0);
     double r2 = r * r;
     for (int i = 0; i < WORLD_TOTAL; i++) {
@@ -79,16 +79,28 @@ static void um_ensure(void *ctx, ivp_object_t *requester, const float *center, d
         wb->obj = demo_create_box(u->world, &u->mat, WORLD_BOX_HS, WORLD_BOX_HS, WORLD_BOX_HS, 0.0,
                                   NULL, wb->wx, 0.4, wb->wz);
         if (!wb->obj) continue;
+        /* A box streamed back into an existing ball can wedge it between
+         * neighbours long before the end-of-run position check. */
+        if (requester->type == IVP_OBJECT_BALL) {
+            const double br = (double)requester->physical_core->upper_limit_radius;
+            const double x = fmax(fabs(dx) - WORLD_BOX_HS, 0.0);
+            const double y = fmax(fabs(0.4 - (double)center[1]) - WORLD_BOX_HS, 0.0);
+            const double z = fmax(fabs(dz) - WORLD_BOX_HS, 0.0);
+            if (x * x + y * y + z * z < br * br) u->n_overlapping_insertions++;
+        }
         u->objects_in_sim++;
         u->objects_outside--;
         u->n_created++;
     }
 }
 
-/* object_no_longer_needed: nobody checks this object for collisions. */
+/* IVP_Cluster_Manager::check_for_unused_objects also offers objects with
+ * one reference above threshold 1. Keep those until the last neighbour
+ * leaves: it may not request another scan before reaching the box. */
 static void um_evict(void *ctx, ivp_object_t *obj)
 {
     universe_t *u = (universe_t *)ctx;
+    if (ivp_object_get_collision_check_reference_count(obj) != 0) return;
     for (int i = 0; i < WORLD_TOTAL; i++) {
         if (u->boxes[i].obj == obj) {
             u->n_evicted++;
@@ -221,6 +233,9 @@ static bool universe_check(demo_app_t *app)
     ok &= demo_check(tag, ivp_environment_get_object_count(app->world.env) ==
                           1 + u->objects_in_sim + u->n_balls,
                      "environment holds ground + %d boxes + %d balls", u->objects_in_sim, u->n_balls);
+    ok &= demo_check(tag, u->n_overlapping_insertions == 0,
+                     "boxes never stream into the requesting ball (%d overlaps)",
+                     u->n_overlapping_insertions);
     bool balls_ok = true;
     for (int i = 0; i < u->n_balls; i++)
         if (u->balls[i].obj->physical_core->pos_world_f_core_last_psi.k[1] > 0.5) balls_ok = false;
