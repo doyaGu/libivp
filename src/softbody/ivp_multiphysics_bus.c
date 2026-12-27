@@ -35,33 +35,76 @@
 #include <math.h>
 #include <string.h>
 
-#define MP_BUS_MAX_PROXIES        64u
-#define MP_BUS_MAX_LEDGE_FACES    64u
+#define MP_BUS_INLINE_LEDGE_FACES 64u
 
-/* ── Stack-resident shadow rigid proxy ──────────────────────────────────── */
+/* ── Shadow rigid proxy (per-PSI scratch memory) ────────────────────────── */
 
-typedef struct mp_support_plane {
-    double point_ws[3];
-    double normal_ws[3]; /* unit normal pointing INTO this rigid core */
-} mp_support_plane_t;
+/* Contacts among the rigid bodies of the bus, and with the ground. Nearest to
+ * the soft bodies first; a pile beyond that acts as if it hung free. */
+#define MP_BUS_MAX_RIGID_CONTACTS 64u
+#define MP_BUS_EXTRA_PROXIES      32u
+/* A solve stops once nothing changes by more than this share of the impulse.
+ * What is left over stays in the speeds, for the next one to correct. */
+#define MP_BUS_CONTACT_SWEEPS     8
+#define MP_BUS_CONTACT_TOLERANCE  1.0e-2
+#define MP_BUS_START_SWEEPS       128
+/* Vertices this close to the other body [m] can come to rest on it soon. */
+#define MP_BUS_CONTACT_MARGIN     0.05
+#define MP_BUS_MAX_CANDIDATES     32u
+#define MP_BUS_MAX_ADDED          4u
+#define MP_BUS_MAX_PAIRS          16u
 
-typedef struct mp_shadow_rigid {
-    ivp_core_t         *core;
+/* Velocity of a rigid core, scaled by the square root of its mass and
+ * inertia: linear part in world space, angular part in core space. */
+typedef struct mp_scaled_twist {
+    double k[6];
+} mp_scaled_twist_t;
+
+struct mp_rigid_set;
+
+typedef struct ivp_mp_shadow_rigid {
+    ivp_core_t          *core;
+    struct mp_rigid_set *set;
     double              pos[3];        /* current substep core CoM ws     */
     double              prev_pos[3];   /* start of current substep ws     */
     double              rot[9];        /* 3x3 row-major world_f_core      */
     double              prev_rot[9];
     double              quat[4];       /* (x, y, z, w)                    */
     double              vel[3];        /* world space m/s                 */
-    double              vel_init[3];
     double              omega_cs[3];   /* core space rad/s                */
-    double              omega_init[3];
-    double              inv_mass;
-    double              inv_inertia[3];
+    double              sqrt_inv[6];   /* roots of inv_mass (3x), inv_inertia */
+    mp_scaled_twist_t   twist;         /* vel and omega_cs, scaled        */
+    mp_scaled_twist_t   change;        /* of twist, by the impulse in work */
+    int                 changed_in;    /* sweep of the last change        */
+    uint32_t            contact_count;
     bool                movable;
-    mp_support_plane_t  supports[IVP_SOFT_MAX_SUPPORT_NORMALS];
-    uint32_t            support_count;
+    bool                loaded;        /* a soft body or character acted on it */
 } mp_shadow_rigid_t;
+
+typedef struct mp_rigid_contact {
+    mp_shadow_rigid_t *body[2];        /* the second is NULL for the ground */
+    mp_scaled_twist_t  row[3][2];      /* normal (into body[0]), 2 tangents */
+    double             inv_w[3];
+    double             point_ws[3];
+    double             friction;
+    double             start_gap;      /* at the start of the PSI         */
+    double             gap;            /* at the start of this substep    */
+    double             free_speed;     /* closing speed that the gap allows */
+    double             rest[3];        /* impulse per substep without the soft bodies */
+    double             push[3];        /* impulse in this substep         */
+    double             push_change[3]; /* by the impulse in work          */
+} mp_rigid_contact_t;
+
+/* The rigid side of the bus. A soft body cannot push a light box into the
+ * ground, so the box must not seem to give way: every impulse goes through
+ * the contacts of the rigid bodies before the soft body sees the response. */
+typedef struct mp_rigid_set {
+    mp_rigid_contact_t contacts[MP_BUS_MAX_RIGID_CONTACTS];
+    uint32_t           contact_count;
+    mp_shadow_rigid_t *touched[2u * MP_BUS_MAX_RIGID_CONTACTS + 1u];
+    uint32_t           touched_count;
+    bool               loaded;
+} mp_rigid_set_t;
 
 /* ── Small double math helpers ──────────────────────────────────────────── */
 
@@ -128,10 +171,38 @@ static inline void mp_quat_integrate_body_omega(double q[4], const double omega_
 
 /* ── Shadow proxy helpers ───────────────────────────────────────────────── */
 
+static mp_scaled_twist_t mp_shadow_free_response(const mp_shadow_rigid_t *p,
+                                                 const double point_ws[3],
+                                                 const double imp_ws[3])
+{
+    const double r[3] = {
+        point_ws[0] - p->pos[0],
+        point_ws[1] - p->pos[1],
+        point_ws[2] - p->pos[2]
+    };
+    double tau_ws[3], tau_cs[3];
+    mp_cross3(r, imp_ws, tau_ws);
+    mp_mat3_tmul_vec(p->rot, tau_ws, tau_cs);
+    mp_scaled_twist_t t;
+    for (int k = 0; k < 3; ++k) {
+        t.k[k] = p->sqrt_inv[k] * imp_ws[k];
+        t.k[k + 3] = p->sqrt_inv[k + 3] * tau_cs[k];
+    }
+    return t;
+}
+
+static double mp_twist_dot(const mp_scaled_twist_t *a, const mp_scaled_twist_t *b)
+{
+    double d = 0.0;
+    for (int k = 0; k < 6; ++k) d += a->k[k] * b->k[k];
+    return d;
+}
+
 static void mp_shadow_init_from_core(mp_shadow_rigid_t *p, ivp_core_t *core)
 {
     memset(p, 0, sizeof(*p));
     p->core = core;
+    p->changed_in = -2;
     p->pos[0] = (double)core->m_world_f_core_last_psi.pos.k[0];
     p->pos[1] = (double)core->m_world_f_core_last_psi.pos.k[1];
     p->pos[2] = (double)core->m_world_f_core_last_psi.pos.k[2];
@@ -153,188 +224,168 @@ static void mp_shadow_init_from_core(mp_shadow_rigid_t *p, ivp_core_t *core)
     }
 
     /* Strictly read synchronous core->speed and core->rot_speed ONLY. */
-    p->vel[0] = (double)(float)core->speed.k[0];
-    p->vel[1] = (double)(float)core->speed.k[1];
-    p->vel[2] = (double)(float)core->speed.k[2];
-    p->vel_init[0] = p->vel[0];
-    p->vel_init[1] = p->vel[1];
-    p->vel_init[2] = p->vel[2];
-
-    p->omega_cs[0] = (double)core->rot_speed.k[0];
-    p->omega_cs[1] = (double)core->rot_speed.k[1];
-    p->omega_cs[2] = (double)core->rot_speed.k[2];
-    p->omega_init[0] = p->omega_cs[0];
-    p->omega_init[1] = p->omega_cs[1];
-    p->omega_init[2] = p->omega_cs[2];
-
-    if (core->physical_unmoveable || core->pinned || core->temporarily_unmovable) {
-        p->movable = false;
-        p->inv_mass = 0.0;
-        p->inv_inertia[0] = 0.0;
-        p->inv_inertia[1] = 0.0;
-        p->inv_inertia[2] = 0.0;
-    } else {
-        p->movable = true;
-        p->inv_mass = (double)core->inv_mass;
-        p->inv_inertia[0] = (double)core->inv_rot_inertia.k[0];
-        p->inv_inertia[1] = (double)core->inv_rot_inertia.k[1];
-        p->inv_inertia[2] = (double)core->inv_rot_inertia.k[2];
+    for (int k = 0; k < 3; ++k) {
+        p->vel[k] = (double)(float)core->speed.k[k];
+        p->omega_cs[k] = (double)core->rot_speed.k[k];
     }
 
-    /* Extract rigid ground/wall support normals from core_friction_info */
-    if (p->movable) {
-        ivp_fr_info_for_core_t *fi = ivp_core_moveable_core_has_friction_info(core);
-        if (fi) {
-            const int n_cp = ivp_pvec_len(&fi->friction_springs);
-            for (int i = 0; i < n_cp && p->support_count < IVP_SOFT_MAX_SUPPORT_NORMALS; ++i) {
-                const ivp_contact_pt_t *cp = (const ivp_contact_pt_t *)ivp_pvec_at(&fi->friction_springs, i);
-                if (!cp || cp->cp_status == IVP_CPBS_BROKEN) continue;
-                const ivp_object_t *o0 = cp->synapse[0].l_obj;
-                const ivp_object_t *o1 = cp->synapse[1].l_obj;
-                if (!o0 || !o1) continue;
-                const ivp_core_t *c0 = o0->physical_core;
-                const ivp_core_t *c1 = o1->physical_core;
-                double sign = 0.0;
-                const ivp_core_t *other = NULL;
-                if (c0 == core) {
-                    /* surf_normal_ws points from obj0 to obj1 => into obj0 is -n */
-                    sign = -1.0;
-                    other = c1;
-                } else if (c1 == core) {
-                    sign = 1.0;
-                    other = c0;
-                }
-                if (!other || sign == 0.0) continue;
-                /* Accept both static/pinned AND lower dynamic support contacts so stacked
-                 * rigid bodies share unilateral support projection cleanly. */
-                double nx = sign * (double)cp->surf_normal_ws.k[0];
-                double ny = sign * (double)cp->surf_normal_ws.k[1];
-                double nz = sign * (double)cp->surf_normal_ws.k[2];
-                const double nlen = sqrt(nx * nx + ny * ny + nz * nz);
-                if (nlen < 0.5) continue;
-                nx /= nlen; ny /= nlen; nz /= nlen;
-                mp_support_plane_t *sp = &p->supports[p->support_count++];
-                sp->point_ws[0] = (double)cp->last_contact_point_ws.k[0];
-                sp->point_ws[1] = (double)cp->last_contact_point_ws.k[1];
-                sp->point_ws[2] = (double)cp->last_contact_point_ws.k[2];
-                sp->normal_ws[0] = nx;
-                sp->normal_ws[1] = ny;
-                sp->normal_ws[2] = nz;
+    if (core->physical_unmoveable || core->pinned || core->temporarily_unmovable) return;
+    p->movable = true;
+    for (int k = 0; k < 3; ++k) {
+        p->sqrt_inv[k] = sqrt((double)core->inv_mass);
+        p->sqrt_inv[k + 3] = sqrt((double)core->inv_rot_inertia.k[k]);
+        if (p->sqrt_inv[k] > 0.0) p->twist.k[k] = p->vel[k] / p->sqrt_inv[k];
+        if (p->sqrt_inv[k + 3] > 0.0) p->twist.k[k + 3] = p->omega_cs[k] / p->sqrt_inv[k + 3];
+    }
+}
+
+/* ── Contacts among the rigid bodies ────────────────────────────────────── */
+
+static void mp_set_touch(mp_rigid_set_t *set, mp_shadow_rigid_t *p, int sweep)
+{
+    if (p->changed_in < 0) set->touched[set->touched_count++] = p;
+    p->changed_in = sweep;
+}
+
+static double mp_contact_speed(const mp_rigid_contact_t *c, int row)
+{
+    double v = 0.0;
+    for (int b = 0; b < 2; ++b) {
+        const mp_shadow_rigid_t *p = c->body[b];
+        if (p) v += mp_twist_dot(&c->row[row][b], &p->twist) + mp_twist_dot(&c->row[row][b], &p->change);
+    }
+    return v;
+}
+
+static void mp_contact_push(mp_rigid_set_t *set, mp_rigid_contact_t *c, int row,
+                            double imp, double tol, int sweep)
+{
+    if (imp == 0.0) return;
+    c->push_change[row] += imp;
+    const bool matters = imp * imp > tol * tol * c->inv_w[row];
+    for (int b = 0; b < 2; ++b) {
+        mp_shadow_rigid_t *p = c->body[b];
+        if (!p) continue;
+        for (int k = 0; k < 6; ++k) p->change.k[k] += imp * c->row[row][b].k[k];
+        if (matters) {
+            mp_set_touch(set, p, sweep);
+        } else if (p->changed_in < 0) {
+            mp_set_touch(set, p, 0);
+        }
+    }
+}
+
+/* Find the contact impulses which answer the changes made to the bodies: no
+ * contact closes, each pushes only, friction stays within its cone. A contact
+ * may take back what it pushed before in this substep; pushes that merely add
+ * up lift a light body off the ground. */
+static void mp_set_solve(mp_rigid_set_t *set, double tol, int max_sweeps)
+{
+    for (int sweep = 2; sweep < 2 + max_sweeps; ++sweep) {
+        bool any = false;
+        for (uint32_t i = 0u; i < set->contact_count; ++i) {
+            mp_rigid_contact_t *c = &set->contacts[i];
+            if (c->body[0]->changed_in < sweep - 1 &&
+                (!c->body[1] || c->body[1]->changed_in < sweep - 1)) continue;
+            any = true;
+            const double old_n = c->push[0] + c->push_change[0];
+            const double new_n = fmax(0.0, old_n - (mp_contact_speed(c, 0) + c->free_speed) * c->inv_w[0]);
+            mp_contact_push(set, c, 0, new_n - old_n, tol, sweep);
+            const double old_t[2] = { c->push[1] + c->push_change[1], c->push[2] + c->push_change[2] };
+            double new_t[2] = {
+                old_t[0] - mp_contact_speed(c, 1) * c->inv_w[1],
+                old_t[1] - mp_contact_speed(c, 2) * c->inv_w[2]
+            };
+            const double len = sqrt(new_t[0] * new_t[0] + new_t[1] * new_t[1]);
+            const double most = c->friction * new_n;
+            if (len > most) {
+                new_t[0] *= most / len;
+                new_t[1] *= most / len;
+            }
+            mp_contact_push(set, c, 1, new_t[0] - old_t[0], tol, sweep);
+            mp_contact_push(set, c, 2, new_t[1] - old_t[1], tol, sweep);
+        }
+        if (!any) break;
+    }
+}
+
+/* End the impulse in work: keep `share` of the changes. */
+static void mp_set_finish(mp_rigid_set_t *set, double share)
+{
+    for (uint32_t i = 0u; i < set->touched_count; ++i) {
+        mp_shadow_rigid_t *p = set->touched[i];
+        if (share > 0.0) {
+            for (int k = 0; k < 6; ++k) p->twist.k[k] += share * p->change.k[k];
+            for (int k = 0; k < 3; ++k) {
+                p->vel[k] += share * p->sqrt_inv[k] * p->change.k[k];
+                p->omega_cs[k] += share * p->sqrt_inv[k + 3] * p->change.k[k + 3];
             }
         }
+        memset(&p->change, 0, sizeof(p->change));
+        p->changed_in = -2;
     }
-}
-
-static inline double mp_shadow_generalized_inv_mass(const mp_shadow_rigid_t *p,
-                                                    const double point_ws[3],
-                                                    const double dir_ws[3])
-{
-    if (!p || !p->movable) return 0.0;
-    const double r[3] = {
-        point_ws[0] - p->pos[0],
-        point_ws[1] - p->pos[1],
-        point_ws[2] - p->pos[2]
-    };
-    double rxn[3], rxn_cs[3];
-    mp_cross3(r, dir_ws, rxn);
-    mp_mat3_tmul_vec(p->rot, rxn, rxn_cs);
-    return p->inv_mass +
-           rxn_cs[0] * rxn_cs[0] * p->inv_inertia[0] +
-           rxn_cs[1] * rxn_cs[1] * p->inv_inertia[1] +
-           rxn_cs[2] * rxn_cs[2] * p->inv_inertia[2];
-}
-
-static void mp_shadow_project_supports(mp_shadow_rigid_t *p)
-{
-    if (!p || !p->movable || p->support_count == 0u) return;
-    for (uint32_t i = 0u; i < p->support_count; ++i) {
-        const mp_support_plane_t *sp = &p->supports[i];
-        const double r[3] = {
-            sp->point_ws[0] - p->pos[0],
-            sp->point_ws[1] - p->pos[1],
-            sp->point_ws[2] - p->pos[2]
-        };
-        double omega_ws[3], v_rot[3];
-        mp_mat3_mul_vec(p->rot, p->omega_cs, omega_ws);
-        mp_cross3(omega_ws, r, v_rot);
-        const double v_pt[3] = {
-            p->vel[0] + v_rot[0],
-            p->vel[1] + v_rot[1],
-            p->vel[2] + v_rot[2]
-        };
-        const double vn = mp_dot3(v_pt, sp->normal_ws);
-        if (vn < 0.0) {
-            const double w_sup = mp_shadow_generalized_inv_mass(p, sp->point_ws, sp->normal_ws);
-            if (w_sup > 1.0e-12) {
-                const double j_mag = -vn / w_sup;
-                const double j_ws[3] = {
-                    j_mag * sp->normal_ws[0],
-                    j_mag * sp->normal_ws[1],
-                    j_mag * sp->normal_ws[2]
-                };
-                p->vel[0] += p->inv_mass * j_ws[0];
-                p->vel[1] += p->inv_mass * j_ws[1];
-                p->vel[2] += p->inv_mass * j_ws[2];
-                double tau_ws[3], tau_cs[3];
-                mp_cross3(r, j_ws, tau_ws);
-                mp_mat3_tmul_vec(p->rot, tau_ws, tau_cs);
-                p->omega_cs[0] += p->inv_inertia[0] * tau_cs[0];
-                p->omega_cs[1] += p->inv_inertia[1] * tau_cs[1];
-                p->omega_cs[2] += p->inv_inertia[2] * tau_cs[2];
-            }
+    set->touched_count = 0u;
+    for (uint32_t i = 0u; i < set->contact_count; ++i) {
+        mp_rigid_contact_t *c = &set->contacts[i];
+        for (int k = 0; k < 3; ++k) {
+            c->push[k] += share * c->push_change[k];
+            c->push_change[k] = 0.0;
         }
     }
 }
 
-/* Apply a positional XPBD impulse (pos_imp_ws = delta_lambda * dir_ws, units kg*m)
- * symmetrically to shadow rigid pose and velocity over substep h. */
-static void mp_shadow_apply_xpbd_impulse(mp_shadow_rigid_t *p,
-                                         const double point_ws[3],
-                                         const double pos_imp_ws[3],
-                                         double inv_h)
+/* Leaves the response in the `change` of the touched bodies. */
+static void mp_shadow_push(mp_shadow_rigid_t *p, const double point_ws[3], const double imp_ws[3])
 {
-    if (!p || !p->movable) return;
-    const double r[3] = {
-        point_ws[0] - p->pos[0],
-        point_ws[1] - p->pos[1],
-        point_ws[2] - p->pos[2]
-    };
-    double dx[3] = {
-        p->inv_mass * pos_imp_ws[0],
-        p->inv_mass * pos_imp_ws[1],
-        p->inv_mass * pos_imp_ws[2]
-    };
-    /* Unilateral positional projection against active rigid supports BEFORE shifting pos */
-    for (uint32_t i = 0u; i < p->support_count; ++i) {
-        const double dn = mp_dot3(dx, p->supports[i].normal_ws);
-        if (dn < 0.0) {
-            dx[0] -= dn * p->supports[i].normal_ws[0];
-            dx[1] -= dn * p->supports[i].normal_ws[1];
-            dx[2] -= dn * p->supports[i].normal_ws[2];
-        }
+    p->change = mp_shadow_free_response(p, point_ws, imp_ws);
+    mp_set_touch(p->set, p, 1);
+    if (p->contact_count > 0u) {
+        mp_set_solve(p->set, MP_BUS_CONTACT_TOLERANCE * sqrt(mp_twist_dot(&p->change, &p->change)), MP_BUS_CONTACT_SWEEPS);
     }
-    p->pos[0] += dx[0];
-    p->pos[1] += dx[1];
-    p->pos[2] += dx[2];
-    p->vel[0] += dx[0] * inv_h;
-    p->vel[1] += dx[1] * inv_h;
-    p->vel[2] += dx[2] * inv_h;
+}
 
-    double tau_ws[3], tau_cs[3];
-    mp_cross3(r, pos_imp_ws, tau_ws);
-    mp_mat3_tmul_vec(p->rot, tau_ws, tau_cs);
-    const double dtheta_cs[3] = {
-        p->inv_inertia[0] * tau_cs[0],
-        p->inv_inertia[1] * tau_cs[1],
-        p->inv_inertia[2] * tau_cs[2]
-    };
-    p->omega_cs[0] += dtheta_cs[0] * inv_h;
-    p->omega_cs[1] += dtheta_cs[1] * inv_h;
-    p->omega_cs[2] += dtheta_cs[2] * inv_h;
-    mp_quat_integrate_body_omega(p->quat, dtheta_cs, 1.0);
-    mp_quat_to_mat3(p->quat, p->rot);
+/* Try an impulse on the core and return its inverse mass against it, with all
+ * that the core rests on. mp_shadow_accept must follow, with a share of at
+ * most one. A share of the response keeps the contacts closed and friction in
+ * its cone, too, so nothing has to be solved again for the final impulse. */
+static double mp_shadow_try(mp_shadow_rigid_t *p,
+                            const double point_ws[3],
+                            const double dir_ws[3],
+                            double imp)
+{
+    const double imp_ws[3] = { imp * dir_ws[0], imp * dir_ws[1], imp * dir_ws[2] };
+    const mp_scaled_twist_t response = mp_shadow_free_response(p, point_ws, imp_ws);
+    mp_shadow_push(p, point_ws, imp_ws);
+    return fmax(0.0, mp_twist_dot(&response, &p->change) / (imp * imp));
+}
 
-    mp_shadow_project_supports(p);
+/* Inverse mass of the core alone */
+static double mp_shadow_free_inv_mass(const mp_shadow_rigid_t *p,
+                                      const double point_ws[3],
+                                      const double dir_ws[3])
+{
+    const mp_scaled_twist_t unit = mp_shadow_free_response(p, point_ws, dir_ws);
+    return mp_twist_dot(&unit, &unit);
+}
+
+/* Move the cores by `share` of the response over substep h. Only `vel_share`
+ * of that motion counts as velocity. */
+static void mp_shadow_accept(mp_shadow_rigid_t *p, double share, double inv_h, double vel_share)
+{
+    mp_rigid_set_t *set = p->set;
+    const double step = share / inv_h;
+    for (uint32_t i = 0u; share > 0.0 && i < set->touched_count; ++i) {
+        mp_shadow_rigid_t *q = set->touched[i];
+        q->loaded = set->loaded = true;
+        double dtheta_cs[3];
+        for (int k = 0; k < 3; ++k) {
+            q->pos[k] += q->sqrt_inv[k] * q->change.k[k] * step;
+            dtheta_cs[k] = q->sqrt_inv[k + 3] * q->change.k[k + 3] * step;
+        }
+        mp_quat_integrate_body_omega(q->quat, dtheta_cs, 1.0);
+        mp_quat_to_mat3(q->quat, q->rot);
+    }
+    mp_set_finish(set, share * vel_share);
 }
 
 static mp_shadow_rigid_t *mp_find_proxy(mp_shadow_rigid_t *proxies,
@@ -479,11 +530,7 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
         w_soft += bary[k] * bary[k] * ws[k];
     }
     const bool two_way = sb->two_way_rigid && cf->proxy && cf->proxy->movable;
-    const double w_rigid = two_way
-                               ? mp_shadow_generalized_inv_mass(cf->proxy, contact_ws, normal_ws)
-                               : 0.0;
-    const double w_sum = w_soft + w_rigid;
-    if (w_sum <= 1.0e-12) return;
+    const double into_rigid[3] = { -normal_ws[0], -normal_ws[1], -normal_ws[2] };
 
     double c_os[3], c_prev_ws[3];
     mp_ws_to_os(cf->obj_rot, cf->obj_pos, contact_ws, c_os);
@@ -517,7 +564,22 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
     }
     const double pen_static = pen - pen_dyn;
     const double pen_eff = pen_dyn + 0.25 * pen_static;
-    const double dl_n = pen_eff / w_sum;
+    /* The most that this contact can take: with a rigid core that stays put,
+     * or with a pinned node and a core that is free. */
+    double dl_n = 0.0;
+    double w_most = w_soft;
+    if (!(w_most > 0.0) && two_way) w_most = mp_shadow_free_inv_mass(cf->proxy, contact_ws, into_rigid);
+    if (!(w_most > 1.0e-12)) return;
+    double w_sum = w_soft;
+    double share = 0.0;
+    if (two_way) {
+        const double most = pen_eff / w_most;
+        w_sum += mp_shadow_try(cf->proxy, contact_ws, into_rigid, most * cf->inv_h);
+        share = w_sum > w_most ? w_most / w_sum : 1.0;
+        dl_n = share * most;
+    } else {
+        dl_n = pen_eff / w_sum;
+    }
 
     for (int k = 0; k < n_verts; ++k) {
         if (ws[k] <= 0.0) continue;
@@ -528,24 +590,16 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
         sb->nodes.pos_z[vk] = ivp_soft_canon_real(sb->nodes.pos_z[vk] + (ivp_real_t)(s * normal_ws[2]));
         /* Use the same dynamic multiplier on both sides, including
          * barycentric contacts. Only the static part shifts history. */
-        const double excess = ws[k] * bary[k] * (0.25 * pen_static / w_sum);
+        const double excess = ws[k] * bary[k] * (dl_n * 0.25 * pen_static / pen_eff);
         if (excess > 0.0) {
             sb->nodes.sub_prev_x[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_x[vk] + (ivp_real_t)(excess * normal_ws[0]));
             sb->nodes.sub_prev_y[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_y[vk] + (ivp_real_t)(excess * normal_ws[1]));
             sb->nodes.sub_prev_z[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_z[vk] + (ivp_real_t)(excess * normal_ws[2]));
         }
     }
-    if (two_way) {
-        const double imp_r[3] = {
-            -dl_n * normal_ws[0],
-            -dl_n * normal_ws[1],
-            -dl_n * normal_ws[2]
-        };
-        /* Apply the full pose correction, but derive velocity and spin
-         * only from the impulse that cancelled relative approach. */
-        mp_shadow_apply_xpbd_impulse(cf->proxy, contact_ws, imp_r,
-                                     cf->inv_h * (pen_dyn / pen_eff));
-    }
+    /* Apply the full pose correction, but derive velocity and spin
+     * only from the impulse that cancelled relative approach. */
+    if (two_way) mp_shadow_accept(cf->proxy, share, cf->inv_h, pen_dyn / pen_eff);
 
     const double mu = mp_combined_friction(env, sb, cf->rigid_obj, contact_ws, normal_ws);
     if (mu <= 0.0) return;
@@ -572,15 +626,17 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
     if (dt_len <= 1.0e-9) return;
 
     const double t_dir[3] = { dt_vec[0] / dt_len, dt_vec[1] / dt_len, dt_vec[2] / dt_len };
-    const double w_rigid_t = two_way
-                                 ? mp_shadow_generalized_inv_mass(cf->proxy, contact_ws, t_dir)
-                                 : 0.0;
-    const double w_sum_t = w_soft + w_rigid_t;
-    if (w_sum_t <= 1.0e-12) return;
-
-    double dl_t = dt_len / w_sum_t;
-    const double max_dl_t = mu * dl_n;
-    if (dl_t > max_dl_t) dl_t = max_dl_t;
+    double w_most_t = w_soft;
+    if (!(w_most_t > 0.0)) w_most_t = mp_shadow_free_inv_mass(cf->proxy, contact_ws, t_dir);
+    if (!(w_most_t > 1.0e-12)) return;
+    double dl_t = fmin(mu * dl_n, dt_len / w_most_t);
+    if (!(dl_t > 0.0)) return;
+    if (two_way) {
+        const double w_sum_t = w_soft + mp_shadow_try(cf->proxy, contact_ws, t_dir, dl_t * cf->inv_h);
+        const double share_t = dl_t * w_sum_t > dt_len ? dt_len / (dl_t * w_sum_t) : 1.0;
+        mp_shadow_accept(cf->proxy, share_t, cf->inv_h, 1.0);
+        dl_t *= share_t;
+    }
 
     for (int k = 0; k < n_verts; ++k) {
         if (ws[k] <= 0.0) continue;
@@ -589,10 +645,6 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
         sb->nodes.pos_x[vk] = ivp_soft_canon_real(sb->nodes.pos_x[vk] - (ivp_real_t)(s * t_dir[0]));
         sb->nodes.pos_y[vk] = ivp_soft_canon_real(sb->nodes.pos_y[vk] - (ivp_real_t)(s * t_dir[1]));
         sb->nodes.pos_z[vk] = ivp_soft_canon_real(sb->nodes.pos_z[vk] - (ivp_real_t)(s * t_dir[2]));
-    }
-    if (two_way) {
-        const double imp_rt[3] = { dl_t * t_dir[0], dl_t * t_dir[1], dl_t * t_dir[2] };
-        mp_shadow_apply_xpbd_impulse(cf->proxy, contact_ws, imp_rt, cf->inv_h);
     }
 }
 
@@ -1112,6 +1164,308 @@ static void mp_visit_terminal_ledges(const ivp_surman_t *sm,
     }
 }
 
+/* ── Collecting the rigid contacts of a PSI ─────────────────────────────── */
+
+static void mp_set_add_contact(mp_rigid_set_t *set, mp_shadow_rigid_t *a, mp_shadow_rigid_t *b,
+                               const double point_ws[3], const double into_a[3],
+                               double friction, double gap)
+{
+    const double len = sqrt(mp_dot3(into_a, into_a));
+    if (!(len >= 0.5) || set->contact_count >= MP_BUS_MAX_RIGID_CONTACTS) return;
+    double axis[3][3];
+    for (int k = 0; k < 3; ++k) axis[0][k] = into_a[k] / len;
+    const double other[3] = { fabs(axis[0][0]) < 0.6 ? 1.0 : 0.0, fabs(axis[0][0]) < 0.6 ? 0.0 : 1.0, 0.0 };
+    mp_cross3(axis[0], other, axis[1]);
+    const double t_len = sqrt(mp_dot3(axis[1], axis[1]));
+    for (int k = 0; k < 3; ++k) axis[1][k] /= t_len;
+    mp_cross3(axis[0], axis[1], axis[2]);
+
+    mp_rigid_contact_t *c = &set->contacts[set->contact_count];
+    memset(c, 0, sizeof(*c));
+    c->body[0] = a;
+    c->body[1] = b;
+    c->friction = fmax(0.0, friction);
+    c->start_gap = c->gap = fmax(0.0, gap);
+    memcpy(c->point_ws, point_ws, sizeof(c->point_ws));
+    for (int row = 0; row < 3; ++row) {
+        c->row[row][0] = mp_shadow_free_response(a, point_ws, axis[row]);
+        double w = mp_twist_dot(&c->row[row][0], &c->row[row][0]);
+        if (b) {
+            const double back[3] = { -axis[row][0], -axis[row][1], -axis[row][2] };
+            c->row[row][1] = mp_shadow_free_response(b, point_ws, back);
+            w += mp_twist_dot(&c->row[row][1], &c->row[row][1]);
+        }
+        if (!(w > 1.0e-12)) return;
+        c->inv_w[row] = 1.0 / w;
+    }
+    set->contact_count++;
+    a->contact_count++;
+    if (b) b->contact_count++;
+}
+
+typedef struct mp_near_vertex {
+    double point_ws[3]; /* on the other body */
+    double into_a[3];
+    double distance;
+} mp_near_vertex_t;
+
+typedef struct mp_near_search {
+    const ivp_object_t *target;
+    double              vertex_rot[9], vertex_pos[3];
+    double              target_rot[9], target_pos[3];
+    double              plane_ws[3], plane_point_ws[3];
+    double              reach;     /* between the bare surfaces */
+    double              sign;      /* of the normal from the target, to point into a */
+    double              point_os[3];
+    double              best;
+    double              best_surface_os[3], best_normal_os[3];
+    mp_near_vertex_t    found[MP_BUS_MAX_CANDIDATES];
+    uint32_t            count;
+} mp_near_search_t;
+
+static void mp_near_measure(void *opaque, const ivp_compact_ledge_t *ledge)
+{
+    mp_near_search_t *ns = opaque;
+    mp_convex_plane_t planes[MP_BUS_INLINE_LEDGE_FACES];
+    /* A rounder ledge has contacts enough by itself. */
+    if (!ledge || ivp_ledge_get_n_triangles(ledge) > (int)MP_BUS_INLINE_LEDGE_FACES) return;
+    double lmin[3], lmax[3], n[3], surface[3], depth;
+    const uint32_t count = mp_extract_ledge_planes(ledge, planes, MP_BUS_INLINE_LEDGE_FACES, lmin, lmax);
+    if (count < 4u || !mp_point_vs_convex_ledge(ledge, planes, count, ns->point_os, ns->reach, n, surface, &depth)) return;
+    if (ns->reach - depth >= ns->best) return;
+    ns->best = ns->reach - depth;
+    memcpy(ns->best_surface_os, surface, sizeof(surface));
+    memcpy(ns->best_normal_os, n, sizeof(n));
+}
+
+static void mp_near_vertices(void *opaque, const ivp_compact_ledge_t *ledge)
+{
+    mp_near_search_t *ns = opaque;
+    if (!ledge) return;
+    const int n_tris = ivp_ledge_get_n_triangles(ledge);
+    const ivp_compact_triangle_t *tris = ivp_ledge_get_first_triangle(ledge);
+    const ivp_compact_poly_point_t *pts = ivp_ledge_get_point_array(ledge);
+    for (int e = 0; e < 3 * n_tris && ns->count < MP_BUS_MAX_CANDIDATES; ++e) {
+        const ivp_compact_poly_point_t *v = &pts[ivp_edge_get_start_point_index(ivp_tri_get_edge(&tris[e / 3], e % 3))];
+        const double v_os[3] = { (double)v->k[0], (double)v->k[1], (double)v->k[2] };
+        double v_ws[3], off[3];
+        mp_os_to_ws(ns->vertex_rot, ns->vertex_pos, v_os, v_ws);
+        for (int k = 0; k < 3; ++k) off[k] = v_ws[k] - ns->plane_point_ws[k];
+        if (fabs(mp_dot3(off, ns->plane_ws)) > ns->reach) continue;
+        mp_ws_to_os(ns->target_rot, ns->target_pos, v_ws, ns->point_os);
+        ns->best = DBL_MAX;
+        mp_visit_terminal_ledges(ns->target->surman, ns->point_os, ns->reach, mp_near_measure, ns);
+        if (ns->best == DBL_MAX) continue;
+        mp_near_vertex_t *near_v = &ns->found[ns->count];
+        mp_os_to_ws(ns->target_rot, ns->target_pos, ns->best_surface_os, near_v->point_ws);
+        mp_mat3_mul_vec(ns->target_rot, ns->best_normal_os, near_v->into_a);
+        for (int k = 0; k < 3; ++k) near_v->into_a[k] *= ns->sign;
+        near_v->distance = ns->best;
+        bool known = false;
+        for (uint32_t i = 0u; i < ns->count && !known; ++i) {
+            for (int k = 0; k < 3; ++k) off[k] = ns->found[i].point_ws[k] - near_v->point_ws[k];
+            known = mp_dot3(off, off) < 1.0e-8;
+        }
+        if (!known) ns->count++;
+    }
+}
+
+/* The engine keeps few contacts of a pair: two opposite corners do for a box
+ * at rest. Under a heavy load it would tip about their diagonal at once, so
+ * add the vertices that are about to touch, the most distant ones first. */
+static void mp_set_add_near_vertices(mp_rigid_set_t *set, mp_shadow_rigid_t *a, mp_shadow_rigid_t *b,
+                                     const ivp_object_t *obj_a, const ivp_object_t *obj_b,
+                                     uint32_t first_contact, double hover)
+{
+    if (obj_a->type != IVP_OBJECT_POLYGON || obj_b->type != IVP_OBJECT_POLYGON ||
+        !obj_a->surman || !obj_b->surman || first_contact >= set->contact_count) return;
+    const mp_rigid_contact_t *known = &set->contacts[first_contact];
+    const double friction = known->friction;
+    const double skin = (double)obj_a->extra_radius + (double)obj_b->extra_radius + fmax(0.0, hover);
+    mp_near_search_t ns;
+    ns.count = 0u;
+    ns.reach = skin + MP_BUS_CONTACT_MARGIN;
+    memcpy(ns.plane_point_ws, known->point_ws, sizeof(ns.plane_point_ws));
+    /* row 0 is the normal, scaled by the root of the inverse mass */
+    for (int k = 0; k < 3; ++k) ns.plane_ws[k] = known->row[0][0].k[k] / a->sqrt_inv[k];
+    for (int side = 0; side < 2; ++side) {
+        const ivp_object_t *from = side ? obj_b : obj_a;
+        ns.target = side ? obj_a : obj_b;
+        ns.sign = side ? -1.0 : 1.0;
+        mp_object_transform(from, side ? b : a, false, ns.vertex_rot, ns.vertex_pos);
+        mp_object_transform(ns.target, side ? a : b, false, ns.target_rot, ns.target_pos);
+        const ivp_core_t *core = ns.target->physical_core;
+        const double center_ws[3] = {
+            (double)core->m_world_f_core_last_psi.pos.k[0],
+            (double)core->m_world_f_core_last_psi.pos.k[1],
+            (double)core->m_world_f_core_last_psi.pos.k[2]
+        };
+        double center_os[3];
+        mp_ws_to_os(ns.vertex_rot, ns.vertex_pos, center_ws, center_os);
+        mp_visit_terminal_ledges(from->surman, center_os, (double)core->upper_limit_radius + ns.reach,
+                                 mp_near_vertices, &ns);
+    }
+    for (uint32_t added = 0u; added < MP_BUS_MAX_ADDED; ++added) {
+        double most = 1.0e-4; /* 1 cm apart */
+        const mp_near_vertex_t *pick = NULL;
+        for (uint32_t i = 0u; i < ns.count; ++i) {
+            double nearest = DBL_MAX;
+            for (uint32_t c = first_contact; c < set->contact_count; ++c) {
+                const mp_rigid_contact_t *other = &set->contacts[c];
+                double off[3];
+                for (int k = 0; k < 3; ++k) off[k] = ns.found[i].point_ws[k] - other->point_ws[k];
+                /* The engine's points lie within the hover distance. */
+                const double along = mp_dot3(off, ns.plane_ws);
+                nearest = fmin(nearest, mp_dot3(off, off) - along * along);
+            }
+            if (nearest > most) {
+                most = nearest;
+                pick = &ns.found[i];
+            }
+        }
+        if (!pick) break;
+        const uint32_t before = set->contact_count;
+        mp_set_add_contact(set, a, b, pick->point_ws, pick->into_a, friction, pick->distance - skin);
+        if (set->contact_count == before) break;
+    }
+}
+
+typedef struct mp_rigid_pair {
+    const ivp_object_t *obj_a, *obj_b;
+    mp_shadow_rigid_t  *b;
+} mp_rigid_pair_t;
+
+static bool mp_core_is_fixed(const ivp_core_t *core)
+{
+    return core->physical_unmoveable || core->pinned || core->temporarily_unmovable;
+}
+
+/* Collect the contacts of the bodies, and add the bodies that they rest on.
+ * Returns the new number of proxies. */
+static uint32_t mp_set_collect(mp_rigid_set_t *set, mp_shadow_rigid_t *proxies,
+                               uint32_t count, uint32_t cap)
+{
+    for (uint32_t i = 0u; i < count; ++i) {
+        mp_shadow_rigid_t *a = &proxies[i];
+        a->set = set;
+        ivp_fr_info_for_core_t *fi = a->movable ? ivp_core_moveable_core_has_friction_info(a->core) : NULL;
+        const int n_cp = fi ? ivp_pvec_len(&fi->friction_springs) : 0;
+        mp_rigid_pair_t pairs[MP_BUS_MAX_PAIRS];
+        uint32_t pair_count = 0u;
+        for (int k = 0; k < n_cp && pair_count < MP_BUS_MAX_PAIRS; ++k) {
+            const ivp_contact_pt_t *cp = (const ivp_contact_pt_t *)ivp_pvec_at(&fi->friction_springs, k);
+            if (!cp || cp->cp_status == IVP_CPBS_BROKEN) continue;
+            const ivp_object_t *o0 = cp->synapse[0].l_obj;
+            const ivp_object_t *o1 = cp->synapse[1].l_obj;
+            if (!o0 || !o1 || o0->physical_core == o1->physical_core) continue;
+            const bool first = o0->physical_core == a->core;
+            if (!first && o1->physical_core != a->core) continue;
+            mp_rigid_pair_t pair = { first ? o0 : o1, first ? o1 : o0, NULL };
+            bool known = false;
+            for (uint32_t p = 0u; p < pair_count && !known; ++p) {
+                known = pairs[p].obj_a == pair.obj_a && pairs[p].obj_b == pair.obj_b;
+            }
+            if (known) continue;
+            ivp_core_t *other = pair.obj_b->physical_core;
+            if (!mp_core_is_fixed(other)) {
+                pair.b = mp_find_proxy(proxies, count, other);
+                if (!pair.b) {
+                    if (count >= cap) continue;
+                    pair.b = &proxies[count++];
+                    mp_shadow_init_from_core(pair.b, other);
+                }
+                /* Each of the two bodies lists it. */
+                if (pair.b < a) continue;
+            }
+            pairs[pair_count++] = pair;
+        }
+        for (uint32_t p = 0u; p < pair_count; ++p) {
+            const uint32_t first_contact = set->contact_count;
+            double hover = DBL_MAX;
+            for (int k = 0; k < n_cp; ++k) {
+                const ivp_contact_pt_t *cp = (const ivp_contact_pt_t *)ivp_pvec_at(&fi->friction_springs, k);
+                if (!cp || cp->cp_status == IVP_CPBS_BROKEN) continue;
+                const bool first = cp->synapse[0].l_obj == pairs[p].obj_a;
+                if (cp->synapse[first ? 0 : 1].l_obj != pairs[p].obj_a ||
+                    cp->synapse[first ? 1 : 0].l_obj != pairs[p].obj_b) continue;
+                /* surf_normal_ws points from obj0 to obj1 */
+                double into_a[3], point_ws[3];
+                for (int d = 0; d < 3; ++d) {
+                    into_a[d] = (first ? -1.0 : 1.0) * (double)cp->surf_normal_ws.k[d];
+                    point_ws[d] = (double)cp->last_contact_point_ws.k[d];
+                }
+                mp_set_add_contact(set, a, pairs[p].b, point_ws, into_a, (double)cp->real_friction_factor, 0.0);
+                hover = fmin(hover, (double)ivp_cp_get_gap_length(cp));
+            }
+            mp_set_add_near_vertices(set, a, pairs[p].b, pairs[p].obj_a, pairs[p].obj_b, first_contact, hover);
+        }
+    }
+    return count;
+}
+
+/* Let the contacts correct the speeds themselves, no new impulse. */
+static void mp_set_settle(mp_rigid_set_t *set, double tolerance)
+{
+    double most = 0.0;
+    for (uint32_t i = 0u; i < set->contact_count; ++i) {
+        for (int b = 0; b < 2; ++b) {
+            mp_shadow_rigid_t *p = set->contacts[i].body[b];
+            if (!p) continue;
+            most = fmax(most, mp_twist_dot(&p->twist, &p->twist));
+            mp_set_touch(set, p, 1);
+        }
+    }
+    mp_set_solve(set, tolerance * sqrt(most), MP_BUS_START_SWEEPS);
+    for (uint32_t i = 0u; set->loaded && i < set->touched_count; ++i) set->touched[i]->loaded = true;
+    mp_set_finish(set, 1.0);
+}
+
+/* The speeds hold the gravity of this PSI, which the contacts have yet to
+ * take up. Note how hard they push for that: a body can be lifted only by
+ * more, and friction can hold no more. */
+static void mp_set_begin_psi(mp_rigid_set_t *set, int substeps, double inv_h)
+{
+    for (uint32_t i = 0u; i < set->contact_count; ++i) {
+        set->contacts[i].free_speed = set->contacts[i].gap * inv_h;
+    }
+    mp_set_settle(set, 1.0e-6);
+    for (uint32_t i = 0u; i < set->contact_count; ++i) {
+        mp_rigid_contact_t *c = &set->contacts[i];
+        for (int k = 0; k < 3; ++k) c->rest[k] = c->push[k] / (double)substeps;
+    }
+}
+
+static void mp_set_begin_substep(mp_rigid_set_t *set, double inv_h)
+{
+    for (uint32_t i = 0u; i < set->contact_count; ++i) {
+        mp_rigid_contact_t *c = &set->contacts[i];
+        memcpy(c->push, c->rest, sizeof(c->push));
+        c->free_speed = c->gap * inv_h;
+    }
+    if (set->loaded) mp_set_settle(set, 1.0e-3);
+}
+
+static void mp_set_end_substep(mp_rigid_set_t *set, double h)
+{
+    for (uint32_t i = 0u; i < set->contact_count; ++i) {
+        mp_rigid_contact_t *c = &set->contacts[i];
+        c->gap = fmax(0.0, c->gap + mp_contact_speed(c, 0) * h);
+    }
+}
+
+/* The cores move at their final speed for the whole PSI: no gap may close by
+ * more than its width in that time. */
+static void mp_set_end_psi(mp_rigid_set_t *set, double dt_psi)
+{
+    if (!set->loaded) return;
+    for (uint32_t i = 0u; i < set->contact_count; ++i) {
+        mp_rigid_contact_t *c = &set->contacts[i];
+        memset(c->push, 0, sizeof(c->push));
+        c->free_speed = c->start_gap / dt_psi;
+    }
+    mp_set_settle(set, 1.0e-3);
+}
+
 typedef struct mp_ledge_contact {
     ivp_environment_t *env;
     ivp_softbody_inst_t *sb;
@@ -1120,9 +1474,10 @@ typedef struct mp_ledge_contact {
     double *pos;
 } mp_ledge_contact_t;
 
-static void mp_collide_ledge(void *opaque, const ivp_compact_ledge_t *ledge)
+static void mp_collide_ledge_planes(void *opaque, const ivp_compact_ledge_t *ledge,
+                                    const mp_convex_plane_t *planes, uint32_t pcnt,
+                                    const double lmin[3], const double lmax[3])
 {
-    if (!ledge) return;
     mp_ledge_contact_t *contact = opaque;
     ivp_environment_t *env = contact->env;
     ivp_softbody_inst_t *sb = contact->sb;
@@ -1131,10 +1486,6 @@ static void mp_collide_ledge(void *opaque, const ivp_compact_ledge_t *ledge)
     mp_shadow_rigid_t *proxy = cf->proxy;
     double *rot = contact->rot, *pos = contact->pos;
     const double thick = (double)sb->material.thickness + (double)obj->extra_radius;
-    mp_convex_plane_t planes[MP_BUS_MAX_LEDGE_FACES];
-    double lmin[3], lmax[3];
-    const uint32_t pcnt = mp_extract_ledge_planes(
-        ledge, planes, MP_BUS_MAX_LEDGE_FACES, lmin, lmax);
     if (pcnt < 4u) return;
 
     for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
@@ -1250,6 +1601,27 @@ static void mp_collide_ledge(void *opaque, const ivp_compact_ledge_t *ledge)
             }
         }
     }
+}
+
+static void mp_collide_ledge(void *opaque, const ivp_compact_ledge_t *ledge)
+{
+    if (!ledge) return;
+    mp_convex_plane_t inline_planes[MP_BUS_INLINE_LEDGE_FACES];
+    mp_convex_plane_t *planes = inline_planes;
+    uint32_t cap = MP_BUS_INLINE_LEDGE_FACES;
+    const int n_tris = ivp_ledge_get_n_triangles(ledge);
+    /* Leaving out faces would let nodes into the convex through them. The
+     * default allocator may be used from a worker thread. */
+    const ivp_allocator_t *alloc = ivp_default_allocator();
+    if (n_tris > (int)MP_BUS_INLINE_LEDGE_FACES) {
+        cap = (uint32_t)n_tris;
+        planes = (mp_convex_plane_t *)ivp_alloc(alloc, (size_t)cap * sizeof(*planes));
+        if (!planes) return;
+    }
+    double lmin[3], lmax[3];
+    const uint32_t pcnt = mp_extract_ledge_planes(ledge, planes, cap, lmin, lmax);
+    mp_collide_ledge_planes(opaque, ledge, planes, pcnt, lmin, lmax);
+    if (planes != inline_planes) ivp_free(alloc, planes, (size_t)cap * sizeof(*planes));
 }
 
 /* Minimize over the segment endpoints, a possible face crossing, and
@@ -1531,14 +1903,21 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
 
         const double w_soft = (double)sb->nodes.rest_inv_mass[ni];
         const bool two_way = sb->two_way_rigid && proxy && proxy->movable;
-        const double w_rigid = two_way
-                                   ? mp_shadow_generalized_inv_mass(proxy, target_ws, dir)
-                                   : 0.0;
         const double alpha_tilde = (double)anc->compliance * inv_h2;
-        const double denom = w_soft + w_rigid + alpha_tilde;
-        if (denom <= 1.0e-18) continue;
-
-        const double dl = (-dist - alpha_tilde * (double)anc->lambda) / denom;
+        /* The anchor pulls the core towards the node, except where it gives
+         * back tension of an earlier pass. */
+        const double err_dl = -dist - alpha_tilde * (double)anc->lambda;
+        double w_most = w_soft + alpha_tilde;
+        if (!(w_most > 0.0) && two_way) w_most = mp_shadow_free_inv_mass(proxy, target_ws, dir);
+        if (!(w_most > 1.0e-18) || err_dl == 0.0) continue;
+        double dl = err_dl / w_most;
+        double share = 0.0;
+        if (two_way) {
+            const double w_sum = w_soft + alpha_tilde +
+                                 mp_shadow_try(proxy, target_ws, dir, -dl * inv_h);
+            share = w_sum > w_most ? w_most / w_sum : 1.0;
+            dl *= share;
+        }
         anc->lambda = ivp_soft_canon_f32(anc->lambda + (float)dl);
 
         /* Break force evaluation: F = |lambda| / h^2.
@@ -1546,6 +1925,7 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
         if (anc->break_force > IVP_REAL(0.0)) {
             const double force = fabs((double)anc->lambda) * inv_h2;
             if (force > (double)anc->break_force) {
+                if (two_way) mp_shadow_accept(proxy, 0.0, inv_h, 1.0);
                 anc->broken_pending = true;
                 sb->nodes.inv_mass[ni] = sb->nodes.pinned_mask[ni] ? 0.0f : sb->nodes.rest_inv_mass[ni];
                 sb->broken_anchor_count++;
@@ -1572,10 +1952,7 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
             sb->nodes.pos_y[ni] = ivp_soft_canon_real(sb->nodes.pos_y[ni] + (ivp_real_t)(w_soft * dl * dir[1]));
             sb->nodes.pos_z[ni] = ivp_soft_canon_real(sb->nodes.pos_z[ni] + (ivp_real_t)(w_soft * dl * dir[2]));
         }
-        if (two_way) {
-            const double imp_r[3] = { -dl * dir[0], -dl * dir[1], -dl * dir[2] };
-            mp_shadow_apply_xpbd_impulse(proxy, target_ws, imp_r, inv_h);
-        }
+        if (two_way) mp_shadow_accept(proxy, share, inv_h, 1.0);
         (void)h;
     }
 }
@@ -1603,21 +1980,10 @@ static void mp_bus_kcc_apply_rigid_impulse(void *opaque,
                                 : NULL;
     if (pr && pr->movable) {
         /* Apply directly to shadow rigid proxy (committed synchronously to core->speed) */
-        const double r[3] = {
-            pt_ws[0] - pr->pos[0],
-            pt_ws[1] - pr->pos[1],
-            pt_ws[2] - pr->pos[2]
-        };
-        double tau_ws[3], tau_cs[3];
-        mp_cross3(r, imp_ws, tau_ws);
-        mp_mat3_tmul_vec(pr->rot, tau_ws, tau_cs);
-        pr->vel[0] += imp_ws[0] * pr->inv_mass;
-        pr->vel[1] += imp_ws[1] * pr->inv_mass;
-        pr->vel[2] += imp_ws[2] * pr->inv_mass;
-        pr->omega_cs[0] += tau_cs[0] * pr->inv_inertia[0];
-        pr->omega_cs[1] += tau_cs[1] * pr->inv_inertia[1];
-        pr->omega_cs[2] += tau_cs[2] * pr->inv_inertia[2];
-        mp_shadow_project_supports(pr);
+        mp_shadow_push(pr, pt_ws, imp_ws);
+        for (uint32_t i = 0u; i < pr->set->touched_count; ++i) pr->set->touched[i]->loaded = true;
+        pr->set->loaded = true;
+        mp_set_finish(pr->set, 1.0);
         return;
     }
 
@@ -1636,13 +2002,24 @@ static void mp_bus_kcc_apply_rigid_impulse(void *opaque,
 }
 #endif
 
+static int mp_substep_count(ivp_softbody_inst_t *const *sbs, uint32_t sb_count)
+{
+    int substeps = 1;
+    for (uint32_t i = 0u; i < sb_count; ++i) {
+        if (sbs[i]->substeps_per_psi > substeps) substeps = sbs[i]->substeps_per_psi;
+    }
+    return substeps < IVP_SOFT_MAX_SUBSTEPS ? substeps : IVP_SOFT_MAX_SUBSTEPS;
+}
+
 static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
                                         ivp_softbody_inst_t **sbs,
                                         uint32_t sb_count,
                                         const uint32_t *char_slots,
                                         uint32_t char_count,
+                                        mp_rigid_set_t *set,
                                         mp_shadow_rigid_t *proxies,
                                         uint32_t proxy_count,
+                                        int substeps,
                                         double dt_psi,
                                         bool allow_inner_parallel)
 {
@@ -1651,12 +2028,6 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
     (void)char_count;
 #endif
     if (sb_count == 0u || dt_psi <= 0.0) return;
-
-    int substeps = 1;
-    for (uint32_t i = 0u; i < sb_count; ++i) {
-        if (sbs[i]->substeps_per_psi > substeps) substeps = sbs[i]->substeps_per_psi;
-    }
-    if (substeps > IVP_SOFT_MAX_SUBSTEPS) substeps = IVP_SOFT_MAX_SUBSTEPS;
 
     const double h_d = dt_psi / (double)substeps;
     const float h = (float)h_d;
@@ -1671,26 +2042,24 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
 
     /* Collect self-collision candidate pairs once per PSI using QBVH normal cones */
     ivp_soft_self_pair_t self_pairs[IVP_SOFT_MAX_SELF_PAIRS];
-    uint32_t self_pair_starts[MP_BUS_MAX_PROXIES];
-    uint32_t self_pair_counts[MP_BUS_MAX_PROXIES];
     uint32_t total_self_pairs = 0u;
-    for (uint32_t i = 0u; i < sb_count && i < MP_BUS_MAX_PROXIES; ++i) {
-        self_pair_starts[i] = total_self_pairs;
+    for (uint32_t i = 0u; i < sb_count; ++i) {
+        sbs[i]->self_pair_start = total_self_pairs;
+        sbs[i]->self_pair_count = 0u;
         if (sbs[i]->self_collision && total_self_pairs < IVP_SOFT_MAX_SELF_PAIRS) {
             uint32_t rem = IVP_SOFT_MAX_SELF_PAIRS - total_self_pairs;
             if (rem > 512u) rem = 512u;
             uint32_t cnt = ivp_dqbvh_collect_self_pairs(
                 sbs[i], (float)sbs[i]->material.thickness * 2.0f,
                 self_pairs + total_self_pairs, rem);
-            self_pair_counts[i] = cnt;
+            sbs[i]->self_pair_count = cnt;
             total_self_pairs += cnt;
-        } else {
-            self_pair_counts[i] = 0u;
         }
     }
 
     for (int s = 0; s < substeps; ++s) {
         /* 1. Advance shadow rigid proxies one substep h */
+        if (set) mp_set_begin_substep(set, inv_h_d);
         for (uint32_t p = 0u; p < proxy_count; ++p) {
             mp_shadow_rigid_t *pr = &proxies[p];
             memcpy(pr->prev_pos, pr->pos, sizeof(pr->prev_pos));
@@ -1733,11 +2102,11 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
         }
 
         /* 4. Solve self-collisions & inter-softbody (Soft A vs Soft B) contacts */
-        for (uint32_t bi = 0u; bi < sb_count && bi < MP_BUS_MAX_PROXIES; ++bi) {
-            if (self_pair_counts[bi] > 0u) {
+        for (uint32_t bi = 0u; bi < sb_count; ++bi) {
+            if (sbs[bi]->self_pair_count > 0u) {
                 ivp_soft_solve_self_collisions(sbs[bi],
-                                               self_pairs + self_pair_starts[bi],
-                                               self_pair_counts[bi], h);
+                                               self_pairs + sbs[bi]->self_pair_start,
+                                               sbs[bi]->self_pair_count, h);
             }
         }
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
@@ -1794,12 +2163,15 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
             }
         }
 #endif
+        if (set) mp_set_end_substep(set, h_d);
     }
 
     /* Post-substep fracture evaluation */
     for (uint32_t bi = 0u; bi < sb_count; ++bi) {
         ivp_soft_evaluate_fracture(sbs[bi]);
         sbs[bi]->cached_interp_valid = false;
+        sbs[bi]->self_pair_start = 0u;
+        sbs[bi]->self_pair_count = 0u;
     }
 }
 
@@ -1827,12 +2199,14 @@ static void mp_bus_do_simulation(ivp_sim_ctrl_t *c, ivp_sim_es_t *es, ivp_pvec_t
 {
     ivp_mp_bus_ctrl_t *ctrl = (ivp_mp_bus_ctrl_t *)c;
     if (!ctrl || !ctrl->sys || ctrl->soft_count == 0u) return;
+    /* Scratch memory of this PSI (ivp_mp_bus_ctrl_assign) */
+    if (!ctrl->scratch_softs || !ctrl->scratch_proxies || !ctrl->scratch_set) return;
     ivp_soft_system_t *sys = ctrl->sys;
 
     /* Gather live softbodies belonging to this bus controller */
-    ivp_softbody_inst_t *sbs[MP_BUS_MAX_PROXIES];
+    ivp_softbody_inst_t **sbs = ctrl->scratch_softs;
     uint32_t sb_count = 0u;
-    for (uint32_t i = 0u; i < ctrl->soft_count && sb_count < MP_BUS_MAX_PROXIES; ++i) {
+    for (uint32_t i = 0u; i < ctrl->soft_count; ++i) {
         const uint32_t slot = ctrl->soft_slots[i];
         if (slot < sys->body_cap && sys->bodies[slot].alive) {
             ivp_softbody_inst_t *sb = &sys->bodies[slot];
@@ -1844,15 +2218,22 @@ static void mp_bus_do_simulation(ivp_sim_ctrl_t *c, ivp_sim_es_t *es, ivp_pvec_t
     }
     if (sb_count == 0u) return;
 
-    /* Build stack-resident shadow proxies from the cores in this sim_unit */
-    mp_shadow_rigid_t proxies[MP_BUS_MAX_PROXIES];
+    /* Build shadow proxies from the cores in this sim_unit */
+    mp_shadow_rigid_t *proxies = ctrl->scratch_proxies;
     uint32_t proxy_count = 0u;
     const int n_cores = ivp_pvec_len(core_list);
-    for (int i = 0; i < n_cores && proxy_count < MP_BUS_MAX_PROXIES; ++i) {
+    for (int i = 0; i < n_cores && proxy_count < ctrl->scratch_proxy_cap; ++i) {
         ivp_core_t *core = (ivp_core_t *)ivp_pvec_at(core_list, i);
         if (!core) continue;
         mp_shadow_init_from_core(&proxies[proxy_count++], core);
     }
+    mp_rigid_set_t *set = ctrl->scratch_set;
+    const int substeps = mp_substep_count(sbs, sb_count);
+    set->contact_count = 0u;
+    set->touched_count = 0u;
+    set->loaded = false;
+    proxy_count = mp_set_collect(set, proxies, proxy_count, ctrl->scratch_proxy_cap);
+    mp_set_begin_psi(set, substeps, (double)substeps / es->delta_time);
 
     /* Run single interleaved K-substep loop (no nested task_pool dispatch!) */
     mp_run_interleaved_substeps(sys, sbs, sb_count,
@@ -1861,32 +2242,24 @@ static void mp_bus_do_simulation(ivp_sim_ctrl_t *c, ivp_sim_es_t *es, ivp_pvec_t
 #else
                                 NULL, 0u,
 #endif
-                                proxies, proxy_count,
+                                set, proxies, proxy_count, substeps,
                                 es->delta_time, false);
 
-    /* Canonical binary32 velocity commit back to core->speed & core->rot_speed */
+    mp_set_end_psi(set, es->delta_time);
+
+    /* Canonical binary32 velocity commit back to core->speed & core->rot_speed.
+     * The contacts have taken up the gravity of a loaded core as well: the
+     * rigid contact solver, which runs later, lets a body sink slowly where it
+     * hovers too high, and would tip it under the load. */
     for (uint32_t i = 0u; i < proxy_count; ++i) {
         mp_shadow_rigid_t *pr = &proxies[i];
-        if (!pr->movable) continue;
-        const double dvx = pr->vel[0] - pr->vel_init[0];
-        const double dvy = pr->vel[1] - pr->vel_init[1];
-        const double dvz = pr->vel[2] - pr->vel_init[2];
-        const double dwx = pr->omega_cs[0] - pr->omega_init[0];
-        const double dwy = pr->omega_cs[1] - pr->omega_init[1];
-        const double dwz = pr->omega_cs[2] - pr->omega_init[2];
-        if (dvx == 0.0 && dvy == 0.0 && dvz == 0.0 &&
-            dwx == 0.0 && dwy == 0.0 && dwz == 0.0) {
-            continue;
-        }
+        if (!pr->movable || !pr->loaded) continue;
         ivp_vec3f_t sp = ivp_core_speed_f(pr->core);
-        sp.k[0] = ivp_soft_canon_f32((float)((double)sp.k[0] + dvx));
-        sp.k[1] = ivp_soft_canon_f32((float)((double)sp.k[1] + dvy));
-        sp.k[2] = ivp_soft_canon_f32((float)((double)sp.k[2] + dvz));
-
         ivp_vec3f_t rot_sp = pr->core->rot_speed;
-        rot_sp.k[0] = ivp_soft_canon_f32((float)((double)rot_sp.k[0] + dwx));
-        rot_sp.k[1] = ivp_soft_canon_f32((float)((double)rot_sp.k[1] + dwy));
-        rot_sp.k[2] = ivp_soft_canon_f32((float)((double)rot_sp.k[2] + dwz));
+        for (int k = 0; k < 3; ++k) {
+            sp.k[k] = ivp_soft_canon_f32((float)pr->vel[k]);
+            rot_sp.k[k] = ivp_soft_canon_f32((float)pr->omega_cs[k]);
+        }
 
         ivp_core_clip_velocity(pr->core, &sp, &rot_sp);
         ivp_core_set_speed_f(pr->core, &sp);
@@ -1936,6 +2309,14 @@ ivp_mp_bus_ctrl_t *ivp_mp_bus_ctrl_create(ivp_soft_system_t *sys)
     return ctrl;
 }
 
+void ivp_mp_bus_ctrl_drop_scratch(ivp_mp_bus_ctrl_t *ctrl)
+{
+    ctrl->scratch_softs = NULL;
+    ctrl->scratch_proxies = NULL;
+    ctrl->scratch_set = NULL;
+    ctrl->scratch_proxy_cap = 0u;
+}
+
 void ivp_mp_bus_ctrl_detach(ivp_mp_bus_ctrl_t *ctrl, bool silently)
 {
     if (!ctrl) return;
@@ -1945,6 +2326,7 @@ void ivp_mp_bus_ctrl_detach(ivp_mp_bus_ctrl_t *ctrl, bool silently)
     }
     ivp_pvec_remove_all(&ctrl->controlled_cores);
     ctrl->soft_count = 0u;
+    ivp_mp_bus_ctrl_drop_scratch(ctrl);
 #if IVP_ENABLE_CHARACTER
     ctrl->char_count = 0u;
 #endif
@@ -1982,6 +2364,14 @@ bool ivp_mp_bus_ctrl_assign(ivp_mp_bus_ctrl_t *ctrl,
 #endif
     if (!ctrl || core_count == 0u || soft_count == 0u) return false;
     ivp_soft_system_t *sys = ctrl->sys;
+    /* The controller runs on worker threads and must not allocate there. */
+    ivp_mp_bus_ctrl_drop_scratch(ctrl);
+    ivp_softbody_inst_t **scratch_softs = (ivp_softbody_inst_t **)ivp_arena_alloc(
+        &sys->soft_arena, (size_t)soft_count * sizeof(*scratch_softs));
+    mp_shadow_rigid_t *scratch_proxies = (mp_shadow_rigid_t *)ivp_arena_alloc(
+        &sys->soft_arena, (size_t)(core_count + MP_BUS_EXTRA_PROXIES) * sizeof(*scratch_proxies));
+    mp_rigid_set_t *scratch_set = (mp_rigid_set_t *)ivp_arena_alloc(&sys->soft_arena, sizeof(*scratch_set));
+    if (!scratch_softs || !scratch_proxies || !scratch_set) return false;
     /* Slot-history-independent deterministic sequence derived from min body create_seq */
     ctrl->base.registration_sequence = (UINT64_C(1) << 63) | (group_seq & ((UINT64_C(1) << 63) - 1u));
 
@@ -2061,6 +2451,10 @@ bool ivp_mp_bus_ctrl_assign(ivp_mp_bus_ctrl_t *ctrl,
     if (wake_cores && ivp_pvec_len(&ctrl->controlled_cores) > 0) {
         ivp_ctrl_mgr_ensure_controller_in_simulation(sys->env, &ctrl->base);
     }
+    ctrl->scratch_softs = scratch_softs;
+    ctrl->scratch_proxies = scratch_proxies;
+    ctrl->scratch_set = scratch_set;
+    ctrl->scratch_proxy_cap = core_count + MP_BUS_EXTRA_PROXIES;
     return true;
 }
 
@@ -2075,6 +2469,6 @@ void ivp_mp_bus_solve_free_soft_group(ivp_soft_system_t *sys,
                                       bool allow_inner_parallel)
 {
     if (!sys || !sbs || sb_count == 0u) return;
-    mp_run_interleaved_substeps(sys, sbs, sb_count, char_slots, char_count,
-                                NULL, 0u, dt_psi, allow_inner_parallel);
+    mp_run_interleaved_substeps(sys, sbs, sb_count, char_slots, char_count, NULL,
+                                NULL, 0u, mp_substep_count(sbs, sb_count), dt_psi, allow_inner_parallel);
 }

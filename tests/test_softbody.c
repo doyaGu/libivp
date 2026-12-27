@@ -2039,6 +2039,33 @@ IVP_TEST(fractured_tet_support_and_impulse)
     ivp_soft_mesh_release(mesh);
 }
 
+static ivp_body_h_t add_rigid(ivp_world_t *world, ivp_shape_t *shape, double mass,
+                              double x, double y, double z)
+{
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.shape = shape;
+    bd.unmovable = mass <= 0.0;
+    bd.start_in_simulation = mass > 0.0;
+    if (mass > 0.0) bd.mass = (ivp_real_t)mass;
+    bd.position = ivp_vec3r((ivp_real_t)x, (ivp_real_t)y, (ivp_real_t)z);
+    return ivp_world_create_body(world, &bd, NULL);
+}
+
+static double rigid_y(const ivp_world_t *world, ivp_body_h_t body)
+{
+    ivp_world_body_state_t st;
+    return ivp_world_body_get_state(world, body, &st) == IVP_OK ? (double)st.position.k[1] : NAN;
+}
+
+static ivp_world_t *make_ydown_world(double gravity)
+{
+    ivp_world_config_t wc;
+    ivp_world_config_init(&wc);
+    wc.gravity = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)gravity, IVP_REAL(0.0));
+    return ivp_world_create(&wc, NULL);
+}
+
 /* A free cube of tets with random node velocities must not gain energy,
  * however stiff it is for its cell size and substep, and for any nu. */
 IVP_TEST(tet_volume_never_gains_energy)
@@ -2094,9 +2121,304 @@ IVP_TEST(tet_volume_never_gains_energy)
     }
 }
 
+/* More than 64 rigid bodies used to be ignored within one island. */
+IVP_TEST(cloth_holds_more_than_64_rigid_bodies)
+{
+    enum { CELLS = 16, BALLS = 100 };
+    const uint32_t row = CELLS + 1u;
+    ivp_real_t pos[(CELLS + 1) * (CELLS + 1) * 3];
+    uint8_t pinned[(CELLS + 1) * (CELLS + 1)];
+    uint32_t tris[CELLS * CELLS * 6];
+    for (uint32_t z = 0u; z < row; ++z) {
+        for (uint32_t x = 0u; x < row; ++x) {
+            const uint32_t i = z * row + x;
+            pos[i * 3u] = (ivp_real_t)(0.25 * (double)x - 2.0);
+            pos[i * 3u + 1u] = IVP_REAL(0.0);
+            pos[i * 3u + 2u] = (ivp_real_t)(0.25 * (double)z - 2.0);
+            pinned[i] = x == 0u || z == 0u || x == CELLS || z == CELLS;
+        }
+    }
+    uint32_t n = 0u;
+    for (uint32_t z = 0u; z < CELLS; ++z) {
+        for (uint32_t x = 0u; x < CELLS; ++x) {
+            const uint32_t a = z * row + x;
+            const uint32_t quad[6] = { a, a + 1u, a + row + 1u, a, a + row + 1u, a + row };
+            for (int k = 0; k < 6; ++k) tris[n++] = quad[k];
+        }
+    }
+    ivp_soft_mesh_desc_t md;
+    ivp_soft_mesh_desc_init(&md);
+    md.kind = IVP_SOFTBODY_CLOTH_SHELL;
+    md.node_count = row * row;
+    md.rest_positions_os = pos;
+    md.node_pinned_flags = pinned;
+    md.tri_count = n / 3u;
+    md.tri_indices = tris;
+    ivp_result_t rc = IVP_OK;
+    ivp_soft_mesh_t *mesh = ivp_soft_mesh_create(&md, &rc);
+    ivp_shape_t *ball = ivp_shape_create_ball(IVP_REAL(0.12), &rc);
+    ivp_world_t *world = make_ydown_world(9.81);
+    IVP_ASSERT_TRUE(mesh != NULL && ball != NULL && world != NULL);
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.mesh = mesh;
+    sd.material.youngs_modulus = IVP_REAL(2.0e6);
+    (void)ivp_world_create_softbody(world, &sd, &rc);
+    IVP_ASSERT_EQ(rc, IVP_OK);
+    ivp_body_h_t balls[BALLS];
+    for (int i = 0; i < BALLS; ++i)
+        balls[i] = add_rigid(world, ball, 1.0, -1.5 + 0.33 * (i / 10), -0.2, -1.5 + 0.33 * (i % 10));
+    for (int i = 0; i < 150; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+    int fallen = 0;
+    for (int i = 0; i < BALLS; ++i) {
+        if (!(rigid_y(world, balls[i]) < 1.5)) fallen++;
+    }
+    IVP_ASSERT_EQ(fallen, 0);
+    ivp_world_destroy(world);
+    ivp_shape_release(ball);
+    ivp_soft_mesh_release(mesh);
+}
+
+/* A convex with more than 64 faces lost the rest of them: nodes well outside
+ * were taken for inside and thrown to the other end of the body. */
+IVP_TEST(soft_nodes_see_all_faces_of_a_large_convex)
+{
+    enum { POINTS = 100 };
+    ivp_vec3f_t hull[POINTS];
+    for (int i = 0; i < POINTS; ++i) {
+        const double z = 1.0 - (2.0 * i + 1.0) / POINTS, a = i * 2.399963, q = sqrt(1.0 - z * z);
+        hull[i] = ivp_vec3f((float)(q * cos(a)), (float)(q * sin(a)), (float)z);
+    }
+    const ivp_allocator_t *alloc = ivp_default_allocator();
+    ivp_ledge_soup_t soup;
+    ivp_ledge_soup_init(&soup, alloc);
+    ivp_compact_ledge_t *ledge = ivp_build_convex_ledge(alloc, hull, POINTS);
+    IVP_ASSERT_TRUE(ledge != NULL && ivp_ledge_get_n_triangles(ledge) > 128);
+    ivp_ledge_soup_add(&soup, ledge);
+    ivp_result_t rc = IVP_OK;
+    ivp_shape_t *shape = ivp_shape_create_polygon(ivp_ledge_soup_compile(&soup), true, &rc);
+    ivp_soft_mesh_t *mesh = make_rod_mesh(1u, IVP_REAL(0.03), false);
+    IVP_ASSERT_TRUE(shape != NULL && mesh != NULL);
+    for (int i = 0; i < 40; ++i) {
+        const double z = 1.0 - (2.0 * i + 1.0) / 40.0, a = i * 2.399963, q = sqrt(1.0 - z * z);
+        const ivp_vec3r_t at = ivp_vec3r((ivp_real_t)(1.12 * q * cos(a)), (ivp_real_t)(1.12 * q * sin(a)),
+                                         (ivp_real_t)(1.12 * z));
+        ivp_world_t *world = make_ydown_world(0.0);
+        add_rigid(world, shape, 0.0, 0.0, 0.0, 0.0);
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.mesh = mesh;
+        sd.material.thickness = IVP_REAL(0.02);
+        sd.world_from_mesh.pos = at;
+        const ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, &rc);
+        IVP_ASSERT_EQ(rc, IVP_OK);
+        for (int k = 0; k < 10; ++k) ivp_world_step_psi(world);
+        ivp_softbody_stats_t st;
+        IVP_ASSERT_EQ(ivp_world_softbody_get_stats(world, soft, &st), IVP_OK);
+        IVP_ASSERT_NEAR(st.center_of_mass_ws.k[0], (double)at.k[0] + 0.015, 1.0e-3);
+        IVP_ASSERT_NEAR(st.center_of_mass_ws.k[1], at.k[1], 1.0e-3);
+        IVP_ASSERT_NEAR(st.center_of_mass_ws.k[2], at.k[2], 1.0e-3);
+        ivp_world_destroy(world);
+    }
+    ivp_soft_mesh_release(mesh);
+    ivp_shape_release(shape);
+}
+
+/* Two boxes in free fall in contact: what hits the upper one must also
+ * reach the lower one instead of vanishing in the contact between them. */
+IVP_TEST(impact_on_a_rigid_stack_conserves_momentum)
+{
+    ivp_world_t *world = make_ydown_world(9.81);
+    ivp_shape_t *floor_shape = make_box_shape(5.0f, 0.5f, 5.0f);
+    ivp_shape_t *box = make_box_shape(0.5f, 0.5f, 0.5f);
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.2), false);
+    const ivp_body_h_t ground = add_rigid(world, floor_shape, 0.0, 0.0, 2.0, 0.0);
+    const ivp_body_h_t lower = add_rigid(world, box, 10.0, 0.0, 0.99, 0.0);
+    const ivp_body_h_t upper = add_rigid(world, box, 10.0, 0.0, -0.02, 0.0);
+    for (int i = 0; i < 66; ++i) ivp_world_step_psi(world);
+    ivp_world_soft_desc_t sd;
+    ivp_world_soft_desc_init(&sd);
+    sd.mesh = mesh;
+    sd.material.density = IVP_REAL(100.0);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)(rigid_y(world, upper) - 0.76), IVP_REAL(0.0));
+    ivp_result_t rc = IVP_OK;
+    const ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, &rc);
+    IVP_ASSERT_EQ(rc, IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_destroy_body(world, ground), IVP_OK);
+    ivp_softbody_stats_t st;
+    ivp_world_softbody_get_stats(world, soft, &st);
+    const double soft_mass = 0.4 * 0.4 * 0.4 * 100.0;
+    const double push = soft_mass * 6.0;
+    for (uint32_t i = 0u; i < st.active_nodes; ++i) {
+        const ivp_vec3r_t j = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)(push / st.active_nodes), IVP_REAL(0.0));
+        IVP_ASSERT_EQ(ivp_world_softbody_add_node_impulse(world, soft, i, &j), IVP_OK);
+    }
+    const double start = (double)ivp_world_time(world);
+    double first = 0.0;
+    for (int i = 0; i <= 10; ++i) {
+        ivp_world_body_state_t a, b;
+        ivp_world_body_get_state(world, upper, &a);
+        ivp_world_body_get_state(world, lower, &b);
+        ivp_world_softbody_get_stats(world, soft, &st);
+        const double p = (double)st.linear_momentum_ws.k[1] +
+                         10.0 * ((double)a.linear_velocity.k[1] + (double)b.linear_velocity.k[1]) -
+                         (20.0 + soft_mass) * 9.81 * ((double)ivp_world_time(world) - start);
+        if (i == 0) first = p;
+        IVP_ASSERT_NEAR(p, first, 0.05 * push);
+        ivp_world_step_psi(world);
+    }
+    ivp_world_destroy(world);
+    ivp_soft_mesh_release(mesh);
+    ivp_shape_release(box);
+    ivp_shape_release(floor_shape);
+}
+
+/* The contacts under a light body carry whatever a heavy soft body presses it
+ * down with: it must neither jump nor tip nor slide away, alone or in a stack,
+ * and the soft body stays on top. */
+IVP_TEST(heavy_softbody_rests_on_light_rigid_boxes)
+{
+    static const struct {
+        int boxes;
+        double mass, density, youngs, drop;
+    } k_cases[5] = {
+        { 1, 10.0, 300.0, 1.0e5, 0.0 },
+        { 1, 1.0, 1000.0, 1.0e6, 0.0 },
+        { 1, 1.0, 300.0, 1.0e5, 1.0 },
+        { 2, 3.0, 300.0, 1.0e5, 0.0 },
+        { 3, 1.0, 300.0, 1.0e5, 0.0 }
+    };
+    ivp_shape_t *floor_shape = make_box_shape(5.0f, 0.5f, 5.0f);
+    ivp_shape_t *box = make_box_shape(0.5f, 0.25f, 0.5f);
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(3, 3, 3, IVP_REAL(0.2), false);
+    for (int c = 0; c < 5; ++c) {
+        ivp_world_t *world = make_ydown_world(9.81);
+        add_rigid(world, floor_shape, 0.0, 0.0, 0.5, 0.0);
+        ivp_body_h_t boxes[3];
+        ivp_world_body_state_t before[3], now;
+        for (int i = 0; i < k_cases[c].boxes; ++i) {
+            boxes[i] = add_rigid(world, box, k_cases[c].mass, 0.0, -0.26 - 0.51 * i, 0.0);
+        }
+        for (int i = 0; i < 66; ++i) ivp_world_step_psi(world);
+        for (int i = 0; i < k_cases[c].boxes; ++i) ivp_world_body_get_state(world, boxes[i], &before[i]);
+        const double top = rigid_y(world, boxes[k_cases[c].boxes - 1]) - 0.25;
+
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.mesh = mesh;
+        sd.material.density = (ivp_real_t)k_cases[c].density;
+        sd.material.youngs_modulus = (ivp_real_t)k_cases[c].youngs;
+        sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)(top - 0.35 - k_cases[c].drop), IVP_REAL(0.0));
+        const ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, NULL);
+        ivp_softbody_stats_t st;
+        const double fall_energy = 0.216 * k_cases[c].density * 9.81 * (k_cases[c].drop + 0.05);
+        for (int step = 0; step < 200; ++step) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(world), IVP_OK);
+            ivp_world_softbody_get_stats(world, soft, &st);
+            IVP_ASSERT_TRUE((double)st.kinetic_energy < fall_energy);
+            for (int i = 0; i < k_cases[c].boxes; ++i) {
+                ivp_world_body_get_state(world, boxes[i], &now);
+                for (int k = 0; k < 3; ++k) {
+                    IVP_ASSERT_NEAR(now.position.k[k], before[i].position.k[k], 0.1);
+                }
+                IVP_ASSERT_NEAR(now.orientation.x, 0.0, 0.05);
+                IVP_ASSERT_NEAR(now.orientation.z, 0.0, 0.05);
+            }
+        }
+        IVP_ASSERT_NEAR(st.center_of_mass_ws.k[0], 0.0, 0.3);
+        IVP_ASSERT_NEAR(st.center_of_mass_ws.k[2], 0.0, 0.3);
+        if (k_cases[c].drop == 0.0) IVP_ASSERT_NEAR(st.center_of_mass_ws.k[1], top - 0.32, 0.05);
+        ivp_world_destroy(world);
+    }
+    ivp_soft_mesh_release(mesh);
+    ivp_shape_release(box);
+    ivp_shape_release(floor_shape);
+}
+
+/* A plank on a narrow base tips when the load is beyond the base, and the
+ * ground does not hold a box back that a soft body lifts. */
+IVP_TEST(softbody_load_tips_and_lifts_rigid_bodies)
+{
+    ivp_shape_t *base = make_box_shape(0.5f, 0.5f, 0.5f);
+    ivp_shape_t *plank = make_box_shape(1.0f, 0.05f, 0.4f);
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.2), false);
+    ivp_world_soft_desc_t sd;
+    ivp_softbody_stats_t st;
+    for (int beyond = 0; beyond < 2; ++beyond) {
+        ivp_world_t *world = make_ydown_world(9.81);
+        add_rigid(world, base, 0.0, 0.0, 0.5, 0.0);
+        const ivp_body_h_t body = add_rigid(world, plank, 5.0, 0.2, -0.06, 0.0);
+        for (int i = 0; i < 66; ++i) ivp_world_step_psi(world);
+        ivp_world_soft_desc_init(&sd);
+        sd.mesh = mesh;
+        sd.material.density = IVP_REAL(300.0);
+        sd.world_from_mesh.pos = ivp_vec3r(beyond ? IVP_REAL(0.9) : IVP_REAL(0.1),
+                                           (ivp_real_t)(rigid_y(world, body) - 0.3), IVP_REAL(0.0));
+        const ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, NULL);
+        for (int i = 0; i < 66; ++i) ivp_world_step_psi(world);
+        ivp_world_body_state_t now;
+        ivp_world_body_get_state(world, body, &now);
+        ivp_world_softbody_get_stats(world, soft, &st);
+        const double tilt = 2.0 * fabs((double)now.orientation.z);
+        if (beyond) {
+            IVP_ASSERT_TRUE(tilt > 0.5);
+            IVP_ASSERT_TRUE((double)st.center_of_mass_ws.k[1] > 0.5);
+        } else {
+            IVP_ASSERT_TRUE(tilt < 0.05);
+            IVP_ASSERT_TRUE((double)st.center_of_mass_ws.k[1] < -0.2);
+        }
+        ivp_world_destroy(world);
+    }
+
+    ivp_world_t *world = make_ydown_world(9.81);
+    add_rigid(world, base, 0.0, 0.0, 0.5, 0.0);
+    ivp_shape_t *box = make_box_shape(0.3f, 0.1f, 0.3f);
+    const ivp_body_h_t body = add_rigid(world, box, 10.0, 0.0, -0.11, 0.0);
+    for (int i = 0; i < 66; ++i) ivp_world_step_psi(world);
+    ivp_world_soft_desc_init(&sd);
+    sd.mesh = mesh;
+    sd.material.density = IVP_REAL(300.0);
+    sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)(rigid_y(world, body) - 0.32), IVP_REAL(0.0));
+    const ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, NULL);
+    ivp_world_softbody_get_stats(world, soft, &st);
+    const double soft_mass = 0.064 * 300.0;
+    for (uint32_t i = 0u; i < st.active_nodes; ++i) {
+        const ivp_vec3r_t up = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)(-soft_mass * 8.0 / st.active_nodes), IVP_REAL(0.0));
+        IVP_ASSERT_TRUE(ivp_soft_anchor_h_is_valid(ivp_world_attach_soft_node(
+            world, soft, i, body, NULL, IVP_REAL(0.0), IVP_REAL(0.0), NULL)));
+        IVP_ASSERT_EQ(ivp_world_softbody_add_node_impulse(world, soft, i, &up), IVP_OK);
+    }
+    double first = 0.0, start = 0.0;
+    for (int i = 0; i < 24; ++i) {
+        ivp_world_step_psi(world);
+        ivp_world_body_state_t now;
+        ivp_world_body_get_state(world, body, &now);
+        ivp_world_softbody_get_stats(world, soft, &st);
+        const double p = (double)st.linear_momentum_ws.k[1] + 10.0 * (double)now.linear_velocity.k[1];
+        const double t = (double)ivp_world_time(world);
+        if (i == 4) {
+            IVP_ASSERT_TRUE(p < -100.0);
+            first = p;
+            start = t;
+        }
+        if (i > 4) IVP_ASSERT_NEAR(p - first, (soft_mass + 10.0) * 9.81 * (t - start), 2.0);
+    }
+    IVP_ASSERT_TRUE(rigid_y(world, body) < -0.8);
+    ivp_world_destroy(world);
+    ivp_shape_release(box);
+    ivp_soft_mesh_release(mesh);
+    ivp_shape_release(plank);
+    ivp_shape_release(base);
+}
+
 int main(void)
 {
     IVP_REGISTER(tet_volume_never_gains_energy);
+    IVP_REGISTER(cloth_holds_more_than_64_rigid_bodies);
+    IVP_REGISTER(soft_nodes_see_all_faces_of_a_large_convex);
+    IVP_REGISTER(impact_on_a_rigid_stack_conserves_momentum);
+    IVP_REGISTER(heavy_softbody_rests_on_light_rigid_boxes);
+    IVP_REGISTER(softbody_load_tips_and_lifts_rigid_bodies);
     IVP_REGISTER(capsule_pierces_oblique_cloth_face);
     IVP_REGISTER(soft_shapecast_equal_hits_follow_creation_order);
 #if IVP_ENABLE_CHARACTER

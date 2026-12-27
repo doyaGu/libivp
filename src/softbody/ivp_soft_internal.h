@@ -28,7 +28,6 @@
 #define IVP_SOFT_DEFAULT_SUBSTEPS       6
 #define IVP_SOFT_LOCAL_EVENTS_CAP       32u
 #define IVP_SOFT_MAX_SELF_PAIRS         2048u
-#define IVP_SOFT_MAX_SUPPORT_NORMALS    8u
 #define IVP_SOFT_SLAB_ALIGN             32u
 
 /* Shared canonical tetrahedron face vertex winding (face f is opposite vertex f;
@@ -458,6 +457,8 @@ typedef struct ivp_softbody_inst {
 
     /* Per-PSI arena-allocated scratch slices (populated in pre_psi on main thread,
      * owned exclusively by this softbody's disjoint island during parallel solve). */
+    uint32_t              self_pair_start;   /* transient, within a PSI */
+    uint32_t              self_pair_count;
     ivp_object_t        **overlap_objs;
     uint32_t              overlap_count;
     uint32_t             *active_anchors;      /* indices into sys->anchors sorted by create_seq */
@@ -502,6 +503,11 @@ typedef struct ivp_mp_bus_ctrl {
 #endif
     bool                     attached;
     bool                     in_use;
+    /* In soft_arena, valid from pre_psi to post_sim_units */
+    ivp_softbody_inst_t        **scratch_softs;
+    struct ivp_mp_shadow_rigid  *scratch_proxies;
+    struct mp_rigid_set         *scratch_set;
+    uint32_t                     scratch_proxy_cap;
 } ivp_mp_bus_ctrl_t;
 
 /* ── Environment-owned soft-body & multiphysics manager (lazy NULL init) ── */
@@ -565,6 +571,7 @@ bool ivp_mp_bus_ctrl_is_parallel_safe(const ivp_sim_ctrl_t *c);
 ivp_mp_bus_ctrl_t *ivp_mp_bus_ctrl_create(ivp_soft_system_t *sys);
 void ivp_mp_bus_ctrl_destroy(ivp_mp_bus_ctrl_t *ctrl);
 void ivp_mp_bus_ctrl_detach(ivp_mp_bus_ctrl_t *ctrl, bool silently);
+void ivp_mp_bus_ctrl_drop_scratch(ivp_mp_bus_ctrl_t *ctrl);
 bool ivp_mp_bus_ctrl_assign(ivp_mp_bus_ctrl_t *ctrl,
                             ivp_core_t *const *cores, uint32_t core_count,
                             const uint32_t *soft_slots, uint32_t soft_count,

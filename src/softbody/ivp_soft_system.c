@@ -1861,6 +1861,9 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
         sb->active_anchor_count = 0u;
     }
 
+    for (uint32_t i = 0u; i < sys->bus_ctrl_count; ++i) {
+        if (sys->bus_ctrls[i]) ivp_mp_bus_ctrl_drop_scratch(sys->bus_ctrls[i]);
+    }
     ivp_arena_end_transaction(&sys->soft_arena);
 }
 
