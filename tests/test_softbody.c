@@ -1895,7 +1895,7 @@ IVP_TEST(character_depenetration_ignores_recycled_soft_slots)
         ivp_character_handle_t ch;
         IVP_ASSERT_EQ(ivp_character_create(env, &cd, &ch), IVP_OK);
         ivp_char_system_begin_psi(env);
-        ivp_char_step_substep(env, ch.slot, 1.0 / 66.0, true, NULL, NULL);
+        ivp_char_step_substep(env, ch.slot, 1.0 / 66.0, true, NULL);
         ivp_character_state_t state;
         IVP_ASSERT_EQ(ivp_character_get_state(env, ch, &state), IVP_OK);
         positions[recycle] = state.position_ws;

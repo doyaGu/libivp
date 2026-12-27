@@ -154,19 +154,26 @@ typedef struct ivp_char_system {
 /* Synchronous rigid-impulse sink used by the Priority-460 multiphysics bus so
  * KCC impulses accumulate directly into shadow rigid proxies / synchronous
  * core->speed & core->rot_speed without touching async speed_change. */
-typedef void (*ivp_char_rigid_impulse_fn)(void *ctx,
-                                          struct ivp_object *obj,
-                                          const double pt_ws[3],
-                                          const double imp_ws[3]);
+typedef struct ivp_char_rigid_access {
+    void  *ctx;
+    void   (*impulse)(void *ctx, struct ivp_object *obj,
+                      const double pt_ws[3], const double imp_ws[3]);
+    /* Velocity of the body along `dir_ws` at a point, earlier impulses included */
+    double (*speed_along)(void *ctx, const struct ivp_object *obj,
+                          const double pt_ws[3], const double dir_ws[3]);
+} ivp_char_rigid_access_t;
+
+double ivp_char_core_speed_along(void *ctx, const struct ivp_object *obj,
+                                 const double pt_ws[3], const double dir_ws[3]);
 
 /* Step one character for one substep `sub_dt` inside the Priority-460 bus
- * (or post_sim_units for pure static/airborne characters). */
+ * (or post_sim_units for pure static/airborne characters). `rigid` is NULL to
+ * act on the cores directly. */
 void ivp_char_step_substep(struct ivp_environment *env,
                            uint32_t char_slot,
                            double sub_dt,
                            bool is_first_substep,
-                           ivp_char_rigid_impulse_fn rigid_imp_fn,
-                           void *rigid_imp_ctx);
+                           const ivp_char_rigid_access_t *rigid);
 
 /* PSI lifecycle hooks orchestrated by ivp_environment.c:
  *   1. ivp_char_system_begin_psi      : snapshot prev pose, clear stale impact, probe overlaps

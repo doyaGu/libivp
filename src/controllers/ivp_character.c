@@ -322,12 +322,10 @@ static void kcc_rigid_point_velocity(const ivp_object_t *obj,
 
 /* Strictly synchronous rigid impulse injection (modifies core->speed / rot_speed
  * or Priority-460 shadow rigid proxy; NEVER touches async speed_change). */
-static void kcc_sync_push_rigid(void *opaque,
-                                ivp_object_t *obj,
+static void kcc_sync_push_rigid(ivp_object_t *obj,
                                 const double pt_ws[3],
                                 const double imp_ws[3])
 {
-    (void)opaque;
     if (!obj || !obj->physical_core) return;
     ivp_core_t *core = obj->physical_core;
     if (core->physical_unmoveable || core->pinned) return;
@@ -344,11 +342,19 @@ static void kcc_sync_push_rigid(void *opaque,
     core->rot_speed = rot_sp;
 }
 
+double ivp_char_core_speed_along(void *ctx, const ivp_object_t *obj,
+                                 const double pt_ws[3], const double dir_ws[3])
+{
+    (void)ctx;
+    double v[3];
+    kcc_rigid_point_velocity(obj, pt_ws, v);
+    return kcc_dot(v, dir_ws);
+}
+
 static void kcc_apply_rigid_impulse(ivp_object_t *obj,
                                     const double pt_ws[3],
                                     const double imp_ws[3],
-                                    ivp_char_rigid_impulse_fn rigid_imp_fn,
-                                    void *rigid_imp_ctx)
+                                    const ivp_char_rigid_access_t *rigid)
 {
     if (!obj || !obj->physical_core) return;
     ivp_core_t *core = obj->physical_core;
@@ -360,10 +366,10 @@ static void kcc_apply_rigid_impulse(ivp_object_t *obj,
     const double mag2 = kcc_dot(imp_ws, imp_ws);
     if (!(mag2 > 1.0e-12)) return;
 
-    if (rigid_imp_fn) {
-        rigid_imp_fn(rigid_imp_ctx, obj, pt_ws, imp_ws);
+    if (rigid) {
+        rigid->impulse(rigid->ctx, obj, pt_ws, imp_ws);
     } else {
-        kcc_sync_push_rigid(NULL, obj, pt_ws, imp_ws);
+        kcc_sync_push_rigid(obj, pt_ws, imp_ws);
     }
 }
 
@@ -373,6 +379,32 @@ static void kcc_world_velocity(const ivp_char_numeric_t *n, double v[3])
 {
     for (int k = 0; k < 3; ++k)
         v[k] = n->vel_ws[k] + (n->is_grounded ? n->ground_velocity_ws[k] : 0.0);
+}
+
+/* The impulse along `dir` that brings the body to `speed` at the point; 0 if it
+ * is that fast already, DBL_MAX if nothing moves it. */
+static double kcc_impulse_to_speed(const ivp_object_t *obj, const double pt_ws[3],
+                                   const double dir[3], double speed,
+                                   const ivp_char_rigid_access_t *rigid)
+{
+    const ivp_core_t *core = obj ? obj->physical_core : NULL;
+    if (!core || core->physical_unmoveable || core->pinned) return DBL_MAX;
+    const double now = rigid ? rigid->speed_along(rigid->ctx, obj, pt_ws, dir)
+                             : ivp_char_core_speed_along(NULL, obj, pt_ws, dir);
+    if (now >= speed) return 0.0;
+
+    double r[3], rxd[3];
+    for (int k = 0; k < 3; ++k) r[k] = pt_ws[k] - (double)core->m_world_f_core_last_psi.pos.k[k];
+    kcc_cross(r, dir, rxd);
+    double inv_mass = (double)core->inv_mass;
+    for (int c = 0; c < 3; ++c) {
+        double a = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            a += (double)core->m_world_f_core_last_psi.rot.rows[k].k[c] * rxd[k];
+        }
+        inv_mass += a * a * (double)core->inv_rot_inertia.k[c];
+    }
+    return inv_mass > 1.0e-12 ? (speed - now) / inv_mass : DBL_MAX;
 }
 
 static void kcc_record_impact_if_stronger(ivp_char_numeric_t *n,
@@ -847,11 +879,45 @@ static void kcc_push_out(const ivp_environment_t *env,
     for (int k = 0; k < 3; ++k) n->pos_ws[k] += push[k] / len * allowed;
 }
 
+/* A body light enough for the character to stop within the substep is shoved
+ * away and does not crush it. Returns false for all others. */
+static bool kcc_shove_light_body(ivp_char_numeric_t *n,
+                                 const ivp_collide_shape_hit_t *hit,
+                                 double dt,
+                                 bool apply,
+                                 const ivp_char_rigid_access_t *rigid)
+{
+    if (!n->enable_rigid_push || hit->target != IVP_SPATIAL_HIT_RIGID || !hit->rigid_object) {
+        return false;
+    }
+    double away[3], pt[3], v_char[3];
+    for (int k = 0; k < 3; ++k) {
+        away[k] = -(double)hit->normal_ws.k[k];
+        pt[k] = (double)hit->point_on_target_ws.k[k];
+    }
+    kcc_world_velocity(n, v_char);
+    double speed = kcc_dot(v_char, away);
+    if (speed < 0.0) speed = 0.0;
+    const double j = kcc_impulse_to_speed(hit->rigid_object, pt, away, speed, rigid);
+    if (j > n->max_push_force * dt) return false;
+    if (apply) {
+        /* Resolve the overlap within a few PSIs, not with a bang. */
+        speed += fmin(0.1 * (double)hit->penetration_depth / dt, 1.0);
+        const double jout = fmin(kcc_impulse_to_speed(hit->rigid_object, pt, away, speed, rigid),
+                                 n->max_push_force * dt);
+        const double imp[3] = { away[0] * jout, away[1] * jout, away[2] * jout };
+        kcc_apply_rigid_impulse(hit->rigid_object, pt, imp, rigid);
+    }
+    return true;
+}
+
 static void kcc_depenetrate(const ivp_environment_t *env,
                             ivp_char_inst_t *inst,
                             ivp_time_t at_time,
+                            double dt,
                             const ivp_query_shape_t *capsule,
-                            const ivp_spatial_filter_t *filter)
+                            const ivp_spatial_filter_t *filter,
+                            const ivp_char_rigid_access_t *rigid)
 {
     ivp_char_numeric_t *n = &inst->num;
     n->is_crushed = 0u;
@@ -889,10 +955,13 @@ static void kcc_depenetrate(const ivp_environment_t *env,
             if (hits[i].target == IVP_SPATIAL_HIT_RIGID && hits[i].rigid_object) {
                 kcc_record_impact_if_stronger(n, hits[i].rigid_object, hn, pt);
             }
+            const bool light = kcc_shove_light_body(n, &hits[i], dt, iter == 0, rigid);
+            /* What lies on the head of a standing character gives way itself. */
+            if (light && n->is_grounded && kcc_dot(hn, n->up_dir_ws) < -0.5) continue;
             for (uint32_t s = 0u; s < seen_count && !squeezed; ++s) {
                 squeezed = kcc_dot(seen_normals[s], hn) < -0.7;
             }
-            if (seen_count < KCC_MAX_DEPEN_HITS) {
+            if (!light && seen_count < KCC_MAX_DEPEN_HITS) {
                 seen_normals[seen_count][0] = hn[0];
                 seen_normals[seen_count][1] = hn[1];
                 seen_normals[seen_count][2] = hn[2];
@@ -934,6 +1003,7 @@ static void kcc_depenetrate(const ivp_environment_t *env,
     double residual_depth = 0.0;
     for (size_t i = 0u; i < rem_cnt; ++i) {
         const double d = (double)rem_hits[i].penetration_depth;
+        if (kcc_shove_light_body(n, &rem_hits[i], dt, false, rigid)) continue;
         if (d > residual_depth) residual_depth = d;
         if (seen_count < KCC_MAX_DEPEN_HITS) {
             seen_normals[seen_count][0] = (double)rem_hits[i].normal_ws.k[0];
@@ -1111,8 +1181,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
                            uint32_t char_slot,
                            double dt,
                            bool is_first_substep,
-                           ivp_char_rigid_impulse_fn rigid_imp_fn,
-                           void *rigid_imp_ctx)
+                           const ivp_char_rigid_access_t *rigid)
 {
     if (!env || !env->pl || !env->pl->char_system || !(dt > 0.0)) return;
     ivp_char_system_t *sys = env->pl->char_system;
@@ -1148,7 +1217,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
     }
 
     /* 2. EPA depenetration, crush detection, and fast-impact tracking */
-    kcc_depenetrate(env, inst, at_time, &capsule, &filter);
+    kcc_depenetrate(env, inst, at_time, dt, &capsule, &filter, rigid);
     if (n->is_crushed) {
         memset(n->vel_ws, 0, sizeof(n->vel_ws));
         memset(n->launch_vel_ws, 0, sizeof(n->launch_vel_ws));
@@ -1175,8 +1244,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
             -u[2] * (n->mass * n->jump_speed)
         };
         if (n->support_target == IVP_SPATIAL_HIT_RIGID && inst->support_obj && n->enable_rigid_push) {
-            kcc_apply_rigid_impulse(inst->support_obj, n->ground_point_ws, recoil_imp,
-                                    rigid_imp_fn, rigid_imp_ctx);
+            kcc_apply_rigid_impulse(inst->support_obj, n->ground_point_ws, recoil_imp, rigid);
         }
 #if IVP_ENABLE_SOFTBODY
         else if (n->support_target == IVP_SPATIAL_HIT_SOFTBODY &&
@@ -1323,6 +1391,12 @@ void ivp_char_step_substep(ivp_environment_t *env,
 
         if (is_walkable) {
             grounded_now = true;
+            /* The ground carries the weight: none of it slides downhill. */
+            const double sink = kcc_dot(rem, u), vsink = kcc_dot(n->vel_ws, u);
+            for (int k = 0; k < 3; ++k) {
+                if (sink < 0.0) rem[k] -= sink * u[k];
+                if (vsink < 0.0) n->vel_ws[k] -= vsink * u[k];
+            }
             if (cos_slope > best_ground_cos) {
                 best_ground_cos = cos_slope;
                 best_ground_hit = hit;
@@ -1385,10 +1459,18 @@ void ivp_char_step_substep(ivp_environment_t *env,
                 const double max_j = n->max_push_force * dt;
                 double jmag = n->mass * push_speed * 0.35;
                 if (jmag > max_j) jmag = max_j;
+                if (hit.target == IVP_SPATIAL_HIT_RIGID) {
+                    /* Never faster than the character walks */
+                    double v_char[3];
+                    kcc_world_velocity(n, v_char);
+                    const double into[3] = { -hn[0], -hn[1], -hn[2] };
+                    const double need = kcc_impulse_to_speed(hit.rigid_object, hpt, into,
+                                                             kcc_dot(v_char, into), rigid);
+                    if (jmag > need) jmag = need;
+                }
                 const double push_imp[3] = { -hn[0] * jmag, -hn[1] * jmag, -hn[2] * jmag };
                 if (hit.target == IVP_SPATIAL_HIT_RIGID && hit.rigid_object && n->enable_rigid_push) {
-                    kcc_apply_rigid_impulse(hit.rigid_object, hpt, push_imp,
-                                            rigid_imp_fn, rigid_imp_ctx);
+                    kcc_apply_rigid_impulse(hit.rigid_object, hpt, push_imp, rigid);
                 }
 #if IVP_ENABLE_SOFTBODY
                 else if (hit.target == IVP_SPATIAL_HIT_SOFTBODY && n->enable_softbody_coupling) {
@@ -1589,7 +1671,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
             kcc_capture_rigid_support(inst, &best_ground_hit, at_time);
             if (n->enable_rigid_push && has_weight) {
                 kcc_apply_rigid_impulse(best_ground_hit.rigid_object, n->ground_point_ws,
-                                        weight_imp, rigid_imp_fn, rigid_imp_ctx);
+                                        weight_imp, rigid);
             }
         }
 #if IVP_ENABLE_SOFTBODY
@@ -1664,8 +1746,7 @@ static void kcc_bus_do_simulation(ivp_sim_ctrl_t *c, ivp_sim_es_t *es, ivp_pvec_
     ivp_char_bus_ctrl_t *ctrl = (ivp_char_bus_ctrl_t *)c;
     if (!ctrl || !ctrl->env || ctrl->char_count == 0u) return;
     for (uint32_t i = 0u; i < ctrl->char_count; ++i) {
-        ivp_char_step_substep(ctrl->env, ctrl->char_slots[i], es->delta_time, true,
-                              kcc_sync_push_rigid, NULL);
+        ivp_char_step_substep(ctrl->env, ctrl->char_slots[i], es->delta_time, true, NULL);
     }
 }
 
@@ -2099,7 +2180,7 @@ void ivp_char_system_post_sim_units(ivp_environment_t *env)
         for (uint32_t i = sys->first_live; i != UINT32_MAX; i = sys->chars[i].num.next_live) {
             const ivp_char_numeric_t *n = &sys->chars[i].num;
             if (n->active && !n->stepped_in_bus)
-                ivp_char_step_substep(env, i, dt, true, kcc_sync_push_rigid, NULL);
+                ivp_char_step_substep(env, i, dt, true, NULL);
         }
     }
 

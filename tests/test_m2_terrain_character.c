@@ -1730,6 +1730,106 @@ IVP_TEST(kcc_light_ground_does_not_throw_its_rider)
     ivp_shape_release(plate);
 }
 
+static ivp_char_h_t add_character(ivp_world_t *w, double x, double y, double z)
+{
+    ivp_world_char_desc_t d;
+    ivp_world_char_desc_init(&d);
+    d.position_ws = ivp_vec3r((ivp_real_t)x, (ivp_real_t)y, (ivp_real_t)z);
+    return ivp_world_create_character(w, &d, NULL);
+}
+
+/* A walking character shoves light crates along at its own pace. */
+IVP_TEST(pushed_crates_keep_walking_pace)
+{
+    static const double k_mass[4] = { 0.5, 2.0, 8.0, 50.0 };
+    ivp_shape_t *floor_sh = make_box_shape(20.0, 0.25, 20.0);
+    ivp_shape_t *crate_sh = make_box_shape(0.4, 0.6, 0.4);
+    for (int m = 0; m < 4; ++m) {
+        ivp_world_t *w = make_yup_world(8u);
+        add_box(w, floor_sh, 1u, 0.0, -0.25, 0.0, 1.0, true, 0.5);
+        const ivp_body_h_t crate = add_box(w, crate_sh, 2u, 1.2, 0.61, 0.0, k_mass[m], false, 0.5);
+        const ivp_char_h_t c = add_character(w, 0.0, 0.92, 0.0);
+        ivp_character_input_t in;
+        ivp_character_input_init(&in);
+        in.desired_velocity_ws = ivp_vec3r(1, 0, 0);
+        IVP_ASSERT_EQ(ivp_world_character_set_input(w, c, &in), IVP_OK);
+        double fastest = 0.0;
+        ivp_world_body_state_t st;
+        for (int i = 0; i < 120; ++i) {
+            ivp_world_step_psi(w);
+            ivp_world_body_get_state(w, crate, &st);
+            fastest = fmax(fastest, (double)st.linear_velocity.k[0]);
+        }
+        IVP_ASSERT_TRUE(fastest < 1.1);
+        IVP_ASSERT_TRUE(st.position.k[0] > 1.9);
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(crate_sh);
+    ivp_shape_release(floor_sh);
+}
+
+IVP_TEST(idle_character_does_not_creep_down_a_walkable_slope)
+{
+    ivp_shape_t *ramp = make_box_shape(20.0, 0.25, 20.0);
+    for (int deg = 10; deg <= 40; deg += 10) {
+        const double a = deg * M2_PI / 180.0;
+        ivp_world_t *w = make_yup_world(8u);
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = ramp;
+        bd.unmovable = true;
+        bd.orientation = ivp_quatr_make(0, 0, (ivp_real_t)sin(0.5 * a), (ivp_real_t)cos(0.5 * a));
+        ivp_world_create_body(w, &bd, NULL);
+        const ivp_char_h_t c = add_character(w, 0.0, 0.6 / cos(a) + 0.58, 0.0);
+        for (int i = 0; i < 30; ++i) ivp_world_step_psi(w);
+        ivp_world_char_state_t s0, s1;
+        IVP_ASSERT_EQ(ivp_world_character_get_state(w, c, &s0), IVP_OK);
+        for (int i = 0; i < 300; ++i) ivp_world_step_psi(w);
+        IVP_ASSERT_EQ(ivp_world_character_get_state(w, c, &s1), IVP_OK);
+        IVP_ASSERT_TRUE(s1.is_grounded);
+        for (int k = 0; k < 3; ++k) {
+            IVP_ASSERT_NEAR(s1.position_ws.k[k], s0.position_ws.k[k], 1.0e-3);
+        }
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(ramp);
+}
+
+/* A light box that lands on the head is shoved off; a heavy one does crush. */
+IVP_TEST(only_heavy_bodies_crush_a_character)
+{
+    static const double k_mass[3] = { 0.2, 2.0, 500.0 };
+    ivp_shape_t *floor_sh = make_box_shape(20.0, 0.25, 20.0);
+    ivp_shape_t *box = make_box_shape(0.3, 0.3, 0.3);
+    for (int m = 0; m < 3; ++m) {
+        ivp_world_t *w = make_yup_world(8u);
+        add_box(w, floor_sh, 1u, 0.0, -0.25, 0.0, 1.0, true, 0.5);
+        const ivp_char_h_t c = add_character(w, 0.0, 0.92, 0.0);
+        for (int i = 0; i < 10; ++i) ivp_world_step_psi(w);
+        const ivp_body_h_t b = add_box(w, box, 2u, 0.02, 2.6, 0.0, k_mass[m], false, 0.5);
+        int crushed = 0;
+        ivp_world_char_state_t st;
+        for (int i = 0; i < 120; ++i) {
+            ivp_world_step_psi(w);
+            ivp_world_character_get_state(w, c, &st);
+            crushed += st.is_crushed;
+        }
+        if (k_mass[m] < 100.0) {
+            ivp_world_body_state_t bs;
+            ivp_world_body_get_state(w, b, &bs);
+            IVP_ASSERT_EQ(crushed, 0);
+            IVP_ASSERT_TRUE(st.is_grounded);
+            IVP_ASSERT_NEAR(st.position_ws.k[0], 0.0, 0.3);
+            IVP_ASSERT_TRUE(bs.position.k[1] < 0.5);
+        } else {
+            IVP_ASSERT_TRUE(crushed > 0);
+        }
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(box);
+    ivp_shape_release(floor_sh);
+}
+
 /* A door closing on a character next to a wall crushes it; it must not
  * press it through the wall, whatever the thickness and the speed. */
 IVP_TEST(kcc_door_does_not_squeeze_through_wall)
@@ -3168,6 +3268,9 @@ int main(void)
     IVP_REGISTER(kcc_leaving_a_platform_keeps_its_velocity);
     IVP_REGISTER(kcc_light_ground_does_not_throw_its_rider);
     IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
+    IVP_REGISTER(pushed_crates_keep_walking_pace);
+    IVP_REGISTER(idle_character_does_not_creep_down_a_walkable_slope);
+    IVP_REGISTER(only_heavy_bodies_crush_a_character);
     IVP_REGISTER(kcc_activation_does_not_follow_a_moved_platform);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(kcc_removing_tiles_only_drops_their_riders);

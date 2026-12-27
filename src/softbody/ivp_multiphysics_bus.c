@@ -2000,6 +2000,19 @@ static void mp_bus_kcc_apply_rigid_impulse(void *opaque,
     ivp_core_set_speed_f(core, &sp);
     core->rot_speed = rot_sp;
 }
+
+static double mp_bus_kcc_speed_along(void *opaque,
+                                     const ivp_object_t *obj,
+                                     const double pt_ws[3],
+                                     const double dir_ws[3])
+{
+    const mp_bus_kcc_rigid_ctx_t *ctx = (const mp_bus_kcc_rigid_ctx_t *)opaque;
+    const mp_shadow_rigid_t *pr = ctx->proxy_count > 0u
+        ? mp_find_proxy(ctx->proxies, ctx->proxy_count, obj->physical_core) : NULL;
+    if (!pr || !pr->movable) return ivp_char_core_speed_along(NULL, obj, pt_ws, dir_ws);
+    const mp_scaled_twist_t unit = mp_shadow_free_response(pr, pt_ws, dir_ws);
+    return mp_twist_dot(&unit, &pr->twist);
+}
 #endif
 
 static int mp_substep_count(ivp_softbody_inst_t *const *sbs, uint32_t sb_count)
@@ -2157,9 +2170,11 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
          *    substep s+1 directly and queries see live substep sb->nodes.pos! */
         if (char_slots && char_count > 0u) {
             mp_bus_kcc_rigid_ctx_t kcc_rctx = { proxies, proxy_count };
+            const ivp_char_rigid_access_t rigid = {
+                &kcc_rctx, mp_bus_kcc_apply_rigid_impulse, mp_bus_kcc_speed_along
+            };
             for (uint32_t ci = 0u; ci < char_count; ++ci) {
-                ivp_char_step_substep(sys->env, char_slots[ci], h_d, (s == 0),
-                                      mp_bus_kcc_apply_rigid_impulse, &kcc_rctx);
+                ivp_char_step_substep(sys->env, char_slots[ci], h_d, (s == 0), &rigid);
             }
         }
 #endif
