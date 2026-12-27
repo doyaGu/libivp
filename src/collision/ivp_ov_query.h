@@ -19,10 +19,21 @@ typedef enum ivp_ov_query_order {
 } ivp_ov_query_order_t;
 
 /* Visit every accepted object in world-local object order.  Small queries
- * stay on the stack.  If scratch growth fails, the same order is produced by
- * repeated allocation-free scans. */
+ * stay on the stack, larger ones take scratch from the host, never from the
+ * tree's allocator: that may be the arena of a world, which a read-only query
+ * must not touch.  If scratch growth fails, the same order is produced by
+ * repeated allocation-free scans, in quadratic time. */
 void ivp_ov_query_visit_objects(
     const ivp_ov_tree_t *tree, const ivp_ov_node_t *root,
+    ivp_ov_query_order_t order,
+    ivp_ov_query_node_filter_fn node_filter,
+    ivp_ov_query_object_filter_fn object_filter,
+    ivp_ov_query_object_visit_fn visit,
+    void *context);
+
+/* The same with an explicit scratch allocator */
+void ivp_ov_query_visit_objects_scratch(
+    const ivp_allocator_t *scratch, const ivp_ov_node_t *root,
     ivp_ov_query_order_t order,
     ivp_ov_query_node_filter_fn node_filter,
     ivp_ov_query_object_filter_fn object_filter,

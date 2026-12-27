@@ -2,6 +2,7 @@
 #include "ivp_test.h"
 #include "ivp_test_fault_allocator.h"
 
+#include "collision/ivp_ov_query.h"
 #include "dynamics/ivp_env_pipeline.h"
 #include "dynamics/ivp_sim_internal.h"
 #include "solver/ivp_friction_internal.h"
@@ -1191,6 +1192,35 @@ static void *strong_reject_query_allocation(size_t size, void *context)
     return NULL;
 }
 
+typedef struct strong_ov_visit_log {
+    uint64_t keys[STRONG_OV_QUERY_FALLBACK_COUNT + 1];
+    int count;
+} strong_ov_visit_log_t;
+
+static bool strong_ov_any_node(void *context, const ivp_ov_node_t *node)
+{
+    (void)context;
+    (void)node;
+    return true;
+}
+
+static bool strong_ov_any_object(void *context, ivp_object_t *object)
+{
+    (void)context;
+    (void)object;
+    return true;
+}
+
+static void strong_ov_log_object(void *context, ivp_object_t *object)
+{
+    strong_ov_visit_log_t *log = (strong_ov_visit_log_t *)context;
+    if (log->count <= STRONG_OV_QUERY_FALLBACK_COUNT) {
+        log->keys[log->count++] = ivp_object_order_key(object);
+    }
+}
+
+/* Large queries take nothing from the environment's allocator, and visit the
+ * same objects in the same order when they get no scratch at all. */
 IVP_TEST(ov_query_allocation_failure_preserves_results)
 {
     ivp_environment_t *environment = strong_environment_create(0);
@@ -1221,7 +1251,25 @@ IVP_TEST(ov_query_allocation_failure_preserves_results)
             environment, &fallback, STRONG_OV_QUERY_FALLBACK_COUNT,
             IVP_REAL(4.0), IVP_REAL(1.0));
         *environment->allocator = saved_allocator;
-        ok = ok && strong_rejected_query_allocations > 0;
+        ok = ok && strong_rejected_query_allocations == 0;
+    }
+    for (int order = 0; ok && order < 2; order++) {
+        static strong_ov_visit_log_t stored, scanned;
+        const ivp_ov_tree_t *tree = &environment->pl->ov_tree;
+        ivp_allocator_t rejecting = *ivp_default_allocator();
+        rejecting.alloc = strong_reject_query_allocation;
+        stored.count = scanned.count = 0;
+        strong_rejected_query_allocations = 0;
+        ivp_ov_query_visit_objects(
+            tree, tree->root, (ivp_ov_query_order_t)order, strong_ov_any_node,
+            strong_ov_any_object, strong_ov_log_object, &stored);
+        ivp_ov_query_visit_objects_scratch(
+            &rejecting, tree->root, (ivp_ov_query_order_t)order, strong_ov_any_node,
+            strong_ov_any_object, strong_ov_log_object, &scanned);
+        ok = strong_rejected_query_allocations > 0 && stored.count > 64 &&
+             stored.count == scanned.count &&
+             memcmp(stored.keys, scanned.keys,
+                    (size_t)stored.count * sizeof(stored.keys[0])) == 0;
     }
     ok = ok && memcmp(&baseline, &fallback, sizeof(baseline)) == 0;
     ivp_environment_destroy(environment);

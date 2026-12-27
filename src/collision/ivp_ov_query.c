@@ -201,7 +201,20 @@ void ivp_ov_query_visit_objects(
     ivp_ov_query_object_visit_fn visit,
     void *context)
 {
-    if (!tree || !root || !node_filter || !object_filter || !visit ||
+    if (!tree) return;
+    ivp_ov_query_visit_objects_scratch(ivp_default_allocator(), root, order,
+                                       node_filter, object_filter, visit, context);
+}
+
+void ivp_ov_query_visit_objects_scratch(
+    const ivp_allocator_t *scratch, const ivp_ov_node_t *root,
+    ivp_ov_query_order_t order,
+    ivp_ov_query_node_filter_fn node_filter,
+    ivp_ov_query_object_filter_fn object_filter,
+    ivp_ov_query_object_visit_fn visit,
+    void *context)
+{
+    if (!scratch || !root || !node_filter || !object_filter || !visit ||
         (order != IVP_OV_QUERY_FORWARD &&
          order != IVP_OV_QUERY_REVERSE)) {
         return;
@@ -210,7 +223,7 @@ void ivp_ov_query_visit_objects(
         node_filter, object_filter, visit, context
     };
     ivp_ov_query_objects_t objects;
-    query_objects_init(&objects, tree->allocator);
+    query_objects_init(&objects, scratch);
     if (collect_query_objects(root, &query, order, &objects)) {
         if (!objects.ordered) {
             qsort(objects.items, objects.count, sizeof(*objects.items),
