@@ -25,6 +25,7 @@
 #include "collision/ivp_mindist_event_internal.h"
 #include "collision/ivp_mindist_region_internal.h"
 #include "collision/ivp_ov_query.h"
+#include <ivp/collision/ivp_ray_solver.h>
 #include "dynamics/ivp_env_pipeline.h"
 #include "collision/ivp_recheck_diagnostics.h"
 #include "collision/ivp_collision_diff.h"
@@ -2237,6 +2238,98 @@ static void region_push_body(ivp_region_invalidation_t *inv, ivp_object_t *obj)
         region_record_partner(&inv->wake, obj);
 }
 
+/* `p_os`: point of the terrain surface, in terrain space */
+static bool region_has_point(const ivp_dirty_region_t *region, const double p_os[3])
+{
+    const double tolerance = 1.0e-3;
+    for (size_t i = 0; i < region->count; ++i) {
+        const ivp_dirty_tile_box_t *box = &region->boxes[i];
+        bool inside = true;
+        for (int k = 0; k < 3; ++k) {
+            if (p_os[k] < box->min_os[k] - tolerance || p_os[k] > box->max_os[k] + tolerance) inside = false;
+        }
+        if (inside) return true;
+    }
+    return false;
+}
+
+static bool region_body_is_inside(const ivp_region_invalidation_t *inv, const ivp_object_t *obj)
+{
+    for (const ivp_md_synapse_t *syn = obj->invalid_synapses; syn; syn = syn->next) {
+        const ivp_mindist_t *md = syn->mindist;
+        const ivp_md_synapse_t *other = &md->synapse[&md->synapse[0] == syn ? 1 : 0];
+        if (other->l_obj != inv->terrain_obj || !other->edge) continue;
+        const ivp_compact_poly_point_t *pt =
+            ivp_edge_get_start_point(other->edge, ivp_edge_get_compact_ledge(other->edge));
+        const double p[3] = { (double)pt->k[0], (double)pt->k[1], (double)pt->k[2] };
+        if (region_has_point(inv->region, p)) return true;
+    }
+    return false;
+}
+
+typedef struct region_ray_ctx {
+    const ivp_region_invalidation_t *inv;
+    ivp_vec3r_t start_ws;
+    ivp_vec3r_t dir_ws;
+    bool        hit;
+} region_ray_ctx_t;
+
+static void region_ray_hit(void *opaque, ivp_object_t *object, const ivp_compact_ledge_t *ledge,
+                           const ivp_compact_triangle_t *triangle, double hit_dist,
+                           const double normal_os[3])
+{
+    (void)object; (void)ledge; (void)triangle; (void)normal_os;
+    region_ray_ctx_t *ctx = (region_ray_ctx_t *)opaque;
+    ivp_vec3r_t ws, os;
+    for (int k = 0; k < 3; ++k)
+        ws.k[k] = (ivp_real_t)((double)ctx->start_ws.k[k] + hit_dist * (double)ctx->dir_ws.k[k]);
+    ivp_transform_inv_point(&os, ctx->inv->region->pose, &ws);
+    const double p[3] = { (double)os.k[0], (double)os.k[1], (double)os.k[2] };
+    if (region_has_point(ctx->inv->region, p)) ctx->hit = true;
+}
+
+/* A fast body may have passed a thin tile completely. */
+static bool region_body_went_through(const ivp_region_invalidation_t *inv, const ivp_core_t *core)
+{
+    region_ray_ctx_t ctx = { inv, core->pos_world_f_core_last_psi, { { 0 } }, false };
+    ivp_vec3r_t end;
+    ivp_core_inline_calc_at_position(core, ivp_env_get_current_time(inv->terrain_obj->owner), &end);
+    double length = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        const double d = (double)end.k[k] - (double)ctx.start_ws.k[k];
+        length += d * d;
+    }
+    length = sqrt(length);
+    if (!(length > 1.0e-6)) return false;
+    for (int k = 0; k < 3; ++k)
+        ctx.dir_ws.k[k] = (ivp_real_t)(((double)end.k[k] - (double)ctx.start_ws.k[k]) / length);
+    const ivp_ray_solver_template_t templ = {
+        ctx.start_ws, ctx.dir_ws, (ivp_real_t)length, IVP_RAY_SOLVER_ALL
+    };
+    ivp_ray_solver_t ray;
+    ivp_ray_solver_init(&ray, &templ, region_ray_hit, &ctx);
+    ivp_surman_insert_all_ledges_hitting_ray(inv->terrain_obj->surman, &ray, inv->terrain_obj);
+    return ctx.hit;
+}
+
+/* The step under way was planned without the new tile. If it has carried the
+ * body into the tile, take the step back: the body stays where its last PSI
+ * put it, keeps its velocity, and the next PSI finds the collision. */
+static void region_take_back_step(const ivp_region_invalidation_t *inv, ivp_object_t *obj)
+{
+    ivp_core_t *core = obj->physical_core;
+    if (!core || core->physical_unmoveable || !IVP_MTIS_SIMULATED(core->movement_state)) return;
+    if (!region_body_is_inside(inv, obj) && !region_body_went_through(inv, core)) return;
+    ivp_vec3r_set_zero(&core->delta_world_f_core_psis);
+    core->q_world_f_core_next_psi = core->q_world_f_core_last_psi;
+    for (int c = ivp_core_n_objects(core) - 1; c >= 0; --c) {
+        ivp_object_t *part = ivp_core_object_at(core, c);
+        if (part->cache_object) ivp_object_invalid_cache_object(part);
+        ivp_object_recalc_invalid_mindists_of_object(part);
+    }
+    ivp_core_update_exact_mindist_events_of_core(core);
+}
+
 static void region_refresh_watcher(ivp_object_t *terrain, ivp_object_handle_t partner)
 {
     ivp_object_t *other = ivp_environment_get_object_by_handle(terrain->owner, partner);
@@ -2339,6 +2432,18 @@ static bool region_overlaps_body(const ivp_region_invalidation_t *inv, const ivp
                                       reach);
 }
 
+/* How far the step under way carries the object */
+static double region_step_travel(const ivp_object_t *obj)
+{
+    const ivp_core_t *core = obj->physical_core;
+    double d2 = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        const double v = (double)core->delta_world_f_core_psis.k[k];
+        d2 += v * v;
+    }
+    return sqrt(d2) * ivp_env_get_delta_psi_time(obj->owner);
+}
+
 /* How far the object can move before its watcher looks for new ledge pairs.
  * Until then the watcher knows only the ledges it found at its last scan. */
 static double region_watcher_slack(const ivp_synapse_oo_t *synapse)
@@ -2346,7 +2451,8 @@ static double region_watcher_slack(const ivp_synapse_oo_t *synapse)
     const ivp_hull_mgr_t *hm = synapse->object->hull_manager;
     const double limit = (double)hm->sorted_synapses.elems[synapse->lh.minlist_index].value;
     const double slack = limit - (double)hm->hull_value_last_vpsi;
-    return slack > 0.0 ? slack : 0.0;
+    const double travel = region_step_travel(synapse->object);
+    return slack > travel ? slack : travel;
 }
 
 typedef struct region_ov_ctx {
@@ -2534,6 +2640,19 @@ void ivp_mindist_region_end_invalidation(ivp_region_invalidation_t *inv)
     } else {
         for (uint32_t i = 0u; i < inv->refresh.count; ++i)
             region_refresh_watcher(tobj, inv->refresh.items[i].handle);
+    }
+
+    /* Every body near the new tiles is known to a watcher by now. */
+    if (tobj && tobj->ov_element) {
+        const ivp_ov_element_t *ov = tobj->ov_element;
+        for (int i = ov->collision_fvector.n - 1; i >= 0; --i) {
+            ivp_collision_t *coll = ov->collision_fvector.elems[i];
+            if (!coll || coll->cvt != &oo_collision_vt) continue;
+            const ivp_oo_watcher_t *w = (const ivp_oo_watcher_t *)coll;
+            ivp_object_t *other = w->synapses[w->synapses[0].object == tobj ? 1 : 0].object;
+            if (region_overlaps_body(inv, other, region_step_travel(other)))
+                region_take_back_step(inv, other);
+        }
     }
 
     for (uint32_t i = 0u; i < inv->wake.count; ++i) {

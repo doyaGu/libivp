@@ -418,6 +418,66 @@ IVP_TEST(terrain_tile_placed_under_falling_body_catches_it)
     ivp_terrain_tile_release(tile);
 }
 
+/* The step under way when the tile is set was planned without it. */
+IVP_TEST(terrain_tile_placed_within_the_step_catches_body)
+{
+    static const double k_speeds[4] = { 4.0, 8.0, 16.0, 60.0 };
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    ivp_result_t rc = IVP_ERR_INVALID_STATE;
+    ivp_shape_t *shape = make_box_shape(0.125, 0.125, 0.125);
+    IVP_ASSERT_TRUE(shape != NULL);
+    for (int thin = 0; thin < 2; ++thin) {
+        const double voxel = thin ? 0.0625 : 1.0, top = 2.0 * voxel;
+        ivp_terrain_tile_asset_t *tile =
+            make_flat_voxel_tile(16, 2, 16, 2, voxel, origin, true);
+        IVP_ASSERT_TRUE(tile != NULL);
+        for (int s = 0; s < 4; ++s) {
+            for (int g = 1; g < 10; ++g) {
+                ivp_world_t *world = make_yup_world(8u);
+                ivp_terrain_desc_t td;
+                ivp_terrain_desc_init(&td);
+                td.tile_size[1] = 2.0f;
+                const ivp_terrain_h_t terrain = ivp_world_create_terrain(world, &td, &rc);
+                IVP_ASSERT_EQ(rc, IVP_OK);
+                const double travel = k_speeds[s] / 60.0;
+                /* After three steps this part of the next one is left. */
+                const double gap = travel * 0.1 * g;
+                const ivp_body_h_t body = add_box(world, shape, 1u, 0.53, top + 0.125 + gap + 3.0 * travel,
+                                                  0.47, 5.0, false, 0.7);
+                const ivp_vec3r_t v = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)-k_speeds[s], IVP_REAL(0.0));
+                IVP_ASSERT_EQ(ivp_world_body_set_velocity(world, body, &v, NULL), IVP_OK);
+                ivp_world_body_state_t st;
+                double left = 0.0;
+                for (int i = 0; i < 8; ++i) {
+                    IVP_ASSERT_EQ(ivp_world_body_get_state(world, body, &st), IVP_OK);
+                    left = (double)st.position.k[1] - 0.125 - top;
+                    if (left < -(double)st.linear_velocity.k[1] / 60.0) break;
+                    ivp_world_step_psi(world);
+                }
+                IVP_ASSERT_TRUE(left < -(double)st.linear_velocity.k[1] / 60.0);
+                if (left > 0.002) {
+                    IVP_ASSERT_EQ(ivp_world_terrain_set_tile(world, terrain, 0u, 0u, 0u, tile, NULL), IVP_OK);
+                    ivp_world_body_state_t after;
+                    IVP_ASSERT_EQ(ivp_world_body_get_state(world, body, &after), IVP_OK);
+                    IVP_ASSERT_EQ(after.position.k[1], st.position.k[1]);
+                    IVP_ASSERT_EQ(after.linear_velocity.k[1], st.linear_velocity.k[1]);
+                    /* Not longer: a fast box bounces off the narrow tile. */
+                    double lowest = 1.0e9;
+                    for (int i = 0; i < 12; ++i) {
+                        ivp_world_step_psi(world);
+                        IVP_ASSERT_EQ(ivp_world_body_get_state(world, body, &st), IVP_OK);
+                        if ((double)st.position.k[1] < lowest) lowest = (double)st.position.k[1];
+                    }
+                    IVP_ASSERT_TRUE(lowest > top);
+                }
+                ivp_world_destroy(world);
+            }
+        }
+        ivp_terrain_tile_release(tile);
+    }
+    ivp_shape_release(shape);
+}
+
 /* Surface sizes from 8 MB on do not fit the 24-bit header field. */
 IVP_TEST(terrain_tile_larger_than_size_field_is_replaced_cleanly)
 {
@@ -2859,6 +2919,7 @@ int main(void)
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(terrain_seam_failure_preserves_both_tiles);
     IVP_REGISTER(terrain_tile_placed_under_falling_body_catches_it);
+    IVP_REGISTER(terrain_tile_placed_within_the_step_catches_body);
     IVP_REGISTER(terrain_tile_larger_than_size_field_is_replaced_cleanly);
     IVP_REGISTER(terrain_region_distinguishes_boundary_from_one_ulp_overlap);
     IVP_REGISTER(terrain_weld_finds_geometry_far_outside_owning_cell);
