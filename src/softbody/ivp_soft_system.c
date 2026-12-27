@@ -1256,6 +1256,40 @@ static void soft_check_sleep_support(const ivp_soft_system_t *sys, ivp_softbody_
     sb->sleep_support_valid = true;
 }
 
+static bool soft_is_calm(const ivp_environment_t *env, const ivp_softbody_inst_t *sb)
+{
+    return sb->calm_time >= (float)env->freeze_params.freeze_check_dtime;
+}
+
+static void soft_fall_asleep(ivp_softbody_inst_t *sb)
+{
+    sb->is_sleeping = true;
+    memset(sb->nodes.vel_x, 0, (size_t)sb->nodes.count * sizeof(float));
+    memset(sb->nodes.vel_y, 0, (size_t)sb->nodes.count * sizeof(float));
+    memset(sb->nodes.vel_z, 0, (size_t)sb->nodes.count * sizeof(float));
+    if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD && sb->mesh->edge_count > 0u) {
+        memset(sb->rod_omega, 0, (size_t)sb->mesh->edge_count * 3u * sizeof(float));
+    }
+}
+
+/* A calm soft body follows the rigid bodies around it to sleep at once: a step
+ * against frozen ones differs from one against live ones and might wake them. */
+static void soft_follow_to_sleep(const ivp_soft_system_t *sys, ivp_softbody_inst_t *sb)
+{
+    if (sb->is_sleeping || !soft_is_calm(sys->env, sb)) return;
+    bool any = false;
+    for (uint32_t k = 0u; k < sb->overlap_count + sb->active_anchor_count; ++k) {
+        const ivp_object_t *obj = k < sb->overlap_count
+            ? sb->overlap_objs[k]
+            : sys->anchors[sb->active_anchors[k - sb->overlap_count]].rigid_obj;
+        const ivp_core_t *c = obj ? obj->physical_core : NULL;
+        if (!c || c->physical_unmoveable) continue;
+        if (c->movement_state < IVP_MT_NOT_SIM) return;
+        any = true;
+    }
+    if (any) soft_fall_asleep(sb);
+}
+
 void ivp_soft_system_pre_psi(ivp_environment_t *env)
 {
     if (!env || !env->pl || !env->pl->soft_system) return;
@@ -1402,6 +1436,7 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
     }
 
     for (uint32_t a = 0u; a < active_count; ++a) {
+        soft_follow_to_sleep(sys, &sys->bodies[active_slots[a]]);
         soft_check_sleep_support(sys, &sys->bodies[active_slots[a]]);
     }
 
@@ -1451,7 +1486,7 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
             const uint32_t s_slot = active_slots[idx];
             ivp_softbody_inst_t *sb = &sys->bodies[s_slot];
             comp_softs[comp_soft_count++] = s_slot;
-            if (!sb->is_sleeping) any_soft_awake = true;
+            if (!sb->is_sleeping && !soft_is_calm(env, sb)) any_soft_awake = true;
 
             /* Collect movable rigid cores from overlap list + active_anchors */
             const uint32_t prev_cores = comp_core_count;
@@ -1694,27 +1729,27 @@ static void soft_update_sleep_state(ivp_environment_t *env, ivp_softbody_inst_t 
         return;
     }
 
+    /* Mean speed over the PSI: under a load the speed of the last substep may
+     * swing about a node that stays where it is. */
+    const float inv_dt = dt_psi > 1.0e-6f ? (1.0f / dt_psi) : 60.0f;
     float max_v2 = 0.0f;
     for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
         if (sb->nodes.inv_mass[i] <= 0.0f) continue;
-        const float v2 = sb->nodes.vel_x[i] * sb->nodes.vel_x[i] +
-                         sb->nodes.vel_y[i] * sb->nodes.vel_y[i] +
-                         sb->nodes.vel_z[i] * sb->nodes.vel_z[i];
+        const float dx = (float)(sb->nodes.pos_x[i] - sb->nodes.last_psi_x[i]) * inv_dt;
+        const float dy = (float)(sb->nodes.pos_y[i] - sb->nodes.last_psi_y[i]) * inv_dt;
+        const float dz = (float)(sb->nodes.pos_z[i] - sb->nodes.last_psi_z[i]) * inv_dt;
+        const float v2 = dx * dx + dy * dy + dz * dz;
         if (v2 > max_v2) max_v2 = v2;
     }
     const float v_thresh = (float)env->freeze_params.trans_threshold_short;
-    const float inv_dt = dt_psi > 1.0e-6f ? (1.0f / dt_psi) : 60.0f;
     const float max_sr = (max_v2 < v_thresh * v_thresh) ? soft_compute_max_strain_rate(sb, inv_dt) : 1.0f;
     /* Require both low nodal speed AND low element strain rate (<= 0.05 /s) before sleeping */
     if (max_v2 < v_thresh * v_thresh && max_sr < 0.05f) {
         sb->calm_time += dt_psi;
-        if (sb->calm_time >= (float)env->freeze_params.freeze_check_dtime) {
-            sb->is_sleeping = true;
-            for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
-                sb->nodes.vel_x[i] = 0.0f;
-                sb->nodes.vel_y[i] = 0.0f;
-                sb->nodes.vel_z[i] = 0.0f;
-            }
+        /* With rigid bodies awake around it the soft body only stops keeping
+         * them awake, and falls asleep after them. */
+        if (!sb->stepped_in_bus && soft_is_calm(env, sb)) {
+            soft_fall_asleep(sb);
         }
     } else {
         sb->calm_time = 0.0f;

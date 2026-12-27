@@ -2469,6 +2469,61 @@ static ivp_environment_t *make_bare_env(ivp_real_t gravity_y)
     return ivp_environment_create(&cfg);
 }
 
+/* A soft body and a rigid body next to it, below it or on top of it fall
+ * asleep; a push wakes both. */
+IVP_TEST(soft_and_rigid_bodies_fall_asleep_together)
+{
+    ivp_shape_t *floor_sh = make_box_shape(5.0f, 0.5f, 5.0f);
+    ivp_shape_t *box = make_box_shape(0.6f, 0.2f, 0.6f);
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.25), false);
+    static const double k_box[3][3] = { { 50, 0, 1.29 }, { 10, 0, 0.7 }, { 50, 1.02, 1.29 } };
+    static const double k_soft_y[3] = { 0.8, 1.2, 1.2 };
+    for (int mode = 0; mode < 3; ++mode) {
+        ivp_world_config_t wc;
+        ivp_world_config_init(&wc);
+        ivp_world_t *w = ivp_world_create(&wc, NULL);
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = floor_sh;
+        bd.unmovable = true;
+        bd.position = ivp_vec3r(0, 2, 0);
+        ivp_world_create_body(w, &bd, NULL);
+        ivp_body_desc_init(&bd);
+        bd.shape = box;
+        bd.mass = (ivp_real_t)k_box[mode][0];
+        bd.position = ivp_vec3r((ivp_real_t)k_box[mode][1], (ivp_real_t)k_box[mode][2], 0);
+        bd.start_in_simulation = true;
+        const ivp_body_h_t b = ivp_world_create_body(w, &bd, NULL);
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.mesh = mesh;
+        sd.material.density = 200;
+        sd.world_from_mesh.pos = ivp_vec3r(0, (ivp_real_t)k_soft_y[mode], 0);
+        const ivp_soft_h_t s = ivp_world_create_softbody(w, &sd, NULL);
+        int both = 0;
+        ivp_world_body_state_t bs;
+        ivp_softbody_stats_t ss;
+        for (int i = 0; i < 600; ++i) {
+            ivp_world_step_psi(w);
+            ivp_world_body_get_state(w, b, &bs);
+            ivp_world_softbody_get_stats(w, s, &ss);
+            if (i >= 400) both += ss.is_sleeping && bs.movement_state >= IVP_MT_NOT_SIM;
+        }
+        IVP_ASSERT_EQ(both, 200);
+        const ivp_vec3r_t up = ivp_vec3r(0, -3, 0);
+        const ivp_vec3f_t no_turn = ivp_vec3f(0, 0, 0);
+        ivp_world_body_set_velocity(w, b, &up, &no_turn);
+        for (int i = 0; i < 3; ++i) ivp_world_step_psi(w);
+        ivp_world_softbody_get_stats(w, s, &ss);
+        ivp_world_body_get_state(w, b, &bs);
+        IVP_ASSERT_TRUE(!ss.is_sleeping && bs.movement_state < IVP_MT_NOT_SIM);
+        ivp_world_destroy(w);
+    }
+    ivp_soft_mesh_release(mesh);
+    ivp_shape_release(box);
+    ivp_shape_release(floor_sh);
+}
+
 IVP_TEST(rods_keep_their_spin_and_their_length)
 {
     /* Free rod turning about its middle */
@@ -2533,6 +2588,7 @@ IVP_TEST(rods_keep_their_spin_and_their_length)
 
 int main(void)
 {
+    IVP_REGISTER(soft_and_rigid_bodies_fall_asleep_together);
     IVP_REGISTER(rods_keep_their_spin_and_their_length);
     IVP_REGISTER(tet_volume_never_gains_energy);
     IVP_REGISTER(cloth_holds_more_than_64_rigid_bodies);
