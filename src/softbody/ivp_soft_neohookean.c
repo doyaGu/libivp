@@ -2119,7 +2119,38 @@ static void soft_refresh_cloth_bends(ivp_softbody_inst_t *sb)
     }
 }
 
-void ivp_soft_evaluate_fracture(ivp_softbody_inst_t *sb)
+/* The node of a torn edge to split; UINT32_MAX if both are held in place, since
+ * a split would let intact elements off the pin or the anchor. */
+static uint32_t soft_pick_split_node(const ivp_soft_system_t *sys, const ivp_softbody_inst_t *sb,
+                                     uint32_t va, uint32_t vb)
+{
+    const uint32_t node[2] = { va, vb };
+    for (int i = 0; i < 2; ++i) {
+        bool held = sb->nodes.pinned_mask[node[i]] != 0u || sb->nodes.inv_mass[node[i]] <= 0.0f;
+        for (uint32_t k = 0u; k < sys->anchor_cap && !held; ++k) {
+            const ivp_soft_anchor_t *anc = &sys->anchors[k];
+            held = anc->alive && !anc->broken_pending && anc->soft_slot == sb->slot &&
+                   anc->soft_gen == sb->generation && anc->node_index == node[i];
+        }
+        if (!held) return node[i];
+    }
+    return UINT32_MAX;
+}
+
+/* Whether a cloth triangle at node v lies ahead of it along dir */
+static bool soft_tri_is_ahead(const ivp_softbody_inst_t *sb, const uint32_t tv[3],
+                              uint32_t v, const float dir[3])
+{
+    float s = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+        s += (float)(sb->nodes.pos_x[tv[k]] - sb->nodes.pos_x[v]) * dir[0] +
+             (float)(sb->nodes.pos_y[tv[k]] - sb->nodes.pos_y[v]) * dir[1] +
+             (float)(sb->nodes.pos_z[tv[k]] - sb->nodes.pos_z[v]) * dir[2];
+    }
+    return s > 0.0f;
+}
+
+void ivp_soft_evaluate_fracture(const ivp_soft_system_t *sys, ivp_softbody_inst_t *sb)
 {
     if (!sb || !(sb->material.fracture_stress > IVP_REAL(0.0))) return;
 
@@ -2232,9 +2263,8 @@ void ivp_soft_evaluate_fracture(ivp_softbody_inst_t *sb)
 
                 /* Vertex split along the fracture plane when spare node capacity allows
                  * and surviving tets span both sides of the plane. */
-                if (sb->nodes.count < sb->nodes.capacity) {
-                    const uint32_t split_v = sb->nodes.pinned_mask[best_va] && !sb->nodes.pinned_mask[best_vb]
-                                                 ? best_vb : best_va;
+                const uint32_t split_v = soft_pick_split_node(sys, sb, best_va, best_vb);
+                if (split_v != UINT32_MAX && sb->nodes.count < sb->nodes.capacity) {
                     uint32_t pos_side = 0u, neg_side = 0u;
                     for (uint32_t nt = 0u; nt < mesh->tet_count; ++nt) {
                         if (!sb->tet_alive[nt]) continue;
@@ -2340,24 +2370,24 @@ void ivp_soft_evaluate_fracture(ivp_softbody_inst_t *sb)
                 sb->tear_count++;
                 tore_any = true;
 
-                /* Split an endpoint of the highest-strain edge (preferring unpinned). */
-                if (sb->nodes.count < sb->nodes.capacity) {
-                    const uint32_t split_v = sb->nodes.pinned_mask[va] && !sb->nodes.pinned_mask[vb]
-                                                 ? vb : va;
-                    uint32_t incident_hi = 0u;
-                    for (uint32_t nt = t + 1u; nt < mesh->tri_count; ++nt) {
+                /* Split a free endpoint of the highest-strain edge across the pull. */
+                const uint32_t split_v = soft_pick_split_node(sys, sb, va, vb);
+                if (split_v != UINT32_MAX && sb->nodes.count < sb->nodes.capacity) {
+                    uint32_t ahead = 0u, behind = 0u;
+                    for (uint32_t nt = 0u; nt < mesh->tri_count; ++nt) {
                         if (!sb->tri_alive[nt]) continue;
                         const uint32_t *ntv = sb->tri_nodes + (size_t)nt * 3u;
                         if (ntv[0] == split_v || ntv[1] == split_v || ntv[2] == split_v) {
-                            incident_hi++;
+                            if (soft_tri_is_ahead(sb, ntv, split_v, fdir)) ahead++; else behind++;
                         }
                     }
-                    if (incident_hi > 0u) {
+                    if (ahead > 0u && behind > 0u) {
                         const uint32_t cloned = soft_clone_node(sb, split_v);
                         if (cloned != split_v) {
-                            for (uint32_t nt = t + 1u; nt < mesh->tri_count; ++nt) {
+                            for (uint32_t nt = 0u; nt < mesh->tri_count; ++nt) {
                                 if (!sb->tri_alive[nt]) continue;
                                 uint32_t *ntv = sb->tri_nodes + (size_t)nt * 3u;
+                                if (!soft_tri_is_ahead(sb, ntv, split_v, fdir)) continue;
                                 for (int k = 0; k < 3; ++k) {
                                     if (ntv[k] == split_v) ntv[k] = cloned;
                                 }

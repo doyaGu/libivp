@@ -617,7 +617,7 @@ void ivp_soft_solve_self_collisions(ivp_softbody_inst_t *sb,
                                     float h);
 void ivp_soft_solve_pair_collision(ivp_softbody_inst_t *sb_a,
                                    ivp_softbody_inst_t *sb_b);
-void ivp_soft_evaluate_fracture(ivp_softbody_inst_t *sb);
+void ivp_soft_evaluate_fracture(const ivp_soft_system_t *sys, ivp_softbody_inst_t *sb);
 void ivp_soft_rod_predict(ivp_softbody_inst_t *sb, float h);
 void ivp_soft_rod_update_velocity(ivp_softbody_inst_t *sb, float inv_h);
 void ivp_soft_update_embedded_mesh(ivp_softbody_inst_t *sb, bool use_interp);

@@ -2026,7 +2026,7 @@ IVP_TEST(fractured_tet_support_and_impulse)
             break;
         }
     }
-    ivp_soft_evaluate_fracture(sb);
+    ivp_soft_evaluate_fracture(env->pl->soft_system, sb);
     IVP_ASSERT_TRUE(sb->active_tri_count > mesh->tri_count);
     const uint32_t face = mesh->tri_count;
     const double center[3] = { 0, 0, 0 }, impulse[3] = { 0, 1, 0 };
@@ -2650,12 +2650,54 @@ IVP_TEST(rods_keep_their_spin_and_their_length)
     }
 }
 
+/* One of the two triangles at an anchored corner tears: the other one still
+ * hangs on the anchor. */
+IVP_TEST(tear_next_to_an_anchor_leaves_the_rest_attached)
+{
+    ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+    ivp_softbody_desc_t d;
+    ivp_softbody_desc_init(&d);
+    ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(4, 4, IVP_REAL(0.25), IVP_REAL(0.25), false);
+    d.mesh = mesh;
+    d.material.youngs_modulus = IVP_REAL(1e5);
+    d.material.fracture_stress = IVP_REAL(4e4);
+    ivp_softbody_handle_t h;
+    ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+    IVP_ASSERT_NOT_NULL(sb);
+    const ivp_vec3r_t p = ivp_vec3r(sb->nodes.pos_x[0], sb->nodes.pos_y[0], sb->nodes.pos_z[0]);
+    ivp_soft_anchor_handle_t anchor;
+    IVP_ASSERT_EQ(ivp_softbody_attach_node_to_object(env, h, 0u, NULL, &p, IVP_REAL(1e-9), 0, &anchor),
+                  IVP_OK);
+    sb->nodes.pos_x[1] += IVP_REAL(0.1125);
+    ivp_soft_evaluate_fracture(env->pl->soft_system, sb);
+    sb->nodes.pos_x[1] -= IVP_REAL(0.1125);
+    sb->material.fracture_stress = 0;
+    IVP_ASSERT_TRUE(sb->tear_count > 0u);
+    int before = 0, after = 0;
+    for (uint32_t t = 0u; t < mesh->tri_count; ++t) {
+        for (uint32_t k = 0u; sb->tri_alive[t] && k < 3u; ++k) {
+            before += mesh->tri_indices[t * 3u + k] == 0u;
+            after += sb->tri_nodes[t * 3u + k] == 0u;
+        }
+    }
+    IVP_ASSERT_TRUE(before > 0);
+    IVP_ASSERT_EQ(after, before);
+    ivp_softbody_stats_t s0, s1;
+    ivp_softbody_get_stats(env, h, &s0);
+    for (int i = 0; i < 66; ++i) ivp_environment_simulate_one_psi(env);
+    ivp_softbody_get_stats(env, h, &s1);
+    IVP_ASSERT_TRUE(s1.center_of_mass_ws.k[1] - s0.center_of_mass_ws.k[1] < IVP_REAL(1.0));
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+}
+
 int main(void)
 {
     IVP_REGISTER(soft_and_rigid_bodies_fall_asleep_together);
     IVP_REGISTER(fine_meshes_keep_their_size_with_self_collision);
     IVP_REGISTER(folded_cloth_gains_no_energy_from_self_collision);
     IVP_REGISTER(rods_keep_their_spin_and_their_length);
+    IVP_REGISTER(tear_next_to_an_anchor_leaves_the_rest_attached);
     IVP_REGISTER(tet_volume_never_gains_energy);
     IVP_REGISTER(cloth_holds_more_than_64_rigid_bodies);
     IVP_REGISTER(soft_nodes_see_all_faces_of_a_large_convex);

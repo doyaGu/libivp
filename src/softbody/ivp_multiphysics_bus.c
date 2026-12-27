@@ -2185,7 +2185,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
 
     /* Post-substep fracture evaluation */
     for (uint32_t bi = 0u; bi < sb_count; ++bi) {
-        ivp_soft_evaluate_fracture(sbs[bi]);
+        ivp_soft_evaluate_fracture(sys, sbs[bi]);
         sbs[bi]->cached_interp_valid = false;
         sbs[bi]->self_pair_start = 0u;
         sbs[bi]->self_pair_count = 0u;
