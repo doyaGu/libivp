@@ -221,6 +221,11 @@ void ivp_terrain_tile_get_aabb(const ivp_terrain_tile_asset_t *tile,
     }
 }
 
+uint32_t ivp_terrain_tile_reference_count(const ivp_terrain_tile_asset_t *tile)
+{
+    return tile ? (uint32_t)atomic_load_explicit(&tile->refcount, memory_order_relaxed) : 0u;
+}
+
 bool ivp_terrain_tile_owns_edge(const ivp_terrain_tile_asset_t *tile,
                                 const ivp_compact_edge_t *edge)
 {

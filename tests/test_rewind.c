@@ -19,6 +19,15 @@
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/dynamics/ivp_rewind.h>
 #include <ivp/geometry/ivp_surman.h>
+#if IVP_ENABLE_TERRAIN
+#include <ivp/builder/ivp_build_terrain_tile.h>
+#include <ivp/geometry/ivp_surman_mutable_tiles.h>
+#include "geometry/ivp_surman_mutable_tiles_internal.h"
+#endif
+#if IVP_ENABLE_SOFTBODY
+#include <ivp/softbody/ivp_softbody.h>
+#include "softbody/ivp_soft_internal.h"
+#endif
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -732,6 +741,204 @@ IVP_TEST(a_full_region_is_reported_and_replayed_alike)
     rw_fixture_destroy(fixture);
 }
 
+#if IVP_ENABLE_TERRAIN || IVP_ENABLE_SOFTBODY
+/* An empty world in a region, recorded with a keyframe every other PSI */
+static bool rw_open_assets(ivp_rewind_apply_fn_t apply, void *ctx, int capacity,
+                           void (*populate)(void *ctx, ivp_environment_t *env,
+                                            const ivp_allocator_t *allocator),
+                           rw_session_t *session)
+{
+    memset(session, 0, sizeof(*session));
+    session->region = ivp_memory_region_create(1u << 24, NULL);
+    if (!session->region) return false;
+    const ivp_allocator_t *allocator = ivp_memory_region_allocator(session->region);
+    ivp_environment_config_t world_config;
+    rw_config(&world_config);
+    world_config.allocator = (ivp_allocator_t *)allocator;
+    session->env = ivp_environment_create(&world_config);
+    if (!session->env) return false;
+    populate(ctx, session->env, allocator);
+    ivp_rewind_config_t config;
+    memset(&config, 0, sizeof(config));
+    config.keyframe_interval = 2;
+    config.keyframe_capacity = capacity;
+    config.apply = apply;
+    config.apply_ctx = ctx;
+    session->rewind = ivp_rewind_create(session->env, session->region, &config, NULL);
+    return session->rewind != NULL;
+}
+#endif
+
+#if IVP_ENABLE_TERRAIN
+typedef struct rw_tiles {
+    ivp_terrain_tile_asset_t *first, *second;
+    ivp_surman_mutable_tiles_t *terrain;
+    ivp_object_t *object;
+} rw_tiles_t;
+
+static ivp_terrain_tile_asset_t *rw_tile(int layers)
+{
+    uint8_t occupancy[8];
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < 8; i++) occupancy[i] = i < 4 * layers;
+    return ivp_terrain_tile_build_from_voxels(occupancy, 2, 2, 2, IVP_REAL(1.0), origin,
+                                              false, NULL);
+}
+
+static void rw_populate_terrain(void *ctx, ivp_environment_t *env,
+                                const ivp_allocator_t *allocator)
+{
+    rw_tiles_t *tiles = (rw_tiles_t *)ctx;
+    ivp_surman_mutable_tiles_desc_t desc;
+    ivp_surman_mutable_tiles_desc_init(&desc);
+    desc.tiles_x = desc.tiles_y = desc.tiles_z = 1u;
+    for (int k = 0; k < 3; k++) {
+        desc.origin_os[k] = 0.0f;
+        desc.tile_size[k] = 2.0f;
+    }
+    tiles->terrain = (ivp_surman_mutable_tiles_t *)ivp_alloc(allocator, sizeof(*tiles->terrain));
+    if (!tiles->terrain ||
+        ivp_surman_mutable_tiles_init(tiles->terrain, &desc, allocator) != IVP_OK) return;
+    (void)ivp_surman_mutable_tiles_set_tile(tiles->terrain, 0u, 0u, 0u, tiles->first);
+    ivp_object_template_t tmpl;
+    ivp_object_template_init(&tmpl);
+    tmpl.type = IVP_OBJECT_POLYGON;
+    tmpl.mass = IVP_REAL(1.0);
+    tmpl.physical_unmoveable = true;
+    tmpl.start_in_simulation = false;
+    tiles->object = ivp_environment_create_object(env, &tmpl, &tiles->terrain->base);
+}
+
+static void rw_swap_tile(void *ctx, ivp_environment_t *env, uint64_t psi,
+                         const void *data, size_t size)
+{
+    rw_tiles_t *tiles = (rw_tiles_t *)ctx;
+    (void)data;
+    (void)size;
+    if (psi == 4) {
+        (void)ivp_environment_mutable_terrain_set_tile(env, tiles->object, 0u, 0u, 0u,
+                                                       tiles->second);
+    }
+}
+
+static ivp_terrain_tile_asset_t *rw_current_tile(const rw_tiles_t *tiles)
+{
+    return ivp_surman_mutable_tiles_get_tile(tiles->terrain, 0u, 0u, 0u);
+}
+
+/* The world and every keyframe hold one reference to the tile they show. */
+IVP_TEST(seeking_keeps_terrain_tiles_alive)
+{
+    rw_tiles_t tiles;
+    memset(&tiles, 0, sizeof(tiles));
+    tiles.first = rw_tile(2);
+    tiles.second = rw_tile(1);
+    IVP_ASSERT_TRUE(tiles.first && tiles.second);
+    rw_session_t session;
+    IVP_ASSERT_TRUE(rw_open_assets(rw_swap_tile, &tiles, 8, rw_populate_terrain, &session));
+    IVP_ASSERT_TRUE(tiles.object != NULL);
+    for (int psi = 0; psi < 8; psi++) {
+        IVP_ASSERT_EQ(ivp_rewind_step(session.rewind, NULL, 0), IVP_OK);
+    }
+    /* keyframes 0, 2, 4 show the first tile, 6 the second; one for the test */
+    IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.first), 4u);
+    IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.second), 3u);
+
+    for (int round = 0; round < 3; round++) {
+        IVP_ASSERT_EQ(ivp_rewind_seek(session.rewind, 2), IVP_OK);
+        IVP_ASSERT_TRUE(rw_current_tile(&tiles) == tiles.first);
+        IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.first), 5u);
+        IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.second), 2u);
+        IVP_ASSERT_EQ(ivp_rewind_seek(session.rewind, 8), IVP_OK);
+        IVP_ASSERT_TRUE(rw_current_tile(&tiles) == tiles.second);
+        IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.first), 4u);
+        IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.second), 3u);
+    }
+
+    /* Branching drops the later keyframes and their references. */
+    IVP_ASSERT_EQ(ivp_rewind_seek(session.rewind, 3), IVP_OK);
+    IVP_ASSERT_EQ(ivp_rewind_step(session.rewind, NULL, 0), IVP_OK);
+    IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.first), 4u);
+    IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.second), 1u);
+
+    /* With the rewinder gone the world is the only other owner. */
+    ivp_rewind_destroy(session.rewind);
+    IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.first), 2u);
+    ivp_surman_mutable_tiles_t *terrain = tiles.terrain;
+    ivp_environment_destroy_object(session.env, tiles.object);
+    ivp_surman_mutable_tiles_destroy(terrain);
+    IVP_ASSERT_EQ(ivp_terrain_tile_reference_count(tiles.first), 1u);
+    ivp_environment_destroy(session.env);
+    ivp_memory_region_destroy(session.region);
+    ivp_terrain_tile_release(tiles.first);
+    ivp_terrain_tile_release(tiles.second);
+}
+#endif
+
+#if IVP_ENABLE_SOFTBODY
+typedef struct rw_soft {
+    ivp_soft_mesh_t *mesh;
+    ivp_softbody_handle_t body;
+} rw_soft_t;
+
+static void rw_populate_soft(void *ctx, ivp_environment_t *env,
+                             const ivp_allocator_t *allocator)
+{
+    rw_soft_t *soft = (rw_soft_t *)ctx;
+    (void)allocator;
+    ivp_softbody_desc_t desc;
+    ivp_softbody_desc_init(&desc);
+    desc.mesh = soft->mesh;
+    (void)ivp_softbody_create(env, &desc, &soft->body);
+}
+
+static void rw_destroy_soft(void *ctx, ivp_environment_t *env, uint64_t psi,
+                            const void *data, size_t size)
+{
+    (void)data;
+    (void)size;
+    if (psi == 4) ivp_softbody_destroy(env, ((rw_soft_t *)ctx)->body);
+}
+
+static unsigned rw_mesh_references(const ivp_soft_mesh_t *mesh)
+{
+    return (unsigned)atomic_load(&mesh->refcount);
+}
+
+/* Creation retains the mesh, so its creator may let go at once; a keyframe
+ * can then be its last owner. */
+IVP_TEST(seeking_keeps_soft_meshes_alive)
+{
+    uint8_t occupancy[8];
+    memset(occupancy, 1, sizeof(occupancy));
+    rw_soft_t soft;
+    memset(&soft, 0, sizeof(soft));
+    soft.mesh = ivp_soft_mesh_create_from_voxel_grid(occupancy, 2, 2, 2, IVP_REAL(0.2), false,
+                                                     NULL);
+    IVP_ASSERT_TRUE(soft.mesh != NULL);
+    rw_session_t session;
+    IVP_ASSERT_TRUE(rw_open_assets(rw_destroy_soft, &soft, 3, rw_populate_soft, &session));
+    ivp_soft_mesh_release(soft.mesh);
+    IVP_ASSERT_EQ(rw_mesh_references(soft.mesh), 2u);
+    for (int psi = 0; psi < 6; psi++) {
+        IVP_ASSERT_EQ(ivp_rewind_step(session.rewind, NULL, 0), IVP_OK);
+    }
+    IVP_ASSERT_EQ(rw_mesh_references(soft.mesh), 3u);   /* keyframes 0, 2, 4 */
+    for (int round = 0; round < 3; round++) {
+        IVP_ASSERT_EQ(ivp_rewind_seek(session.rewind, 2), IVP_OK);
+        IVP_ASSERT_EQ(rw_mesh_references(soft.mesh), 4u);
+        IVP_ASSERT_EQ(ivp_rewind_seek(session.rewind, 6), IVP_OK);
+        IVP_ASSERT_EQ(rw_mesh_references(soft.mesh), 3u);
+    }
+    /* The ring drops keyframe 0, and with it one reference. */
+    IVP_ASSERT_EQ(ivp_rewind_step(session.rewind, NULL, 0), IVP_OK);
+    IVP_ASSERT_EQ(rw_mesh_references(soft.mesh), 2u);
+    IVP_ASSERT_EQ(ivp_rewind_seek(session.rewind, 3), IVP_OK);
+    IVP_ASSERT_EQ(rw_mesh_references(soft.mesh), 3u);
+    rw_close(&session);
+}
+#endif
+
 int main(void)
 {
     IVP_REGISTER(recording_and_seeking_reproduce_the_reference);
@@ -744,5 +951,11 @@ int main(void)
     IVP_REGISTER(create_requires_the_world_in_the_region);
     IVP_REGISTER(create_fails_cleanly);
     IVP_REGISTER(a_full_region_is_reported_and_replayed_alike);
+#if IVP_ENABLE_TERRAIN
+    IVP_REGISTER(seeking_keeps_terrain_tiles_alive);
+#endif
+#if IVP_ENABLE_SOFTBODY
+    IVP_REGISTER(seeking_keeps_soft_meshes_alive);
+#endif
     IVP_RUN_ALL();
 }

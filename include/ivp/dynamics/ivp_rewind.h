@@ -22,6 +22,12 @@
  * and controller at its address: pointers stay valid for whatever exists at
  * the PSI sought, and things created after it are gone.
  *
+ * The reference-counted assets the world retains, soft-body meshes and
+ * terrain tiles, are the exception to memory outside the region: the
+ * keyframes keep them alive and a seek adjusts their counts.  A terrain
+ * surface manager must belong to an object of the environment to be seen.
+ * Assets the callback itself passes in must live as long as the recording.
+ *
  * The world may only change through ivp_rewind_step and the input callback,
  * and the callback must depend only on the PSI, its input and memory in the
  * region; otherwise a replay cannot reproduce the recording.  The rewinder
@@ -98,7 +104,10 @@ ivp_result_t ivp_rewind_step(ivp_rewind_t *rewind, const void *input,
 /* Move to the world after `psi` PSIs, which must lie between
  * ivp_rewind_oldest_psi and ivp_rewind_recorded_psi; IVP_ERR_INVALID_ARG
  * otherwise.  IVP_ERR_OUT_OF_MEMORY means a replayed PSI met a refused
- * allocation, as recorded; the world has still reached `psi`. */
+ * allocation, as recorded; the world has still reached `psi`.  When
+ * the storage allocator cannot list the assets to exchange, seeking back
+ * returns the same error and leaves the world where it was;
+ * ivp_rewind_current_psi tells the two apart. */
 ivp_result_t ivp_rewind_seek(ivp_rewind_t *rewind, uint64_t psi);
 
 ivp_environment_t *ivp_rewind_environment(const ivp_rewind_t *rewind);

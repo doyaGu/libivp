@@ -57,6 +57,9 @@ void ivp_surman_mutable_tiles_visit_ray_os(const ivp_surman_t *sm,
                                            ivp_mutable_tile_visit_fn visit_fn,
                                            void *ctx);
 
+/* References held on `tile`, for ownership checks in tests. */
+uint32_t ivp_terrain_tile_reference_count(const ivp_terrain_tile_asset_t *tile);
+
 /* O(1) pointer range test: true iff `edge` lies inside `tile`'s compact surface. */
 bool ivp_terrain_tile_owns_edge(const ivp_terrain_tile_asset_t *tile,
                                 const ivp_compact_edge_t *edge);

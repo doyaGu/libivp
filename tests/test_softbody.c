@@ -1171,14 +1171,15 @@ IVP_TEST(cow_mesh_refcount_and_rewind_safety)
     for (int i = 0; i < 8; ++i) {
         IVP_ASSERT_EQ(ivp_rewind_step(rw, NULL, 0u), IVP_OK);
     }
-    /* After PSI 4, A was destroyed and B was created */
-    IVP_ASSERT_EQ(atomic_load(&ma->refcount), 1u);
-    IVP_ASSERT_EQ(atomic_load(&mb->refcount), 2u);
+    /* After PSI 4, A was destroyed and B was created.  Every keyframe holds
+     * its own reference: 0, 2 and 4 to A, 6 to B; the test holds one of each. */
+    IVP_ASSERT_EQ(atomic_load(&ma->refcount), 4u);
+    IVP_ASSERT_EQ(atomic_load(&mb->refcount), 3u);
 
     /* Seek back to PSI 2: A is alive again, B is gone! */
     IVP_ASSERT_EQ(ivp_rewind_seek(rw, 2u), IVP_OK);
-    IVP_ASSERT_EQ(atomic_load(&ma->refcount), 2u);
-    IVP_ASSERT_EQ(atomic_load(&mb->refcount), 1u);
+    IVP_ASSERT_EQ(atomic_load(&ma->refcount), 5u);
+    IVP_ASSERT_EQ(atomic_load(&mb->refcount), 2u);
 
     ivp_rewind_destroy(rw);
     ivp_environment_destroy(env);

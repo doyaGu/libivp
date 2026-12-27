@@ -4,13 +4,23 @@
  * The input for the PSI that follows p PSIs is inputs[p - log_base]; the
  * log reaches log_base + input_count.  Keyframes are ascending by PSI and
  * the oldest one never lies before log_base, so every keyframe can replay
- * to any recorded PSI after it. */
+ * to any recorded PSI after it.
+ *
+ * Soft-body meshes and terrain tiles are reference counted and live outside
+ * the region; the world holds references to them through pointers inside it.
+ * A restore puts the pointers back but not the counts, so every keyframe owns
+ * a reference of its own to each asset its world holds, and a seek exchanges
+ * the world's references along with its memory. */
 #include <ivp/dynamics/ivp_rewind.h>
 
 #include <ivp/base/ivp_allocator.h>
 #include <ivp/base/ivp_assert.h>
 
 #include "dynamics/ivp_env_internal.h"
+#if IVP_ENABLE_TERRAIN
+#include <ivp/dynamics/ivp_object.h>
+#include "geometry/ivp_surman_mutable_tiles_internal.h"
+#endif
 #if IVP_ENABLE_SOFTBODY
 #include "softbody/ivp_soft_internal.h"
 #endif
@@ -23,9 +33,23 @@ typedef struct rewind_input {
     size_t size;
 } rewind_input_t;
 
+/* one entry for each reference the world holds */
+typedef struct rewind_assets {
+#if IVP_ENABLE_SOFTBODY
+    ivp_soft_mesh_t **meshes;
+    size_t mesh_count;
+#endif
+#if IVP_ENABLE_TERRAIN
+    ivp_terrain_tile_asset_t **tiles;
+    size_t tile_count;
+#endif
+    char unused;    /* a build without either feature */
+} rewind_assets_t;
+
 typedef struct rewind_keyframe {
     uint64_t psi;
     ivp_memory_checkpoint_t *checkpoint;
+    rewind_assets_t assets;
 } rewind_keyframe_t;
 
 struct ivp_rewind {
@@ -49,6 +73,144 @@ static void rewind_free_input(const ivp_rewind_t *rewind, rewind_input_t *input)
     input->size = 0;
 }
 
+#if IVP_ENABLE_TERRAIN
+/* The tiles of every terrain whose tile table the region holds; a table
+ * elsewhere keeps its tiles, and its references, through a restore. */
+static size_t rewind_collect_tiles(const ivp_environment_t *env,
+                                   ivp_terrain_tile_asset_t **out)
+{
+    size_t count = 0;
+    const int objects = ivp_environment_get_object_count(env);
+    for (int i = 0; i < objects; i++) {
+        const ivp_object_t *object = ivp_environment_get_object(env, i);
+        if (!object || !ivp_surman_is_mutable_tiles(object->surman)) continue;
+        const ivp_surman_mutable_tiles_t *terrain =
+            (const ivp_surman_mutable_tiles_t *)object->surman;
+        if (terrain->external_tile_pinning ||
+            terrain->allocator != ivp_env_get_allocator(env)) continue;
+        bool seen = false;    /* objects may share a surface manager */
+        for (int j = 0; j < i && !seen; j++) {
+            const ivp_object_t *earlier = ivp_environment_get_object(env, j);
+            seen = earlier && earlier->surman == object->surman;
+        }
+        if (seen) continue;
+        for (uint32_t t = 0; t < terrain->tile_count; t++) {
+            if (!terrain->tiles[t]) continue;
+            if (out) out[count] = terrain->tiles[t];
+            count++;
+        }
+    }
+    return count;
+}
+#endif
+
+static void rewind_assets_retain(const rewind_assets_t *assets)
+{
+    (void)assets;
+#if IVP_ENABLE_SOFTBODY
+    for (size_t i = 0; i < assets->mesh_count; i++) {
+        (void)ivp_soft_mesh_retain(assets->meshes[i]);
+    }
+#endif
+#if IVP_ENABLE_TERRAIN
+    for (size_t i = 0; i < assets->tile_count; i++) {
+        (void)ivp_terrain_tile_retain(assets->tiles[i]);
+    }
+#endif
+}
+
+static void rewind_assets_release(const rewind_assets_t *assets)
+{
+    (void)assets;
+#if IVP_ENABLE_SOFTBODY
+    for (size_t i = 0; i < assets->mesh_count; i++) {
+        ivp_soft_mesh_release(assets->meshes[i]);
+    }
+#endif
+#if IVP_ENABLE_TERRAIN
+    for (size_t i = 0; i < assets->tile_count; i++) {
+        ivp_terrain_tile_release(assets->tiles[i]);
+    }
+#endif
+}
+
+static void rewind_assets_free(const ivp_allocator_t *allocator, rewind_assets_t *assets)
+{
+    (void)allocator;
+#if IVP_ENABLE_SOFTBODY
+    if (assets->meshes) {
+        ivp_free(allocator, assets->meshes, assets->mesh_count * sizeof(*assets->meshes));
+    }
+#endif
+#if IVP_ENABLE_TERRAIN
+    if (assets->tiles) {
+        ivp_free(allocator, assets->tiles, assets->tile_count * sizeof(*assets->tiles));
+    }
+#endif
+    memset(assets, 0, sizeof(*assets));
+}
+
+/* List what the world refers to now, without taking references. */
+static bool rewind_assets_collect(const ivp_environment_t *env,
+                                  const ivp_allocator_t *allocator,
+                                  rewind_assets_t *assets)
+{
+    memset(assets, 0, sizeof(*assets));
+    (void)env;
+    (void)allocator;
+#if IVP_ENABLE_SOFTBODY
+    const size_t meshes = ivp_soft_system_collect_live_meshes(env, NULL, 0u);
+    if (meshes) {
+        assets->meshes = (ivp_soft_mesh_t **)ivp_alloc(
+            allocator, meshes * sizeof(*assets->meshes));
+        if (!assets->meshes) return false;
+        assets->mesh_count = ivp_soft_system_collect_live_meshes(
+            env, assets->meshes, meshes);
+    }
+#endif
+#if IVP_ENABLE_TERRAIN
+    const size_t tiles = rewind_collect_tiles(env, NULL);
+    if (tiles) {
+        assets->tiles = (ivp_terrain_tile_asset_t **)ivp_alloc(
+            allocator, tiles * sizeof(*assets->tiles));
+        if (!assets->tiles) {
+            rewind_assets_free(allocator, assets);
+            return false;
+        }
+        assets->tile_count = rewind_collect_tiles(env, assets->tiles);
+    }
+#endif
+    return true;
+}
+
+static void rewind_drop_keyframe(const ivp_allocator_t *allocator,
+                                 rewind_keyframe_t *keyframe)
+{
+    ivp_memory_checkpoint_destroy(keyframe->checkpoint);
+    rewind_assets_release(&keyframe->assets);
+    rewind_assets_free(allocator, &keyframe->assets);
+}
+
+/* checkpoint the world as it is and take the references it needs */
+static ivp_result_t rewind_capture_keyframe(const ivp_environment_t *env,
+                                            ivp_memory_region_t *region,
+                                            const ivp_allocator_t *allocator,
+                                            uint64_t psi, rewind_keyframe_t *out)
+{
+    ivp_result_t captured = IVP_ERR_OUT_OF_MEMORY;
+    out->psi = psi;
+    if (!rewind_assets_collect(env, allocator, &out->assets)) {
+        return IVP_ERR_OUT_OF_MEMORY;
+    }
+    out->checkpoint = ivp_memory_region_checkpoint(region, allocator, &captured);
+    if (!out->checkpoint) {
+        rewind_assets_free(allocator, &out->assets);
+        return captured;
+    }
+    rewind_assets_retain(&out->assets);
+    return IVP_OK;
+}
+
 ivp_rewind_t *ivp_rewind_create(ivp_environment_t *env,
                                 ivp_memory_region_t *region,
                                 const ivp_rewind_config_t *config,
@@ -67,9 +229,10 @@ ivp_rewind_t *ivp_rewind_create(ivp_environment_t *env,
     rewind_keyframe_t *keyframes = (rewind_keyframe_t *)ivp_alloc(
         allocator, sizeof(*keyframes) * (size_t)config->keyframe_capacity);
     ivp_result_t captured = IVP_ERR_OUT_OF_MEMORY;
-    ivp_memory_checkpoint_t *first = rewind && keyframes
-        ? ivp_memory_region_checkpoint(region, allocator, &captured) : NULL;
-    if (!first) {
+    if (rewind && keyframes) {
+        captured = rewind_capture_keyframe(env, region, allocator, 0, &keyframes[0]);
+    }
+    if (captured != IVP_OK) {
         if (keyframes) {
             ivp_free(allocator, keyframes,
                      sizeof(*keyframes) * (size_t)config->keyframe_capacity);
@@ -85,8 +248,6 @@ ivp_rewind_t *ivp_rewind_create(ivp_environment_t *env,
     rewind->storage = *allocator;
     rewind->config.storage = &rewind->storage;
     rewind->keyframes = keyframes;
-    rewind->keyframes[0].psi = 0;
-    rewind->keyframes[0].checkpoint = first;
     rewind->keyframe_count = 1;
     ivp_result_set(result, IVP_OK);
     return rewind;
@@ -106,7 +267,7 @@ void ivp_rewind_destroy(ivp_rewind_t *rewind)
                  sizeof(*rewind->inputs) * rewind->input_capacity);
     }
     for (int i = 0; i < rewind->keyframe_count; i++) {
-        ivp_memory_checkpoint_destroy(rewind->keyframes[i].checkpoint);
+        rewind_drop_keyframe(allocator, &rewind->keyframes[i]);
     }
     ivp_free(allocator, rewind->keyframes,
              sizeof(*rewind->keyframes) * (size_t)rewind->config.keyframe_capacity);
@@ -157,24 +318,22 @@ static void rewind_truncate(ivp_rewind_t *rewind)
     if (keep < rewind->input_count) rewind->input_count = keep;
     while (rewind->keyframe_count > 1 &&
            rewind->keyframes[rewind->keyframe_count - 1].psi > rewind->psi) {
-        ivp_memory_checkpoint_destroy(
-            rewind->keyframes[--rewind->keyframe_count].checkpoint);
+        rewind_drop_keyframe(&rewind->storage,
+                             &rewind->keyframes[--rewind->keyframe_count]);
     }
 }
 
 /* append a keyframe, dropping the oldest one and its inputs when full */
 static void rewind_add_keyframe(ivp_rewind_t *rewind,
-                                ivp_memory_checkpoint_t *checkpoint)
+                                const rewind_keyframe_t *keyframe)
 {
     if (rewind->keyframe_count == rewind->config.keyframe_capacity) {
-        ivp_memory_checkpoint_destroy(rewind->keyframes[0].checkpoint);
+        rewind_drop_keyframe(&rewind->storage, &rewind->keyframes[0]);
         memmove(rewind->keyframes, rewind->keyframes + 1,
                 sizeof(*rewind->keyframes) * (size_t)(rewind->keyframe_count - 1));
         rewind->keyframe_count--;
     }
-    rewind_keyframe_t *keyframe = &rewind->keyframes[rewind->keyframe_count++];
-    keyframe->psi = rewind->psi;
-    keyframe->checkpoint = checkpoint;
+    rewind->keyframes[rewind->keyframe_count++] = *keyframe;
 
     size_t dropped = (size_t)(rewind->keyframes[0].psi - rewind->log_base);
     if (dropped > 0) {
@@ -202,18 +361,17 @@ ivp_result_t ivp_rewind_step(ivp_rewind_t *rewind, const void *input,
     for (int i = 0; keyframe_due && i < rewind->keyframe_count; i++) {
         if (rewind->keyframes[i].psi == rewind->psi) keyframe_due = false;
     }
-    ivp_memory_checkpoint_t *checkpoint = NULL;
+    rewind_keyframe_t keyframe;
     if (keyframe_due) {
-        ivp_result_t captured = IVP_OK;
-        checkpoint = ivp_memory_region_checkpoint(rewind->region, allocator,
-                                                  &captured);
-        if (!checkpoint) return captured;
+        ivp_result_t captured = rewind_capture_keyframe(
+            rewind->env, rewind->region, allocator, rewind->psi, &keyframe);
+        if (captured != IVP_OK) return captured;
     }
     rewind_input_t copy = { NULL, size };
     if (size) {
         copy.data = ivp_alloc(allocator, size);
         if (!copy.data) {
-            ivp_memory_checkpoint_destroy(checkpoint);
+            if (keyframe_due) rewind_drop_keyframe(allocator, &keyframe);
             return IVP_ERR_OUT_OF_MEMORY;
         }
         memcpy(copy.data, input, size);
@@ -232,7 +390,7 @@ ivp_result_t ivp_rewind_step(ivp_rewind_t *rewind, const void *input,
                 : (rewind_input_t *)ivp_alloc(allocator, sizeof(*inputs) * capacity);
         if (!inputs) {
             rewind_free_input(rewind, &copy);
-            ivp_memory_checkpoint_destroy(checkpoint);
+            if (keyframe_due) rewind_drop_keyframe(allocator, &keyframe);
             return IVP_ERR_OUT_OF_MEMORY;
         }
         rewind->inputs = inputs;
@@ -240,7 +398,7 @@ ivp_result_t ivp_rewind_step(ivp_rewind_t *rewind, const void *input,
     }
 
     rewind_truncate(rewind);
-    if (checkpoint) rewind_add_keyframe(rewind, checkpoint);
+    if (keyframe_due) rewind_add_keyframe(rewind, &keyframe);
     rewind->inputs[rewind->input_count++] = copy;
     return rewind_simulate(rewind, &rewind->inputs[rewind->input_count - 1])
                ? IVP_OK : IVP_ERR_OUT_OF_MEMORY;
@@ -274,53 +432,17 @@ ivp_result_t ivp_rewind_seek(ivp_rewind_t *rewind, uint64_t psi)
         if (rewind->keyframes[i].psi <= psi) keyframe = &rewind->keyframes[i];
     }
 
-#if IVP_ENABLE_SOFTBODY
-    /* Collect live soft-body mesh pointers prior to bitwise region restore so
-     * reference counts stay exact if soft bodies were created or destroyed
-     * between keyframes. */
-    const ivp_allocator_t *storage_alloc = &rewind->storage;
-    const size_t pre_count = ivp_soft_system_collect_live_meshes(rewind->env, NULL, 0u);
-    ivp_soft_mesh_t *pre_stack[32];
-    ivp_soft_mesh_t **pre_meshes = pre_stack;
-    if (pre_count > 32u) {
-        pre_meshes = (ivp_soft_mesh_t **)ivp_alloc(
-            storage_alloc, pre_count * sizeof(*pre_meshes));
-        if (!pre_meshes) return IVP_ERR_OUT_OF_MEMORY;
+    /* The restored world needs references of its own to the keyframe's assets;
+     * those of the world it replaces go. */
+    rewind_assets_t replaced;
+    if (!rewind_assets_collect(rewind->env, &rewind->storage, &replaced)) {
+        return IVP_ERR_OUT_OF_MEMORY;
     }
-    if (pre_count > 0u) {
-        (void)ivp_soft_system_collect_live_meshes(rewind->env, pre_meshes, pre_count);
-    }
-#endif
-
-    ivp_result_t restored =
+    rewind_assets_retain(&keyframe->assets);
+    const ivp_result_t restored =
         ivp_memory_region_restore(rewind->region, keyframe->checkpoint);
-#if IVP_ENABLE_SOFTBODY
-    if (restored == IVP_OK) {
-        const size_t post_count = ivp_soft_system_collect_live_meshes(rewind->env, NULL, 0u);
-        ivp_soft_mesh_t *post_stack[32];
-        ivp_soft_mesh_t **post_meshes = post_stack;
-        if (post_count > 32u) {
-            post_meshes = (ivp_soft_mesh_t **)ivp_alloc(
-                storage_alloc, post_count * sizeof(*post_meshes));
-        }
-        if (post_count > 0u && post_meshes) {
-            const size_t got = ivp_soft_system_collect_live_meshes(
-                rewind->env, post_meshes, post_count);
-            for (size_t i = 0u; i < got; ++i) {
-                (void)ivp_soft_mesh_retain(post_meshes[i]);
-            }
-        }
-        if (post_meshes && post_meshes != post_stack) {
-            ivp_free(storage_alloc, post_meshes, post_count * sizeof(*post_meshes));
-        }
-        for (size_t i = 0u; i < pre_count; ++i) {
-            ivp_soft_mesh_release(pre_meshes[i]);
-        }
-    }
-    if (pre_meshes && pre_meshes != pre_stack) {
-        ivp_free(storage_alloc, pre_meshes, pre_count * sizeof(*pre_meshes));
-    }
-#endif
+    rewind_assets_release(restored == IVP_OK ? &replaced : &keyframe->assets);
+    rewind_assets_free(&rewind->storage, &replaced);
     if (restored != IVP_OK) return restored;
     rewind->psi = keyframe->psi;
     return rewind_replay(rewind, psi) ? IVP_OK : IVP_ERR_OUT_OF_MEMORY;
