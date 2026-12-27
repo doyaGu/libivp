@@ -85,7 +85,9 @@ typedef struct ivp_character_desc {
 } ivp_character_desc_t;
 
 typedef struct ivp_character_input {
-    ivp_vec3r_t desired_velocity_ws; /* desired locomotion velocity (projected orthogonal to up_dir) */
+    /* Desired locomotion velocity (projected orthogonal to up_dir), relative
+     * to the ground. In the air it adds to the velocity of the ground left. */
+    ivp_vec3r_t desired_velocity_ws;
     ivp_real_t  jump_speed;          /* upward jump speed along +up_dir_ws [m/s] */
     bool        jump_requested;      /* consumed once grounded jump fires */
     ivp_real_t  yaw_rate;            /* heading angular velocity around +up_dir_ws [rad/s] */

@@ -64,7 +64,8 @@ typedef struct ivp_char_numeric {
 
     /* Current PSI end pose & velocity + parallel-transported heading reference */
     double                       pos_ws[3];
-    double                       vel_ws[3];
+    double                       vel_ws[3];        /* relative to the ground while grounded */
+    double                       launch_vel_ws[3]; /* airborne: tangential velocity of the ground left */
     double                       up_dir_ws[3];
     double                       basis_fwd_ws[3];
     double                       yaw;
@@ -90,6 +91,7 @@ typedef struct ivp_char_numeric {
     double                       ground_normal_ws[3];
     double                       ground_point_ws[3];
     double                       ground_velocity_ws[3];
+    double                       ground_grip; /* 0..1: share of that velocity kept on leaving */
     double                       support_yaw_rate;
     double                       support_local_pos[3];
     double                       support_prev_rot[9];

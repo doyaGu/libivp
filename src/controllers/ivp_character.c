@@ -475,6 +475,24 @@ static void kcc_clear_support(ivp_char_inst_t *inst)
 #endif
 }
 
+/* The body keeps the velocity of a ground which it leaves, or which is taken
+ * away. While airborne the locomotion velocity adds to that motion. A ground
+ * lighter than the body slips from under it instead of taking it along. */
+static void kcc_inherit_ground_velocity(ivp_char_numeric_t *n)
+{
+    if (!n->is_grounded || !n->active) return;
+    const double up = kcc_dot(n->ground_velocity_ws, n->up_dir_ws);
+    for (int k = 0; k < 3; ++k) {
+        n->vel_ws[k] += n->ground_grip * n->ground_velocity_ws[k];
+        n->launch_vel_ws[k] = n->ground_grip * (n->ground_velocity_ws[k] - up * n->up_dir_ws[k]);
+    }
+}
+
+static double kcc_ground_grip(const ivp_char_numeric_t *n, double ground_mass)
+{
+    return ground_mass < n->mass ? ground_mass / n->mass : 1.0;
+}
+
 static void kcc_reset_ground(ivp_char_inst_t *inst)
 {
     ivp_char_numeric_t *n = &inst->num;
@@ -487,6 +505,12 @@ static void kcc_reset_ground(ivp_char_inst_t *inst)
         n->ground_point_ws[k] = n->pos_ws[k];
     }
     kcc_clear_support(inst);
+}
+
+static void kcc_lose_ground(ivp_char_inst_t *inst)
+{
+    kcc_inherit_ground_velocity(&inst->num);
+    kcc_reset_ground(inst);
 }
 
 static bool kcc_rigid_matches_filter(const ivp_char_numeric_t *n, const ivp_object_t *obj)
@@ -505,7 +529,7 @@ static void kcc_revalidate_ground(ivp_char_inst_t *inst)
     if (kcc_dot(n->ground_normal_ws, n->up_dir_ws) < n->cos_max_slope ||
         (n->support_target == IVP_SPATIAL_HIT_RIGID &&
          !kcc_rigid_matches_filter(n, inst->support_obj))) {
-        kcc_reset_ground(inst);
+        kcc_lose_ground(inst);
     }
 }
 
@@ -541,6 +565,9 @@ static void kcc_capture_rigid_support(ivp_char_inst_t *inst,
     ivp_object_t *obj = hit->rigid_object;
     const bool same_support = inst->support_obj == obj && inst->num.has_support_pose;
     if (!same_support) inst->num.support_yaw_rate = 0.0;
+    const ivp_core_t *core = obj->physical_core;
+    inst->num.ground_grip = core->physical_unmoveable || core->pinned
+                                ? 1.0 : kcc_ground_grip(&inst->num, (double)core->mass);
     inst->support_obj = obj;
 #if IVP_ENABLE_TERRAIN
     inst->support_edge = hit->rigid_ledge && ivp_surman_is_mutable_tiles(obj->surman)
@@ -582,6 +609,16 @@ static void kcc_capture_soft_support(const ivp_environment_t *env,
                                      uint32_t elem_idx,
                                      const double hit_pt_ws[3])
 {
+    if (inst->num.support_target != IVP_SPATIAL_HIT_SOFTBODY ||
+        inst->num.support_softbody.slot != soft_h.slot ||
+        inst->num.support_softbody.generation != soft_h.generation) {
+        const ivp_soft_nodes_soa_t *nodes = &env->pl->soft_system->bodies[soft_h.slot].nodes;
+        double mass = 0.0;
+        for (uint32_t i = 0u; i < nodes->count; ++i) {
+            if (nodes->rest_inv_mass[i] > 0.0f) mass += 1.0 / (double)nodes->rest_inv_mass[i];
+        }
+        inst->num.ground_grip = kcc_ground_grip(&inst->num, mass);
+    }
     kcc_clear_support(inst);
     inst->num.support_target = IVP_SPATIAL_HIT_SOFTBODY;
     inst->num.support_softbody = soft_h;
@@ -615,7 +652,7 @@ static void kcc_refresh_soft_support(const ivp_environment_t *env, ivp_char_inst
     ivp_char_numeric_t *n = &inst->num;
     if (n->support_target != IVP_SPATIAL_HIT_SOFTBODY || !n->has_support_pose) return;
     if (!ivp_softbody_is_alive(env, n->support_softbody)) {
-        kcc_reset_ground(inst);
+        kcc_lose_ground(inst);
         return;
     }
     const ivp_softbody_inst_t *sb = &env->pl->soft_system->bodies[n->support_softbody.slot];
@@ -629,11 +666,11 @@ static void kcc_refresh_soft_support(const ivp_environment_t *env, ivp_char_inst
                 return;
             }
         }
-        kcc_reset_ground(inst);
+        kcc_lose_ground(inst);
     } else if (!ivp_soft_system_eval_element_bary(env, n->support_softbody,
                                                  n->support_soft_element, n->support_soft_bary,
                                                  NULL, NULL)) {
-        kcc_reset_ground(inst);
+        kcc_lose_ground(inst);
     }
 }
 #endif
@@ -722,7 +759,7 @@ static void kcc_carry_with_support(const ivp_environment_t *env,
             n->ground_velocity_ws[1] = new_vel[1];
             n->ground_velocity_ws[2] = new_vel[2];
         } else {
-            kcc_reset_ground(inst);
+            kcc_lose_ground(inst);
         }
     }
 #endif
@@ -1113,7 +1150,8 @@ void ivp_char_step_substep(ivp_environment_t *env,
     /* 2. EPA depenetration, crush detection, and fast-impact tracking */
     kcc_depenetrate(env, inst, at_time, &capsule, &filter);
     if (n->is_crushed) {
-        n->vel_ws[0] = n->vel_ws[1] = n->vel_ws[2] = 0.0;
+        memset(n->vel_ws, 0, sizeof(n->vel_ws));
+        memset(n->launch_vel_ws, 0, sizeof(n->launch_vel_ws));
         kcc_reset_ground(inst);
         n->ground_state = IVP_CHAR_GROUND_CRUSHED;
         return;
@@ -1167,6 +1205,11 @@ void ivp_char_step_substep(ivp_environment_t *env,
         n->desired_vel_ws[1] - des_up * u[1],
         n->desired_vel_ws[2] - des_up * u[2]
     };
+    const bool adds_to_launch = !was_grounded && kcc_len(v_horiz) >= 1.0e-6 &&
+                                kcc_len(n->launch_vel_ws) > 1.0e-6;
+    if (adds_to_launch) {
+        for (int k = 0; k < 3; ++k) v_horiz[k] += n->launch_vel_ws[k];
+    }
 
     /* Steep slope: strip uphill command and preserve downhill gravity slide momentum */
     if (!was_grounded && n->ground_state == IVP_CHAR_GROUND_ON_STEEP_SLOPE) {
@@ -1199,7 +1242,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
     }
 
     /* When airborne with no horizontal command, retain existing horizontal momentum */
-    if (!was_grounded && kcc_len(v_horiz) < 1.0e-6) {
+    if (!was_grounded && !adds_to_launch && kcc_len(v_horiz) < 1.0e-6) {
         const double cur_up = kcc_dot(n->vel_ws, u);
         v_horiz[0] = n->vel_ws[0] - cur_up * u[0];
         v_horiz[1] = n->vel_ws[1] - cur_up * u[1];
@@ -1404,6 +1447,12 @@ void ivp_char_step_substep(ivp_environment_t *env,
             rem[1] -= rem_dot * slide_n[1];
             rem[2] -= rem_dot * slide_n[2];
         }
+        const double launch_dot = kcc_dot(n->launch_vel_ws, slide_n);
+        if (launch_dot < 0.0) {
+            const double slide_up = kcc_dot(slide_n, u);
+            for (int k = 0; k < 3; ++k)
+                n->launch_vel_ws[k] -= launch_dot * (slide_n[k] - slide_up * u[k]);
+        }
         const double pre_vel_up = kcc_dot(n->vel_ws, u);
         const double vel_dot = kcc_dot(n->vel_ws, slide_n);
         if (vel_dot < 0.0) {
@@ -1521,7 +1570,9 @@ void ivp_char_step_substep(ivp_environment_t *env,
 
     /* 6. Ground state classification & two-way standing weight coupling */
     if (grounded_now && best_ground_cos >= n->cos_max_slope) {
+        const bool landed = !n->is_grounded;
         n->is_grounded = 1u;
+        memset(n->launch_vel_ws, 0, sizeof(n->launch_vel_ws));
         n->ground_state = IVP_CHAR_GROUND_ON_GROUND;
         kcc_store_ground_contact(n, &best_ground_hit);
 
@@ -1555,7 +1606,12 @@ void ivp_char_step_substep(ivp_environment_t *env,
         else {
             kcc_clear_support(inst);
         }
+        if (landed) {
+            const double up = kcc_dot(n->ground_velocity_ws, u);
+            for (int k = 0; k < 3; ++k) n->vel_ws[k] -= n->ground_velocity_ws[k] - up * u[k];
+        }
     } else if (hit_steep) {
+        kcc_inherit_ground_velocity(n);
         n->is_grounded = 0u;
         n->ground_state = IVP_CHAR_GROUND_ON_STEEP_SLOPE;
         n->ground_normal_ws[0] = (double)steep_hit.hit_normal_ws.k[0];
@@ -1566,6 +1622,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
         n->ground_point_ws[2]  = (double)steep_hit.hit_point_ws.k[2];
         kcc_clear_support(inst);
     } else {
+        kcc_inherit_ground_velocity(n);
         n->is_grounded = 0u;
         n->ground_state = IVP_CHAR_GROUND_AIRBORNE;
         n->ground_normal_ws[0] = u[0];
@@ -1577,6 +1634,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
     for (int k = 0; k < 3; ++k) {
         n->pos_ws[k] = kcc_canon(n->pos_ws[k]);
         n->vel_ws[k] = kcc_canon(n->vel_ws[k]);
+        n->launch_vel_ws[k] = kcc_canon(n->launch_vel_ws[k]);
     }
 }
 
@@ -2114,7 +2172,7 @@ void ivp_char_system_on_tile_replaced(ivp_object_t *terrain_obj,
         if (inst->support_obj == terrain_obj && inst->support_edge &&
             ivp_terrain_tile_owns_edge(old_tile, inst->support_edge) &&
             !kcc_rebind_terrain_contact(env, inst)) {
-            kcc_reset_ground(inst);
+            kcc_lose_ground(inst);
         }
     }
 }
@@ -2130,7 +2188,7 @@ void ivp_char_system_on_softbody_deleted(ivp_environment_t *env, ivp_softbody_ha
         if (inst->num.support_target == IVP_SPATIAL_HIT_SOFTBODY &&
             inst->num.support_softbody.slot == handle.slot &&
             inst->num.support_softbody.generation == handle.generation) {
-            kcc_reset_ground(inst);
+            kcc_lose_ground(inst);
         }
     }
 }
@@ -2145,7 +2203,7 @@ void ivp_char_system_on_object_deleted(ivp_environment_t *env, ivp_object_t *obj
         ivp_char_inst_t *inst = &sys->chars[i];
         if (!inst->num.alive) continue;
         if (inst->support_obj == obj) {
-            kcc_reset_ground(inst);
+            kcc_lose_ground(inst);
         }
         if (core) {
             for (uint32_t k = 0u; k < inst->overlap_core_count; ++k) {
@@ -2577,7 +2635,7 @@ ivp_result_t ivp_character_teleport(ivp_environment_t *env,
         n->prev_pos_ws[k] = n->pos_ws[k];
         n->prev_up_ws[k] = n->up_dir_ws[k];
         n->prev_basis_fwd_ws[k] = n->basis_fwd_ws[k];
-        if (reset_velocity) n->vel_ws[k] = 0.0;
+        if (reset_velocity) n->vel_ws[k] = n->launch_vel_ws[k] = 0.0;
         n->incoming_velocity_ws[k] = 0.0;
         n->last_impact_impulse_ws[k] = 0.0;
         n->last_impact_point_ws[k] = 0.0;

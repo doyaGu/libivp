@@ -1648,6 +1648,88 @@ static ivp_world_char_state_t rider_state(const ivp_world_t *w, ivp_char_h_t ch)
     return st;
 }
 
+/* A platform beamed at a constant velocity with a character on it. After
+ * `ride` steps the character jumps, or the platform is deleted. */
+IVP_TEST(kcc_leaving_a_platform_keeps_its_velocity)
+{
+    ivp_shape_t *plate = make_box_shape(3, 0.25, 3);
+    for (int how = 0; how < 4; ++how) { /* 0 jump, 1 jump while walking, 2 deleted, 3 jump from a lift */
+        const double vx = how == 3 ? 0.0 : 5.0, vy = how == 3 ? 6.0 : 0.0;
+        ivp_world_t *w = make_yup_world(8u);
+        const ivp_body_h_t platform = add_box(w, plate, 1, 0, -0.25, 0, 1, true, 0.5);
+        ivp_world_char_desc_t cd;
+        ivp_world_char_desc_init(&cd);
+        cd.position_ws = ivp_vec3r(0, IVP_REAL(0.95), 0);
+        const ivp_char_h_t rider = ivp_world_create_character(w, &cd, NULL);
+        for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_character_input_t input;
+        ivp_character_input_init(&input);
+        input.desired_velocity_ws = ivp_vec3r(how == 1 ? IVP_REAL(1.0) : IVP_REAL(0.0), 0, 0);
+        IVP_ASSERT_EQ(ivp_world_character_set_input(w, rider, &input), IVP_OK);
+        double most = 0.0;
+        for (int i = 1; i <= 50; ++i) {
+            if (i == 20) {
+                IVP_ASSERT_TRUE(rider_state(w, rider).is_grounded);
+                if (how == 2) IVP_ASSERT_EQ(ivp_world_destroy_body(w, platform), IVP_OK);
+                input.jump_requested = how != 2;
+                input.jump_speed = IVP_REAL(5.0);
+                IVP_ASSERT_EQ(ivp_world_character_set_input(w, rider, &input), IVP_OK);
+            }
+            const double t = (double)i / 60.0;
+            if (how != 2 || i < 20) {
+                const ivp_vec3r_t pos = ivp_vec3r((ivp_real_t)(vx * t), (ivp_real_t)(vy * t - 0.25), 0);
+                const ivp_quatr_t rot = ivp_quatr_identity();
+                IVP_ASSERT_EQ(ivp_world_body_beam(w, platform, &pos, &rot, true), IVP_OK);
+            }
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            const ivp_world_char_state_t st = rider_state(w, rider);
+            if (how == 3) {
+                const double height = (double)st.position_ws.k[1] - 0.92 - vy * t;
+                if (height > most) most = height;
+            } else if (i >= 20) {
+                IVP_ASSERT_FALSE(st.is_grounded);
+                IVP_ASSERT_NEAR(st.linear_velocity_ws.k[0], how == 1 ? 6.0 : 5.0, 0.05);
+            }
+        }
+        /* v^2 / 2g, as high as from a floor at rest */
+        if (how == 3) IVP_ASSERT_NEAR(most, 1.27, 0.08);
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(plate);
+}
+
+/* A crate much lighter than the character must not take it along. */
+IVP_TEST(kcc_light_ground_does_not_throw_its_rider)
+{
+    ivp_shape_t *plate = make_box_shape(1, 0.25, 1);
+    double kept[2];
+    for (int heavy = 0; heavy < 2; ++heavy) {
+        const double mass = heavy ? 8000.0 : 8.0;
+        ivp_world_t *w = make_yup_world(8u);
+        ivp_shape_t *floor = make_box_shape(20, 0.25, 20);
+        add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+        const ivp_body_h_t crate = add_box(w, plate, 2, 0, 0.26, 0, mass, false, 0.5);
+        ivp_world_char_desc_t cd;
+        ivp_world_char_desc_init(&cd);
+        cd.position_ws = ivp_vec3r(0, IVP_REAL(1.44), 0);
+        const ivp_char_h_t rider = ivp_world_create_character(w, &cd, NULL);
+        for (int i = 0; i < 30; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        const ivp_vec3r_t v = ivp_vec3r(6, 0, 0);
+        const ivp_vec3f_t spin = ivp_vec3f(0, 0, 0);
+        IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, crate, &v, &spin), IVP_OK);
+        for (int i = 0; i < 3; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        IVP_ASSERT_TRUE(rider_state(w, rider).is_grounded);
+        IVP_ASSERT_TRUE((double)rider_state(w, rider).ground_velocity_ws.k[0] > 2.0);
+        IVP_ASSERT_EQ(ivp_world_destroy_body(w, crate), IVP_OK);
+        kept[heavy] = (double)rider_state(w, rider).linear_velocity_ws.k[0];
+        ivp_world_destroy(w);
+        ivp_shape_release(floor);
+    }
+    IVP_ASSERT_TRUE(kept[0] > 0.0 && kept[0] < 0.7);
+    IVP_ASSERT_TRUE(kept[1] > 4.0);
+    ivp_shape_release(plate);
+}
+
 /* A door closing on a character next to a wall crushes it; it must not
  * press it through the wall, whatever the thickness and the speed. */
 IVP_TEST(kcc_door_does_not_squeeze_through_wall)
@@ -3057,6 +3139,8 @@ int main(void)
     IVP_REGISTER(kcc_equal_hits_ignore_recycled_slots);
     IVP_REGISTER(kcc_invalid_floor_cannot_carry_or_launch);
     IVP_REGISTER(kcc_deleted_floor_cannot_launch_jump);
+    IVP_REGISTER(kcc_leaving_a_platform_keeps_its_velocity);
+    IVP_REGISTER(kcc_light_ground_does_not_throw_its_rider);
     IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(kcc_removing_tiles_only_drops_their_riders);
