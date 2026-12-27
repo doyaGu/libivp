@@ -255,6 +255,8 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
         SLAB_RESERVE(edges * 4u, float);   /* rod_last_q */
         SLAB_RESERVE(edges * 4u, float);   /* rod_q */
         SLAB_RESERVE(edges * 4u, float);   /* rod_interp_q */
+        SLAB_RESERVE(edges * 4u, float);   /* rod_sub_q */
+        SLAB_RESERVE(edges * 3u, float);   /* rod_omega */
         SLAB_RESERVE(edges * 3u, float);   /* rod_lambda_ss */
         SLAB_RESERVE(edges, uint8_t);      /* rod_edge_alive */
     }
@@ -337,6 +339,8 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
         SLAB_TAKE(sb->rod_last_q, edges * 4u, float);
         SLAB_TAKE(sb->rod_q, edges * 4u, float);
         SLAB_TAKE(sb->rod_interp_q, edges * 4u, float);
+        SLAB_TAKE(sb->rod_sub_q, edges * 4u, float);
+        SLAB_TAKE(sb->rod_omega, edges * 3u, float);
         SLAB_TAKE(sb->rod_lambda_ss, edges * 3u, float);
         SLAB_TAKE(sb->rod_edge_alive, edges, uint8_t);
     }
@@ -565,6 +569,7 @@ ivp_result_t ivp_softbody_create(ivp_environment_t *env,
             }
             memcpy(sb->rod_last_q + (size_t)e * 4u, dst, 4u * sizeof(float));
             memcpy(sb->rod_interp_q + (size_t)e * 4u, dst, 4u * sizeof(float));
+            memcpy(sb->rod_sub_q + (size_t)e * 4u, dst, 4u * sizeof(float));
         }
         memset(sb->rod_edge_alive, 1, (size_t)mesh->edge_count);
     }

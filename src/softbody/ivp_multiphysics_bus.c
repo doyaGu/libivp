@@ -2090,6 +2090,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
             ivp_softbody_inst_t *sb = sbs[bi];
             ivp_soft_apply_wind_forces(sb, h);
+            ivp_soft_rod_predict(sb, h);
             const uint32_t nc = sb->nodes.count;
             for (uint32_t i = 0u; i < nc; ++i) {
                 sb->nodes.sub_prev_x[i] = sb->nodes.pos_x[i];
@@ -2150,6 +2151,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
         /* 6. Derive XPBD substep velocities (x - x_sub_prev) / h */
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
             ivp_softbody_inst_t *sb = sbs[bi];
+            ivp_soft_rod_update_velocity(sb, inv_h);
             const uint32_t nc = sb->nodes.count;
             for (uint32_t i = 0u; i < nc; ++i) {
                 if (sb->nodes.inv_mass[i] > 0.0f) {

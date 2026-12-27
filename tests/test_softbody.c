@@ -2454,8 +2454,86 @@ IVP_TEST(softbody_load_tips_and_lifts_rigid_bodies)
     ivp_shape_release(base);
 }
 
+static ivp_softbody_inst_t *make_bare_soft(ivp_environment_t *env, ivp_softbody_desc_t *d,
+                                           ivp_softbody_handle_t *h)
+{
+    return ivp_softbody_create(env, d, h) == IVP_OK
+        ? &env->pl->soft_system->bodies[h->slot] : NULL;
+}
+
+static ivp_environment_t *make_bare_env(ivp_real_t gravity_y)
+{
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    cfg.gravity = ivp_vec3r(0, gravity_y, 0);
+    return ivp_environment_create(&cfg);
+}
+
+IVP_TEST(rods_keep_their_spin_and_their_length)
+{
+    /* Free rod turning about its middle */
+    ivp_environment_t *env = make_bare_env(0);
+    ivp_softbody_desc_t d;
+    ivp_softbody_desc_init(&d);
+    ivp_soft_mesh_t *mesh = make_rod_mesh(10u, IVP_REAL(0.1), false);
+    d.mesh = mesh;
+    d.material.thickness = IVP_REAL(0.05);
+    ivp_softbody_handle_t h;
+    ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+    IVP_ASSERT_NOT_NULL(sb);
+    const uint32_t n = sb->nodes.count;
+    double mx = 0.0, my = 0.0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        mx += (double)sb->nodes.pos_x[i] / n;
+        my += (double)sb->nodes.pos_y[i] / n;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        sb->nodes.vel_x[i] = (float)(-4.0 * ((double)sb->nodes.pos_y[i] - my));
+        sb->nodes.vel_y[i] = (float)(4.0 * ((double)sb->nodes.pos_x[i] - mx));
+    }
+    double spin[2] = { 0.0, 0.0 };
+    for (int when = 0; when < 2; ++when) {
+        for (uint32_t i = 0u; i < n; ++i) {
+            spin[when] += (((double)sb->nodes.pos_x[i] - mx) * (double)sb->nodes.vel_y[i] -
+                           ((double)sb->nodes.pos_y[i] - my) * (double)sb->nodes.vel_x[i]) /
+                          (double)sb->nodes.rest_inv_mass[i];
+        }
+        for (int i = 0; when == 0 && i < 132; ++i) ivp_environment_simulate_one_psi(env);
+    }
+    IVP_ASSERT_TRUE(spin[1] > 0.85 * spin[0]);
+    IVP_ASSERT_TRUE(spin[1] < 1.01 * spin[0]);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+
+    /* Hanging rods stretch by about half a percent, however thin. */
+    static const double k_radius[3] = { 0.005, 0.02, 0.05 };
+    for (int k = 0; k < 9; ++k) {
+        env = make_bare_env(IVP_REAL(9.81));
+        mesh = make_rod_mesh(10u, IVP_REAL(0.1), true);
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.material.thickness = (ivp_real_t)k_radius[k % 3];
+        d.material.youngs_modulus = IVP_REAL(1e6);
+        d.substeps_per_psi = k < 3 ? 2 : (k < 6 ? 6 : 16);
+        sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        for (int i = 0; i < 330; ++i) ivp_environment_simulate_one_psi(env);
+        double len = 0.0;
+        for (uint32_t i = 1u; i < sb->nodes.count; ++i) {
+            const double x = (double)(sb->nodes.pos_x[i] - sb->nodes.pos_x[i - 1u]);
+            const double y = (double)(sb->nodes.pos_y[i] - sb->nodes.pos_y[i - 1u]);
+            const double z = (double)(sb->nodes.pos_z[i] - sb->nodes.pos_z[i - 1u]);
+            len += sqrt(x * x + y * y + z * z);
+        }
+        IVP_ASSERT_NEAR(len, 1.0, 0.05);
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
 int main(void)
 {
+    IVP_REGISTER(rods_keep_their_spin_and_their_length);
     IVP_REGISTER(tet_volume_never_gains_energy);
     IVP_REGISTER(cloth_holds_more_than_64_rigid_bodies);
     IVP_REGISTER(soft_nodes_see_all_faces_of_a_large_convex);

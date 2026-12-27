@@ -422,6 +422,8 @@ typedef struct ivp_softbody_inst {
     float                *rod_last_q;      /* 4 * edge_count (PSI start) */
     float                *rod_q;           /* 4 * edge_count (current) */
     float                *rod_interp_q;    /* 4 * edge_count (AT interpolated) */
+    float                *rod_sub_q;       /* 4 * edge_count (substep start) */
+    float                *rod_omega;       /* 3 * edge_count (world-space angular velocity) */
     float                *rod_lambda_ss;   /* 3 * edge_count */
     float                *rod_lambda_bt;   /* 3 * rod_bend_count */
     uint8_t              *rod_edge_alive;  /* edge_count */
@@ -616,6 +618,8 @@ void ivp_soft_solve_self_collisions(ivp_softbody_inst_t *sb,
 void ivp_soft_solve_pair_collision(ivp_softbody_inst_t *sb_a,
                                    ivp_softbody_inst_t *sb_b);
 void ivp_soft_evaluate_fracture(ivp_softbody_inst_t *sb);
+void ivp_soft_rod_predict(ivp_softbody_inst_t *sb, float h);
+void ivp_soft_rod_update_velocity(ivp_softbody_inst_t *sb, float inv_h);
 void ivp_soft_update_embedded_mesh(ivp_softbody_inst_t *sb, bool use_interp);
 void ivp_soft_record_local_event(ivp_softbody_inst_t *sb,
                                  const ivp_soft_event_t *ev);
