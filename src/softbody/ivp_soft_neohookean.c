@@ -1508,6 +1508,27 @@ static inline void soft_apply_vertex_tri_coulomb(
     }
 }
 
+/* Distance between a node and a triangle in the undeformed mesh */
+static float soft_rest_vertex_tri_dist(const ivp_softbody_inst_t *sb,
+                                       uint32_t vq,
+                                       const uint32_t tri[3])
+{
+    const ivp_soft_mesh_t *m = sb->mesh;
+    const uint32_t o = sb->nodes.orig_node_id[tri[0]];
+    const uint32_t id[3] = { sb->nodes.orig_node_id[tri[1]], sb->nodes.orig_node_id[tri[2]],
+                             sb->nodes.orig_node_id[vq] };
+    const float a[3] = { 0.0f, 0.0f, 0.0f };
+    float v[3][3], bary[3], closest[3], d2 = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        v[i][0] = (float)(m->rest_pos_x[id[i]] - m->rest_pos_x[o]);
+        v[i][1] = (float)(m->rest_pos_y[id[i]] - m->rest_pos_y[o]);
+        v[i][2] = (float)(m->rest_pos_z[id[i]] - m->rest_pos_z[o]);
+    }
+    ivp_soft_closest_pt_tri_f(v[2], a, v[0], v[1], bary, closest);
+    for (int k = 0; k < 3; ++k) d2 += (v[2][k] - closest[k]) * (v[2][k] - closest[k]);
+    return sqrtf(d2);
+}
+
 static void soft_resolve_vertex_vs_tri(ivp_softbody_inst_t *sb,
                                        uint32_t vq,
                                        const uint32_t tri[3],
@@ -1530,16 +1551,21 @@ static void soft_resolve_vertex_vs_tri(ivp_softbody_inst_t *sb,
     const float c[3] = { (float)(sb->nodes.pos_x[tri[2]] - ox),
                          (float)(sb->nodes.pos_y[tri[2]] - oy),
                          (float)(sb->nodes.pos_z[tri[2]] - oz) };
-    const float p[3] = { (float)(sb->nodes.pos_x[vq] - ox),
-                         (float)(sb->nodes.pos_y[vq] - oy),
-                         (float)(sb->nodes.pos_z[vq] - oz) };
+    const float vp[3] = { (float)(sb->nodes.pos_x[vq] - ox),
+                          (float)(sb->nodes.pos_y[vq] - oy),
+                          (float)(sb->nodes.pos_z[vq] - oz) };
 
     float bary[3], closest[3];
-    ivp_soft_closest_pt_tri_f(p, a, b, c, bary, closest);
-    const float dx = p[0] - closest[0];
-    const float dy = p[1] - closest[1];
-    const float dz = p[2] - closest[2];
+    ivp_soft_closest_pt_tri_f(vp, a, b, c, bary, closest);
+    const float dx = vp[0] - closest[0];
+    const float dy = vp[1] - closest[1];
+    const float dz = vp[2] - closest[2];
     const float dist2 = dx * dx + dy * dy + dz * dz;
+    if (dist2 >= min_dist * min_dist) return;
+    /* Neighbours in the mesh may lie closer than the thickness by design:
+     * holding them apart would blow the body up. */
+    const float rest = soft_rest_vertex_tri_dist(sb, vq, tri);
+    if (rest < min_dist) min_dist = rest;
     if (dist2 >= min_dist * min_dist) return;
 
     float nx, ny, nz, dist;
@@ -1558,14 +1584,33 @@ static void soft_resolve_vertex_vs_tri(ivp_softbody_inst_t *sb,
     }
 
     const float pen = min_dist - dist;
+    if (pen <= 0.0f) return;
     const float w_eff = wq + bary[0] * bary[0] * w0 + bary[1] * bary[1] * w1 + bary[2] * bary[2] * w2;
     if (w_eff <= 1.0e-12f) return;
     const float lam = pen / w_eff;
+
+    /* What overlapped before the substep is moved apart without gaining speed:
+     * the previous positions move along. */
+    float gap_prev = nx * (float)(sb->nodes.sub_prev_x[vq] - ox) +
+                     ny * (float)(sb->nodes.sub_prev_y[vq] - oy) +
+                     nz * (float)(sb->nodes.sub_prev_z[vq] - oz);
+    for (int k = 0; k < 3; ++k) {
+        gap_prev -= bary[k] * (nx * (float)(sb->nodes.sub_prev_x[tri[k]] - ox) +
+                               ny * (float)(sb->nodes.sub_prev_y[tri[k]] - oy) +
+                               nz * (float)(sb->nodes.sub_prev_z[tri[k]] - oz));
+    }
+    float old_share = (min_dist - gap_prev) / pen;
+    if (old_share < 0.0f) old_share = 0.0f;
+    if (old_share > 1.0f) old_share = 1.0f;
 
     if (wq > 0.0f) {
         sb->nodes.pos_x[vq] = ivp_soft_canon_real(sb->nodes.pos_x[vq] + (ivp_real_t)(wq * lam * nx));
         sb->nodes.pos_y[vq] = ivp_soft_canon_real(sb->nodes.pos_y[vq] + (ivp_real_t)(wq * lam * ny));
         sb->nodes.pos_z[vq] = ivp_soft_canon_real(sb->nodes.pos_z[vq] + (ivp_real_t)(wq * lam * nz));
+        const float p = wq * lam * old_share;
+        sb->nodes.sub_prev_x[vq] = ivp_soft_canon_real(sb->nodes.sub_prev_x[vq] + (ivp_real_t)(p * nx));
+        sb->nodes.sub_prev_y[vq] = ivp_soft_canon_real(sb->nodes.sub_prev_y[vq] + (ivp_real_t)(p * ny));
+        sb->nodes.sub_prev_z[vq] = ivp_soft_canon_real(sb->nodes.sub_prev_z[vq] + (ivp_real_t)(p * nz));
     }
     const float ws[3] = { w0, w1, w2 };
     for (int k = 0; k < 3; ++k) {
@@ -1575,6 +1620,10 @@ static void soft_resolve_vertex_vs_tri(ivp_softbody_inst_t *sb,
         sb->nodes.pos_x[vk] = ivp_soft_canon_real(sb->nodes.pos_x[vk] - (ivp_real_t)(s * nx));
         sb->nodes.pos_y[vk] = ivp_soft_canon_real(sb->nodes.pos_y[vk] - (ivp_real_t)(s * ny));
         sb->nodes.pos_z[vk] = ivp_soft_canon_real(sb->nodes.pos_z[vk] - (ivp_real_t)(s * nz));
+        const float p = s * old_share;
+        sb->nodes.sub_prev_x[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_x[vk] - (ivp_real_t)(p * nx));
+        sb->nodes.sub_prev_y[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_y[vk] - (ivp_real_t)(p * ny));
+        sb->nodes.sub_prev_z[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_z[vk] - (ivp_real_t)(p * nz));
     }
 
     const float n[3] = { nx, ny, nz };
@@ -1613,17 +1662,16 @@ void ivp_soft_solve_self_collisions(ivp_softbody_inst_t *sb,
     const float min_dist = (float)sb->material.thickness * 2.0f;
     if (min_dist <= 0.0f) return;
     const float mu_fric = (float)(sb->material.surface.friction * sb->material.surface.friction);
-    const bool check_owner_tet = (sb->mesh->kind == IVP_SOFTBODY_TET_VOLUME && sb->tri_owner_tet != NULL);
+    /* An inverted part has to pass through the rest of the body to unfold. */
+    if (sb->mesh->kind == IVP_SOFTBODY_TET_VOLUME && sb->tet_nodes) {
+        for (uint32_t t = 0u; t < sb->mesh->tet_count; ++t) {
+            if (sb->tet_alive[t] && !soft_tet_has_positive_vol(sb, t)) return;
+        }
+    }
 
     for (uint32_t i = 0u; i < pair_count; ++i) {
         const uint32_t ta = pairs[i].tri_a;
         const uint32_t tb = pairs[i].tri_b;
-        if (check_owner_tet) {
-            if (!soft_tet_has_positive_vol(sb, sb->tri_owner_tet[ta]) ||
-                !soft_tet_has_positive_vol(sb, sb->tri_owner_tet[tb])) {
-                continue;
-            }
-        }
         const uint32_t *va = sb->tri_nodes + (size_t)ta * 3u;
         const uint32_t *vb = sb->tri_nodes + (size_t)tb * 3u;
         for (int k = 0; k < 3; ++k) {

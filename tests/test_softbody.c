@@ -2524,6 +2524,70 @@ IVP_TEST(soft_and_rigid_bodies_fall_asleep_together)
     ivp_shape_release(floor_sh);
 }
 
+/* Nodes closer than the thickness in the mesh itself are no collision. */
+IVP_TEST(fine_meshes_keep_their_size_with_self_collision)
+{
+    for (int cloth = 0; cloth < 2; ++cloth) {
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = cloth ? make_cloth_grid_mesh(10, 10, IVP_REAL(0.03), IVP_REAL(0.03), false)
+                       : make_voxel_cube_mesh(4, 4, 4, IVP_REAL(0.05), false);
+        d.material.thickness = IVP_REAL(0.02);
+        d.self_collision = true;
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        for (int i = 0; i < 200; ++i) ivp_environment_simulate_one_psi(env);
+        double lo = 1e9, hi = -1e9;
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+            lo = fmin(lo, (double)sb->nodes.pos_x[i]);
+            hi = fmax(hi, (double)sb->nodes.pos_x[i]);
+        }
+        IVP_ASSERT_NEAR(hi - lo, cloth ? 0.3 : 0.2, 1.0e-3);
+        IVP_ASSERT_TRUE(sb->is_sleeping);
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release((ivp_soft_mesh_t *)d.mesh);
+    }
+}
+
+/* The halves of a folded cloth close on each other. They have to stay apart
+ * and must not shoot off when they are found to overlap. */
+IVP_TEST(folded_cloth_gains_no_energy_from_self_collision)
+{
+    const double r = 0.06, a = 1.5707963267948966 * r;
+    for (int fast = 0; fast < 8; ++fast) {
+        const float v = 0.3f + 0.1f * (float)fast;
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(12, 3, IVP_REAL(0.05), IVP_REAL(0.05), false);
+        d.mesh = mesh;
+        d.material.thickness = IVP_REAL(0.02);
+        d.self_collision = true;
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+            const double x = (double)mesh->rest_pos_x[i];
+            const double over = fabs(x) - a;
+            sb->nodes.pos_x[i] = (ivp_real_t)(over > 0.0 ? -over : r * cos(x / r));
+            sb->nodes.pos_z[i] = (ivp_real_t)(over > 0.0 ? (x > 0.0 ? r : -r) : r * sin(x / r));
+            if (over > 0.0) sb->nodes.vel_z[i] = x > 0.0 ? -v : v;
+        }
+        ivp_softbody_stats_t st;
+        ivp_softbody_get_stats(env, h, &st);
+        const double start = (double)st.kinetic_energy;
+        for (int i = 0; i < 66; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            ivp_softbody_get_stats(env, h, &st);
+            IVP_ASSERT_TRUE((double)st.kinetic_energy < 1.05 * start);
+        }
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
 IVP_TEST(rods_keep_their_spin_and_their_length)
 {
     /* Free rod turning about its middle */
@@ -2589,6 +2653,8 @@ IVP_TEST(rods_keep_their_spin_and_their_length)
 int main(void)
 {
     IVP_REGISTER(soft_and_rigid_bodies_fall_asleep_together);
+    IVP_REGISTER(fine_meshes_keep_their_size_with_self_collision);
+    IVP_REGISTER(folded_cloth_gains_no_energy_from_self_collision);
     IVP_REGISTER(rods_keep_their_spin_and_their_length);
     IVP_REGISTER(tet_volume_never_gains_energy);
     IVP_REGISTER(cloth_holds_more_than_64_rigid_bodies);
