@@ -439,7 +439,7 @@ IVP_TEST(terrain_tile_larger_than_size_field_is_replaced_cleanly)
         IVP_ASSERT_TRUE(heights != NULL);
         const float origin[3] = { 0.0f, 0.0f, 0.0f };
         ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_build_from_heightfield(
-            heights, n, n, (ivp_real_t)cell, (ivp_real_t)cell, origin, IVP_REAL(1.0), false, &rc);
+            heights, n, n, (ivp_real_t)cell, (ivp_real_t)cell, origin, IVP_REAL(-1.0), false, &rc);
         free(heights);
         IVP_ASSERT_EQ(rc, IVP_OK);
         IVP_ASSERT_TRUE(tile != NULL);
@@ -638,7 +638,7 @@ IVP_TEST(sloped_heightfield_has_uniform_vertical_thickness)
     ivp_terrain_h_t th = ivp_world_create_terrain(w, &d, NULL);
     const float h[4] = { 0, 10, 0, 10 }, origin[3] = { 0 };
     ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_build_from_heightfield(
-        h, 2, 2, 1, 1, origin, IVP_REAL(0.1), false, NULL);
+        h, 2, 2, 1, 1, origin, IVP_REAL(-0.1), false, NULL);
     IVP_ASSERT_NOT_NULL(tile);
     IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, th, 0, 0, 0, tile, NULL), IVP_OK);
     ivp_terrain_tile_release(tile);
@@ -648,6 +648,41 @@ IVP_TEST(sloped_heightfield_has_uniform_vertical_thickness)
     IVP_ASSERT_TRUE(ivp_world_raycast_at(w, ivp_world_time(w), &ro, &rd, 12, NULL, &hit));
     IVP_ASSERT_NEAR(hit.hit_point_ws.k[1], 7.4, 0.002);
     ivp_world_destroy(w);
+}
+
+/* The heights are where bodies rest, whichever way gravity points. */
+IVP_TEST(heightfield_thickness_goes_into_the_ground)
+{
+    ivp_shape_t *box = make_box_shape(0.25, 0.25, 0.25);
+    for (int up = 0; up < 2; ++up) {
+        for (int thick = 0; thick < 2; ++thick) {
+            const double down = up ? -1.0 : 1.0;
+            ivp_world_config_t cfg;
+            ivp_world_config_init(&cfg);
+            IVP_ASSERT_TRUE(cfg.gravity.k[1] > 0);
+            cfg.gravity.k[1] *= (ivp_real_t)down;
+            ivp_world_t *w = ivp_world_create(&cfg, NULL);
+            ivp_terrain_desc_t d;
+            ivp_terrain_desc_init(&d);
+            d.tile_size[0] = d.tile_size[2] = 4;
+            d.tile_size[1] = 4;
+            d.origin_os[1] = -2;
+            const ivp_terrain_h_t th = ivp_world_create_terrain(w, &d, NULL);
+            const float h[25] = { 0 }, origin[3] = { 0 };
+            ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_build_from_heightfield(
+                h, 5, 5, 1, 1, origin, (ivp_real_t)(thick * down), true, NULL);
+            IVP_ASSERT_NOT_NULL(tile);
+            IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, th, 0, 0, 0, tile, NULL), IVP_OK);
+            ivp_terrain_tile_release(tile);
+            const ivp_body_h_t b = add_box(w, box, 1u, 2.1, -1.5 * down, 1.9, 5.0, false, 0.6);
+            for (int i = 0; i < 120; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            ivp_world_body_state_t st;
+            IVP_ASSERT_EQ(ivp_world_body_get_state(w, b, &st), IVP_OK);
+            IVP_ASSERT_NEAR(st.position.k[1], -0.265 * down, 0.02);
+            ivp_world_destroy(w);
+        }
+    }
+    ivp_shape_release(box);
 }
 
 typedef struct grow_builder_ctx {
@@ -747,7 +782,7 @@ IVP_TEST(terrain_long_sweep_preserves_nearest_hit)
     float h[321 * 2], origin[3] = { 0 };
     for (int i = 0; i < 642; ++i) h[i] = 7;
     ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_build_from_heightfield(
-        h, 321, 2, 1, 1, origin, 1, false, NULL);
+        h, 321, 2, 1, 1, origin, -1, false, NULL);
     IVP_ASSERT_NOT_NULL(tile);
     IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, th, 0, 0, 0, tile, NULL), IVP_OK);
     ivp_transform_r_t pose;
@@ -955,7 +990,7 @@ IVP_TEST(voxel_heightfield_queries_and_cross_tile_seam_welding)
     }
     float horg[3] = { 0.0f, 0.0f, 20.0f };
     ivp_terrain_tile_asset_t *htile = ivp_terrain_tile_build_from_heightfield(
-        heights, 9, 9, IVP_REAL(1.0), IVP_REAL(1.0), horg, IVP_REAL(1.0), true, &res);
+        heights, 9, 9, IVP_REAL(1.0), IVP_REAL(1.0), horg, IVP_REAL(-1.0), true, &res);
     IVP_ASSERT_EQ(res, IVP_OK);
     IVP_ASSERT_NOT_NULL(htile);
     IVP_ASSERT_NOT_NULL(ivp_terrain_tile_qbvh(htile));
@@ -1059,9 +1094,9 @@ IVP_TEST(surgical_invalidation_tower_isolation_and_tall_peak_wake)
         for (int i = 0; i < 25; ++i) { hi[i] = 7.0f; lo[i] = 0.5f; }
         float porg[3] = { 0.0f, 0.0f, 20.0f };
         ivp_terrain_tile_asset_t *t_hi = ivp_terrain_tile_build_from_heightfield(
-            hi, 5, 5, IVP_REAL(2.0), IVP_REAL(2.0), porg, IVP_REAL(1.0), true, NULL);
+            hi, 5, 5, IVP_REAL(2.0), IVP_REAL(2.0), porg, IVP_REAL(-1.0), true, NULL);
         ivp_terrain_tile_asset_t *t_lo = ivp_terrain_tile_build_from_heightfield(
-            lo, 5, 5, IVP_REAL(2.0), IVP_REAL(2.0), porg, IVP_REAL(1.0), true, NULL);
+            lo, 5, 5, IVP_REAL(2.0), IVP_REAL(2.0), porg, IVP_REAL(-1.0), true, NULL);
         IVP_ASSERT_NOT_NULL(t_hi);
         IVP_ASSERT_NOT_NULL(t_lo);
         IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, pth, 0u, 0u, 0u, t_hi, NULL), IVP_OK);
@@ -1192,7 +1227,7 @@ IVP_TEST(cloth_on_thin_and_dense_heightfields)
         for (int i = 0; i < dim * dim; ++i) h[i] = 1;
         const ivp_real_t spacing = IVP_REAL(8.0) / (ivp_real_t)(dim - 1);
         ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_build_from_heightfield(
-            h, dim, dim, spacing, spacing, origin, thin ? 0 : 1, false, NULL);
+            h, dim, dim, spacing, spacing, origin, thin ? 0 : -1, false, NULL);
         IVP_ASSERT_NOT_NULL(tile);
         IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, th, 0, 0, 0, tile, NULL), IVP_OK);
         ivp_soft_mesh_t *mesh = make_cloth_mesh_xz(3, 3, 2.5, 2.5);
@@ -1276,7 +1311,7 @@ IVP_TEST(softbody_on_mutable_terrain_carve_and_over_512_ledges)
             for (uint32_t tx = 0u; tx < 2u; ++tx) {
                 float org[3] = { (float)tx * 8.0f, 0.0f, (float)tz * 8.0f };
                 ivp_terrain_tile_asset_t *ht = ivp_terrain_tile_build_from_heightfield(
-                    flat_h, 17, 17, IVP_REAL(0.5), IVP_REAL(0.5), org, IVP_REAL(1.0), false, NULL);
+                    flat_h, 17, 17, IVP_REAL(0.5), IVP_REAL(0.5), org, IVP_REAL(-1.0), false, NULL);
                 IVP_ASSERT_NOT_NULL(ht);
                 IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, th, tx, 0u, tz, ht, NULL), IVP_OK);
                 ivp_terrain_tile_release(ht);
@@ -2829,6 +2864,7 @@ int main(void)
     IVP_REGISTER(terrain_weld_finds_geometry_far_outside_owning_cell);
     IVP_REGISTER(rotated_region_excludes_bounding_box_corners);
     IVP_REGISTER(sloped_heightfield_has_uniform_vertical_thickness);
+    IVP_REGISTER(heightfield_thickness_goes_into_the_ground);
     IVP_REGISTER(terrain_builder_can_grow_body_table);
     IVP_REGISTER(terrain_long_sweep_preserves_nearest_hit);
     IVP_REGISTER(voxel_heightfield_queries_and_cross_tile_seam_welding);

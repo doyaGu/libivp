@@ -39,9 +39,11 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_voxels(
 
 /* Build an immutable terrain tile from a 2D heightfield sample grid
  * heights_zx[iz * samples_x + ix] (samples_x >= 2, samples_z >= 2).
- * When thickness > 0, each surface triangle is extruded downward by `thickness`
- * meters into a solid convex triangular prism (recommended for robust collision
- * against fast bodies); when thickness == 0, builds a thin 2-sided triangle soup.
+ * Heights are y coordinates. When thickness != 0, each surface triangle is
+ * extruded by `thickness` meters along y into a solid convex triangular prism
+ * (recommended for robust collision against fast bodies). A positive thickness
+ * goes towards +Y, which is down in IVP worlds; pass a negative one in a world
+ * whose gravity points to -Y. thickness == 0 builds a thin 2-sided triangle soup.
  * Optional Voronoi edge welding eliminates ghost seams across interior quads. */
 ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_heightfield(
     const float *heights_zx,

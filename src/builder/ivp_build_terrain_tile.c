@@ -226,17 +226,24 @@ static ivp_compact_ledge_t *build_extruded_tri_prism(const ivp_allocator_t *allo
                                                      const double c[3],
                                                      double thickness)
 {
-    /* Vertices: 0..2 top triangle (CCW from +Y: a, b, c), 3..5 bottom triangle */
+    /* The ground lies on the +Y side of the surface for a positive thickness,
+     * so the outward winding of the surface turns around with its sign. */
+    if (thickness > 0.0) {
+        const double *swap = b;
+        b = c;
+        c = swap;
+    }
+    /* Vertices: 0..2 surface triangle, 3..5 the same triangle inside the ground */
     const double pts[6 * 3] = {
         a[0], a[1], a[2],
         b[0], b[1], b[2],
         c[0], c[1], c[2],
-        a[0], a[1] - thickness, a[2],
-        b[0], b[1] - thickness, b[2],
-        c[0], c[1] - thickness, c[2]
+        a[0], a[1] + thickness, a[2],
+        b[0], b[1] + thickness, b[2],
+        c[0], c[1] + thickness, c[2]
     };
     /* CCW outward faces:
-     * Top: (0, 1, 2); Bottom: (3, 5, 4);
+     * Surface: (0, 1, 2); inside: (3, 5, 4);
      * Sides: (0, 3, 4, 1), (1, 4, 5, 2), (2, 5, 3, 0) */
     static const int faces[3 + 3 + 3 * 4] = {
         0, 1, 2,
@@ -263,7 +270,7 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_heightfield(
     if (!heights_zx || samples_x < 2 || samples_z < 2 ||
         !ivp_is_finite_double((double)cell_size_x) || !(cell_size_x > IVP_REAL(0.0)) ||
         !ivp_is_finite_double((double)cell_size_z) || !(cell_size_z > IVP_REAL(0.0)) ||
-        !ivp_is_finite_double((double)thickness) || thickness < IVP_REAL(0.0)) {
+        !ivp_is_finite_double((double)thickness)) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
@@ -341,7 +348,7 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_heightfield(
             };
             for (int t = 0; t < 2; ++t) {
                 ivp_compact_ledge_t *l = NULL;
-                if (thick > 0.0) {
+                if (thick != 0.0) {
                     l = build_extruded_tri_prism(alloc, tris[t][0], tris[t][1], tris[t][2],
                                                  thick);
                 } else {
