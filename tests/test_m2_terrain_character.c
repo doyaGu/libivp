@@ -1640,6 +1640,60 @@ IVP_TEST(kcc_deleted_floor_cannot_launch_jump)
     ivp_shape_release(floor);
 }
 
+static ivp_world_char_state_t rider_state(const ivp_world_t *w, ivp_char_h_t ch)
+{
+    ivp_world_char_state_t st;
+    memset(&st, 0, sizeof(st));
+    (void)ivp_world_character_get_state(w, ch, &st);
+    return st;
+}
+
+/* A door closing on a character next to a wall crushes it; it must not
+ * press it through the wall, whatever the thickness and the speed. */
+IVP_TEST(kcc_door_does_not_squeeze_through_wall)
+{
+    static const double k_thick[4] = { 0.1, 0.2, 0.6, 1.0 };
+    static const double k_speed[3] = { 3.0, 10.0, 30.0 };
+    static const double k_gap[3] = { 0.6, 0.3, 0.0 };
+    ivp_shape_t *floor = make_box_shape(20, 0.25, 20);
+    ivp_shape_t *door_shape = make_box_shape(0.5, 1, 2);
+    for (int c = 0; c < 36; ++c) {
+        const double thick = k_thick[c % 4], speed = k_speed[c / 4 % 3], gap = k_gap[c / 12];
+        ivp_world_t *w = make_yup_world(8u);
+        ivp_shape_t *wall = make_box_shape(0.5 * thick, 2, 3);
+        add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+        add_box(w, wall, 2, 0.4 + 0.5 * thick, 2, 0, 1, true, 0.5);
+        const ivp_body_h_t door = add_box(w, door_shape, 3, -1.5, 1.05, 0, 1, true, 0.5);
+        ivp_world_char_desc_t cd;
+        ivp_world_char_desc_init(&cd);
+        cd.position_ws = ivp_vec3r(0, IVP_REAL(0.92), 0);
+        const ivp_char_h_t ch = ivp_world_create_character(w, &cd, NULL);
+        for (int i = 0; i < 5; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        for (int i = 1; i <= 60; ++i) {
+            double x = -1.5 + speed * (double)i / 60.0;
+            if (x > 0.4 - gap - 0.5) x = 0.4 - gap - 0.5;
+            const ivp_vec3r_t pos = ivp_vec3r((ivp_real_t)x, IVP_REAL(1.05), 0);
+            const ivp_quatr_t rot = ivp_quatr_identity();
+            IVP_ASSERT_EQ(ivp_world_body_beam(w, door, &pos, &rot, true), IVP_OK);
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            IVP_ASSERT_TRUE((double)rider_state(w, ch).position_ws.k[0] < 0.4);
+        }
+        IVP_ASSERT_TRUE(rider_state(w, ch).is_crushed);
+        /* It stands free again once the door has opened. */
+        const ivp_vec3r_t open = ivp_vec3r(-5, IVP_REAL(1.05), 0);
+        const ivp_quatr_t rot = ivp_quatr_identity();
+        IVP_ASSERT_EQ(ivp_world_body_beam(w, door, &open, &rot, true), IVP_OK);
+        for (int i = 0; i < 20; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        const ivp_world_char_state_t st = rider_state(w, ch);
+        IVP_ASSERT_TRUE(st.is_grounded && !st.is_crushed);
+        IVP_ASSERT_TRUE((double)st.position_ws.k[0] < 0.4 - 0.35);
+        ivp_world_destroy(w);
+        ivp_shape_release(wall);
+    }
+    ivp_shape_release(door_shape);
+    ivp_shape_release(floor);
+}
+
 #if IVP_ENABLE_TERRAIN
 IVP_TEST(kcc_removing_tiles_only_drops_their_riders)
 {
@@ -3003,6 +3057,7 @@ int main(void)
     IVP_REGISTER(kcc_equal_hits_ignore_recycled_slots);
     IVP_REGISTER(kcc_invalid_floor_cannot_carry_or_launch);
     IVP_REGISTER(kcc_deleted_floor_cannot_launch_jump);
+    IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(kcc_removing_tiles_only_drops_their_riders);
 #endif

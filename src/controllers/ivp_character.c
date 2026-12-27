@@ -36,7 +36,7 @@
 #include <string.h>
 
 #define KCC_MAX_SLIDE_ITERS   6
-#define KCC_MAX_DEPEN_ITERS   4
+#define KCC_MAX_DEPEN_ITERS   8
 #define KCC_MAX_DEPEN_HITS    32u
 #define KCC_CONTACT_EPSILON   1.0e-5
 #define KCC_PI                3.14159265358979323846
@@ -764,6 +764,52 @@ static void kcc_carry_with_support(const ivp_environment_t *env,
 
 /* ── EPA depenetration + crush & external impact detection ──────────────── */
 
+/* Move out of an overlap by `push`, but never across something else: what
+ * pushes the capsule may be deeper than a wall behind it is thick. A thin
+ * core around the axis is swept, which only what already covers the axis
+ * overlaps at the start. */
+static void kcc_push_out(const ivp_environment_t *env,
+                         ivp_char_numeric_t *n,
+                         ivp_time_t at_time,
+                         const double push[3],
+                         const ivp_spatial_filter_t *filter)
+{
+    const double len = kcc_len(push);
+    if (!(len > 1.0e-7)) return;
+    double allowed = len;
+    const ivp_query_shape_t core =
+        ivp_query_shape_capsule((ivp_real_t)(n->radius * 0.25), (ivp_real_t)n->half_height);
+    const ivp_vec3r_t dir = ivp_vec3r((ivp_real_t)(push[0] / len),
+                                      (ivp_real_t)(push[1] / len),
+                                      (ivp_real_t)(push[2] / len));
+    ivp_transform_r_t pose;
+    kcc_build_pose(n->pos_ws, n->up_dir_ws, n->basis_fwd_ws, n->yaw, &pose);
+    ivp_spatial_filter_t f = *filter;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ivp_shapecast_hit_t hit;
+        if (!ivp_environment_shapecast_at(env, at_time, &core, &pose, &dir,
+                                          (ivp_real_t)len, &f, &hit)) break;
+        if (!hit.initially_overlapping) {
+            allowed = (double)hit.distance - KCC_CONTACT_EPSILON;
+            if (allowed < 0.0) allowed = 0.0;
+            break;
+        }
+        /* Something covers the axis: leave it, and look at the rest. */
+        if (hit.target == IVP_SPATIAL_HIT_RIGID && !f.ignore_object) {
+            f.ignore_object = hit.rigid_object;
+        }
+#if IVP_ENABLE_SOFTBODY
+        else if (hit.target == IVP_SPATIAL_HIT_SOFTBODY) {
+            f.ignore_softbody = hit.soft_handle;
+        }
+#endif
+        else {
+            break;
+        }
+    }
+    for (int k = 0; k < 3; ++k) n->pos_ws[k] += push[k] / len * allowed;
+}
+
 static void kcc_depenetrate(const ivp_environment_t *env,
                             ivp_char_inst_t *inst,
                             ivp_time_t at_time,
@@ -788,6 +834,7 @@ static void kcc_depenetrate(const ivp_environment_t *env,
 
         double max_depth = 0.0;
         double push[3] = { 0.0, 0.0, 0.0 };
+        bool squeezed = false;
 
         for (size_t i = 0u; i < cnt; ++i) {
             const double d = (double)hits[i].penetration_depth;
@@ -804,6 +851,9 @@ static void kcc_depenetrate(const ivp_environment_t *env,
             };
             if (hits[i].target == IVP_SPATIAL_HIT_RIGID && hits[i].rigid_object) {
                 kcc_record_impact_if_stronger(n, hits[i].rigid_object, hn, pt);
+            }
+            for (uint32_t s = 0u; s < seen_count && !squeezed; ++s) {
+                squeezed = kcc_dot(seen_normals[s], hn) < -0.7;
             }
             if (seen_count < KCC_MAX_DEPEN_HITS) {
                 seen_normals[seen_count][0] = hn[0];
@@ -827,11 +877,13 @@ static void kcc_depenetrate(const ivp_environment_t *env,
         }
 
         if (max_depth <= KCC_CONTACT_EPSILON) break;
+        /* Between two sides a full push ends in the other one: settle midway. */
+        if (squeezed) {
+            for (int k = 0; k < 3; ++k) push[k] *= 0.5;
+        }
         if (kcc_len(push) <= 1.0e-7) break;
 
-        n->pos_ws[0] += push[0];
-        n->pos_ws[1] += push[1];
-        n->pos_ws[2] += push[2];
+        kcc_push_out(env, n, at_time, push, filter);
     }
 
     /* Check for residual squeeze between opposing normals -> CRUSHED */
@@ -1208,10 +1260,9 @@ void ivp_char_step_substep(ivp_environment_t *env,
         }
 
         if (hit.initially_overlapping) {
-            const double push = (double)hit.penetration_depth + n->skin_width * 0.5;
-            n->pos_ws[0] += hn[0] * push;
-            n->pos_ws[1] += hn[1] * push;
-            n->pos_ws[2] += hn[2] * push;
+            const double depth = (double)hit.penetration_depth + n->skin_width * 0.5;
+            const double push[3] = { hn[0] * depth, hn[1] * depth, hn[2] * depth };
+            kcc_push_out(env, n, at_time, push, &filter);
         } else {
             double advance = (double)hit.distance - n->skin_width;
             if (advance < 0.0) advance = 0.0;
