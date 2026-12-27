@@ -764,6 +764,27 @@ bool ivp_softbody_anchor_is_alive(const ivp_environment_t *env,
     return anc->alive && anc->generation == anchor.generation;
 }
 
+/* Bodies that may rest on `obj`, which is about to be deleted */
+static void soft_wake_sleepers_near(ivp_soft_system_t *sys, const ivp_object_t *obj)
+{
+    const ivp_core_t *core = obj->physical_core;
+    if (!core) return;
+    const double radius = (double)core->upper_limit_radius + (double)obj->extra_radius;
+    for (uint32_t i = 0u; i < sys->body_cap; ++i) {
+        ivp_softbody_inst_t *sb = &sys->bodies[i];
+        if (!sb->alive || !sb->is_sleeping) continue;
+        const double reach = radius + (double)sb->material.thickness + 0.1;
+        bool near = true;
+        for (int k = 0; k < 3 && near; ++k) {
+            const double c = (double)core->m_world_f_core_last_psi.pos.k[k];
+            if (c < (double)sb->aabb_min.k[k] - reach || c > (double)sb->aabb_max.k[k] + reach) near = false;
+        }
+        if (!near) continue;
+        sb->is_sleeping = false;
+        sb->calm_time = 0.0f;
+    }
+}
+
 void ivp_soft_system_on_object_deleted(ivp_environment_t *env, ivp_object_t *obj)
 {
     if (!env || !env->pl || !env->pl->soft_system || !obj) return;
@@ -811,6 +832,8 @@ void ivp_soft_system_on_object_deleted(ivp_environment_t *env, ivp_object_t *obj
             }
         }
     }
+
+    soft_wake_sleepers_near(sys, obj);
 
     /* Scrub deleted object from cached overlap lists */
     for (uint32_t i = 0u; i < sys->body_cap; ++i) {
@@ -1175,6 +1198,59 @@ static bool soft_cores_share_island(const ivp_core_t *ca, const ivp_core_t *cb)
     return ca->sim_unit != NULL && ca->sim_unit == cb->sim_unit;
 }
 
+static uint64_t soft_double_bits(double v)
+{
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static uint64_t soft_mix_key(uint64_t key, uint64_t value)
+{
+    key ^= value;
+    key *= UINT64_C(0x9E3779B97F4A7C15);
+    return key ^ (key >> 29);
+}
+
+static uint64_t soft_mix_object(uint64_t key, const ivp_object_t *obj)
+{
+    key = soft_mix_key(key, obj->creation_sequence);
+    const ivp_core_t *core = obj->physical_core;
+    /* Bodies that can move wake their neighbours when they do. */
+    if (!core || !core->physical_unmoveable) return key;
+    const ivp_transform_r_t *pose = &core->m_world_f_core_last_psi;
+    for (int i = 0; i < 3; ++i) {
+        key = soft_mix_key(key, soft_double_bits((double)pose->pos.k[i]));
+        for (int j = 0; j < 3; ++j) key = soft_mix_key(key, soft_double_bits((double)pose->rot.rows[i].k[j]));
+    }
+    return key;
+}
+
+/* A sleeper rests on what was around it when it fell asleep. If one of
+ * these objects is gone, or an unmovable one was placed elsewhere, wake up. */
+static void soft_check_sleep_support(const ivp_soft_system_t *sys, ivp_softbody_inst_t *sb)
+{
+    if (!sb->is_sleeping) {
+        sb->sleep_support_valid = false;
+        return;
+    }
+    uint64_t key = 0u;
+    for (uint32_t k = 0u; k < sb->overlap_count; ++k) key = soft_mix_object(key, sb->overlap_objs[k]);
+    for (uint32_t k = 0u; k < sb->active_anchor_count; ++k) {
+        const ivp_object_t *obj = sys->anchors[sb->active_anchors[k]].rigid_obj;
+        if (obj) key = soft_mix_object(key, obj);
+    }
+    if (sb->sleep_support_valid && key != sb->sleep_support_key) {
+        sb->is_sleeping = false;
+        sb->calm_time = 0.0f;
+        sb->sleep_support_valid = false;
+        ivp_dqbvh_refit(sb, (float)sb->material.thickness);
+        return;
+    }
+    sb->sleep_support_key = key;
+    sb->sleep_support_valid = true;
+}
+
 void ivp_soft_system_pre_psi(ivp_environment_t *env)
 {
     if (!env || !env->pl || !env->pl->soft_system) return;
@@ -1318,6 +1394,10 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
                 }
             }
         }
+    }
+
+    for (uint32_t a = 0u; a < active_count; ++a) {
+        soft_check_sleep_support(sys, &sys->bodies[active_slots[a]]);
     }
 
     /* 3. Build connected components of softbodies sharing movable rigid cores,

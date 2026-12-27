@@ -459,6 +459,8 @@ typedef struct ivp_softbody_inst {
      * owned exclusively by this softbody's disjoint island during parallel solve). */
     uint32_t              self_pair_start;   /* transient, within a PSI */
     uint32_t              self_pair_count;
+    uint64_t              sleep_support_key; /* what it fell asleep on */
+    bool                  sleep_support_valid;
     ivp_object_t        **overlap_objs;
     uint32_t              overlap_count;
     uint32_t             *active_anchors;      /* indices into sys->anchors sorted by create_seq */

@@ -2273,6 +2273,49 @@ IVP_TEST(impact_on_a_rigid_stack_conserves_momentum)
     ivp_shape_release(floor_shape);
 }
 
+/* 0: delete the floor, 1: move it away, 2: leave it */
+IVP_TEST(sleeping_softbody_wakes_when_its_support_goes)
+{
+    ivp_shape_t *floor_shape = make_box_shape(5.0f, 0.5f, 5.0f);
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.25), false);
+    for (int how = 0; how < 3; ++how) {
+        ivp_world_t *world = make_ydown_world(9.81);
+        const ivp_body_h_t ground = add_rigid(world, floor_shape, 0.0, 0.0, 2.0, 0.0);
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.mesh = mesh;
+        sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.2), IVP_REAL(0.0));
+        ivp_result_t rc = IVP_OK;
+        const ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, &rc);
+        IVP_ASSERT_EQ(rc, IVP_OK);
+        ivp_softbody_stats_t st;
+        st.is_sleeping = false;
+        for (int i = 0; i < 1000 && !st.is_sleeping; ++i) {
+            ivp_world_step_psi(world);
+            ivp_world_softbody_get_stats(world, soft, &st);
+        }
+        IVP_ASSERT_TRUE(st.is_sleeping);
+        const double y0 = (double)st.center_of_mass_ws.k[1];
+        if (how == 0) {
+            IVP_ASSERT_EQ(ivp_world_destroy_body(world, ground), IVP_OK);
+        } else if (how == 1) {
+            ivp_world_step_psi(world);
+            const ivp_vec3r_t away = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(2.05), IVP_REAL(0.0));
+            const ivp_quatr_t rot = ivp_quatr_identity();
+            IVP_ASSERT_EQ(ivp_world_body_beam(world, ground, &away, &rot, false), IVP_OK);
+        }
+        for (int i = 0; i < 60; ++i) ivp_world_step_psi(world);
+        ivp_world_softbody_get_stats(world, soft, &st);
+        const double fell = (double)st.center_of_mass_ws.k[1] - y0;
+        if (how == 0) IVP_ASSERT_TRUE(fell > 2.0);
+        if (how == 1) IVP_ASSERT_NEAR(fell, 0.05, 0.02);
+        if (how == 2) IVP_ASSERT_TRUE(st.is_sleeping && fell == 0.0);
+        ivp_world_destroy(world);
+    }
+    ivp_soft_mesh_release(mesh);
+    ivp_shape_release(floor_shape);
+}
+
 /* The contacts under a light body carry whatever a heavy soft body presses it
  * down with: it must neither jump nor tip nor slide away, alone or in a stack,
  * and the soft body stays on top. */
@@ -2417,6 +2460,7 @@ int main(void)
     IVP_REGISTER(cloth_holds_more_than_64_rigid_bodies);
     IVP_REGISTER(soft_nodes_see_all_faces_of_a_large_convex);
     IVP_REGISTER(impact_on_a_rigid_stack_conserves_momentum);
+    IVP_REGISTER(sleeping_softbody_wakes_when_its_support_goes);
     IVP_REGISTER(heavy_softbody_rests_on_light_rigid_boxes);
     IVP_REGISTER(softbody_load_tips_and_lifts_rigid_bodies);
     IVP_REGISTER(capsule_pierces_oblique_cloth_face);
