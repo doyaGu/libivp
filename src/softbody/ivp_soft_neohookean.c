@@ -154,6 +154,42 @@ static void soft_closest_rotation_so3(const float f_col[9], float r_col[9])
     }
 }
 
+/* The two constraints |F| and det(F) carry curvature only along their
+ * gradients and miss all of the shear stiffness 2 mu. A shear step therefore
+ * grows with mu h^2 / m like an explicit one, and stiff or finely meshed
+ * bodies gained energy: a cube of tets blows up once 2 |S| / alpha exceeds
+ * 3.3 to 3.8, for any cell size, substep count, damping and nu. Beyond
+ * SOFT_TET_SHEAR_LIMIT the step is held at the length it has there. As a
+ * common factor on the inverse masses of the tet that keeps linear and
+ * angular momentum and leaves every equilibrium where it was.
+ *
+ * Returns |S|, S = sum w_k q_k q_k^T, a bound for its largest eigenvalue;
+ * q_k are the gradients of the shape functions. */
+static float soft_tet_shear_bound(const float *q, const float ws[4])
+{
+    float s[3][3] = { { 0.0f } };
+    float q0[3];
+    for (int k = 0; k < 3; ++k) q0[k] = -(q[3 * k] + q[3 * k + 1] + q[3 * k + 2]);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = i; j < 3; ++j) {
+            s[i][j] = ws[0] * q0[i] * q0[j];
+            for (int k = 0; k < 3; ++k) s[i][j] += ws[k + 1] * q[3 * i + k] * q[3 * j + k];
+        }
+    }
+    return sqrtf(s[0][0] * s[0][0] + s[1][1] * s[1][1] + s[2][2] * s[2][2] +
+                 2.0f * (s[0][1] * s[0][1] + s[0][2] * s[0][2] + s[1][2] * s[1][2]));
+}
+
+#define SOFT_TET_SHEAR_LIMIT 2.0f
+
+/* Factor for the inverse masses of a tet with compliance alpha = 1/(mu V h^2) */
+static inline float soft_tet_step_scale(const float *q, const float ws[4], float alpha)
+{
+    const float shear = 2.0f * soft_tet_shear_bound(q, ws);
+    const float limit = SOFT_TET_SHEAR_LIMIT * alpha;
+    return shear > limit ? limit / shear : 1.0f;
+}
+
 /* ── 3D Stable Neo-Hookean: scalar single-tet kernel ────────────────────── */
 
 static inline void soft_solve_tet_scalar(ivp_softbody_inst_t *sb,
@@ -212,7 +248,7 @@ static inline void soft_solve_tet_scalar(ivp_softbody_inst_t *sb,
     const float h22 = f00 * f11 - f10 * f01;
 
     const float det_f = f00 * h00 + f10 * h10 + f20 * h20;
-    const float ws[4] = { w0, w1, w2, w3 };
+    float ws[4] = { w0, w1, w2, w3 };
     const float vol = sb->mesh->tet_rest_vol[t];
 
     const float i2 = f00 * f00 + f10 * f10 + f20 * f20 +
@@ -319,6 +355,10 @@ static inline void soft_solve_tet_scalar(ivp_softbody_inst_t *sb,
         return;
     }
 
+    const float alpha_d_tilde = inv_h2 / (mu * vol);
+    const float step_scale = soft_tet_step_scale(q, ws, alpha_d_tilde);
+    for (int k = 0; k < 4; ++k) ws[k] *= step_scale;
+
     /* Vertex gradients g_{D,k} = (F / c_d) * Q^T[:, k-1] and g_{H,k} = cof(F) * Q^T[:, k-1] */
     float gd[4][3];
     float gh[4][3];
@@ -355,7 +395,6 @@ static inline void soft_solve_tet_scalar(ivp_softbody_inst_t *sb,
         damp_h += gh[k][0] * dx + gh[k][1] * dy + gh[k][2] * dz;
     }
 
-    const float alpha_d_tilde = inv_h2 / (mu * vol);
     const float alpha_h_tilde = eta * alpha_d_tilde; /* exact 0.0f when nu == 0.5 */
     const float one_p_beta = 1.0f + damp_beta;
 
@@ -545,6 +584,13 @@ static void soft_solve_tet_pack4(ivp_softbody_inst_t *sb,
         gh[0][a] = sf4_neg(sf4_add(sf4_add(gh[1][a], gh[2][a]), gh[3][a]));
     }
 
+    for (int lane = 0; lane < 4; ++lane) {
+        const float ws[4] = { w_arr[0][lane], w_arr[1][lane], w_arr[2][lane], w_arr[3][lane] };
+        const float scale = soft_tet_step_scale(sb->mesh->tet_dm_inv + (size_t)tids[lane] * 9u, ws,
+                                                inv_h2 / (mu * vol_arr[lane]));
+        for (int k = 0; k < 4; ++k) w_arr[k][lane] *= scale;
+    }
+
     soft_f4_t g_dd = sf4_set1(0.0f), g_hh = sf4_set1(0.0f), g_dh = sf4_set1(0.0f);
     soft_f4_t damp_d = sf4_set1(0.0f), damp_h = sf4_set1(0.0f);
     soft_f4_t wv[4];
@@ -669,7 +715,9 @@ static void soft_solve_tets(ivp_soft_system_t *sys,
     if (nu < 0.05f) nu = 0.05f;
     if (nu > 0.50f) nu = 0.50f;
     const float mu = E / (2.0f * (1.0f + nu));
-    const float eta = (1.0f - 2.0f * nu) / (2.0f * nu); /* 0.0f at nu == 0.5 */
+    /* mu / (lambda + mu): the |F| term brings -mu of the first Lame constant.
+     * With mu / lambda the rest shape is no energy minimum below nu = 1/7. */
+    const float eta = 1.0f - 2.0f * nu; /* 0.0f at nu == 0.5 */
     float damp_beta = (float)sb->material.strain_rate_damping;
     if (damp_beta < 0.0f) damp_beta = 0.0f;
     if (damp_beta > 1.0f) damp_beta = 1.0f;

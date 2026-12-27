@@ -2039,8 +2039,64 @@ IVP_TEST(fractured_tet_support_and_impulse)
     ivp_soft_mesh_release(mesh);
 }
 
+/* A free cube of tets with random node velocities must not gain energy,
+ * however stiff it is for its cell size and substep, and for any nu. */
+IVP_TEST(tet_volume_never_gains_energy)
+{
+    static const double k_nu[3] = { 0.1, 0.35, 0.49 };
+    static const double k_youngs[4] = { 1.0e4, 1.0e6, 1.0e7, 1.0e9 };
+    static const int k_substeps[2] = { 1, 6 };
+    for (int n = 0; n < 3; ++n) {
+        for (int e = 0; e < 4; ++e) {
+            for (int s = 0; s < 2; ++s) {
+                ivp_environment_config_t cfg;
+                ivp_environment_config_init(&cfg);
+                cfg.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+                ivp_environment_t *env = ivp_environment_create(&cfg);
+                ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(3, 3, 3, IVP_REAL(0.05), false);
+                IVP_ASSERT_TRUE(env != NULL && mesh != NULL);
+                ivp_softbody_desc_t desc;
+                ivp_softbody_desc_init(&desc);
+                desc.mesh = mesh;
+                desc.self_collision = false;
+                desc.substeps_per_psi = k_substeps[s];
+                desc.material.youngs_modulus = (ivp_real_t)k_youngs[e];
+                desc.material.poissons_ratio = (ivp_real_t)k_nu[n];
+                ivp_softbody_handle_t h;
+                IVP_ASSERT_EQ(ivp_softbody_create(env, &desc, &h), IVP_OK);
+                ivp_softbody_stats_t st;
+                ivp_softbody_get_stats(env, h, &st);
+                uint32_t seed = 12345u;
+                for (uint32_t i = 0u; i < st.active_nodes; ++i) {
+                    ivp_vec3r_t j;
+                    for (int k = 0; k < 3; ++k) {
+                        seed = seed * 1664525u + 1013904223u;
+                        j.k[k] = (ivp_real_t)(1.0e-3 * ((double)(seed >> 16) / 32768.0 - 1.0));
+                    }
+                    IVP_ASSERT_EQ(ivp_softbody_add_node_impulse(env, h, i, &j), IVP_OK);
+                }
+                ivp_softbody_get_stats(env, h, &st);
+                const double start = (double)st.kinetic_energy;
+                const double volume = (double)st.total_volume;
+                double most = 0.0;
+                for (int i = 0; i < 120; ++i) {
+                    ivp_environment_simulate_one_psi(env);
+                    ivp_softbody_get_stats(env, h, &st);
+                    if ((double)st.kinetic_energy > most) most = (double)st.kinetic_energy;
+                }
+                IVP_ASSERT_TRUE(start > 0.0);
+                IVP_ASSERT_TRUE(most <= start * 1.01);
+                IVP_ASSERT_NEAR((double)st.total_volume, volume, volume * 0.01);
+                ivp_environment_destroy(env);
+                ivp_soft_mesh_release(mesh);
+            }
+        }
+    }
+}
+
 int main(void)
 {
+    IVP_REGISTER(tet_volume_never_gains_energy);
     IVP_REGISTER(capsule_pierces_oblique_cloth_face);
     IVP_REGISTER(soft_shapecast_equal_hits_follow_creation_order);
 #if IVP_ENABLE_CHARACTER
