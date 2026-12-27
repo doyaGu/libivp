@@ -66,6 +66,9 @@ target_link_libraries(my_app PRIVATE ivp)
 | `IVP_STABLE_INTERNAL_STATE` | OFF | Use history-independent internals; OFF preserves the reference's address- and history-sensitive behavior |
 | `IVP_EDIT_LOCALITY` | OFF | Adding or removing objects changes only the objects they interact with; requires `IVP_STABLE_INTERNAL_STATE=ON` and changes trajectories |
 | `IVP_ENABLE_CHECKPOINTS` | OFF | Memory regions with in-place checkpoints, and rewinding to any recorded step |
+| `IVP_ENABLE_SOFTBODY` | ON | Soft bodies (`ivp_softbody.h`): tetrahedral volumes, cloth and Cosserat rods, coupled both ways with rigid bodies; also the soft-mesh part of `.ivpasset` |
+| `IVP_ENABLE_TERRAIN` | ON | Static terrain in a grid of voxel or heightfield tiles that can be replaced while the world runs (`ivp_surman_mutable_tiles.h`, `ivp_build_terrain_tile.h`) |
+| `IVP_ENABLE_CHARACTER` | ON | Capsule character controller (`ivp_character.h`): walking, steps, slopes, moving platforms, pushing bodies |
 | `IVP_REENTRANT_QHULL` | OFF | Like the reference: OFF uses the reference engine's bundled Qhull (process-global, hull builds serialized); ON fetches Qhull 2020.2 `libqhull_r`, whose hull builds can run concurrently |
 | `IVP_ENABLE_ASSERTS` | OFF | Assertions and the reference debug code in Release (always on in Debug) |
 | `IVP_CONTAINER_DEBUG` | OFF | Iterator, bounds and canary checks on containers |
@@ -76,6 +79,12 @@ target_link_libraries(my_app PRIVATE ivp)
 | `IVP_BUILD_EXAMPLES` | OFF | Graphical examples (enables the render module) |
 | `IVP_BUILD_RENDER` | OFF | Render module: SDL3 GPU natively, WebGL2 under Emscripten |
 | `IVP_ENABLE_ASAN` / `IVP_ENABLE_UBSAN` | OFF | Sanitizers |
+
+The soft-body, terrain and character options are independent of each other
+and are not part of the reference engine. A world that uses none of them
+simulates as if they were off. The `ivp` CMake target passes the settings to
+the code that links it. The headers assume ON where a macro is missing, so
+other build systems must define the options that are off to `0`.
 
 `SOFT` uses the pure-C `libx87` library for 80-bit x87 arithmetic.
 FetchContent pins `libx87` to commit `2092cb0`. The backend
@@ -266,12 +275,14 @@ directory `include/ivp/<module>/`.
 | `base` | Allocator, memory regions and checkpoints, arena, asserts, messages, scalar types, time |
 | `math` | Vectors, matrices, quaternions, transforms, geometry helpers |
 | `containers` | Arrays, pointer vectors, sets, hash maps, min-heap, min-list |
-| `geometry` | Compact surfaces, ledges and edges, ledge trees, compact grids, surface managers |
-| `builder` | Convex hulls (Qhull), ledge and halfspace soups, BVH, concave decomposition (GEOMPACK), 3DS import |
-| `collision` | OV tree, hull managers, mindists and their solvers, time events, ray and sphere solvers |
+| `geometry` | Compact surfaces, ledges and edges, ledge trees, compact grids, surface managers, 4-way BVH, edge welding, replaceable terrain tiles |
+| `builder` | Convex hulls (Qhull), ledge and halfspace soups, BVH, concave decomposition (GEOMPACK), 3DS import, terrain tiles from voxels and heightfields |
+| `collision` | OV tree, hull managers, mindists and their solvers, time events, ray and sphere solvers, ray, sweep and overlap queries (`ivp_spatial_query.h`) |
 | `dynamics` | Cores, objects, environment and PSI loop, simulation units, clusters, phantoms, rewinding, parallel worlds |
-| `controllers` | Actuators, constraints, springs, buoyancy, force fields, motion, vehicles, attacher, controller factory |
+| `controllers` | Actuators, constraints, springs, buoyancy, force fields, motion, vehicles, attacher, controller factory, character controller |
 | `solver` | Impact solver, contact points and friction, LCS solver |
+| `softbody` | Optional soft bodies, cloth and rods, and their coupling with rigid bodies |
+| `serialize` | Binary `.ivpasset` files for prebuilt shapes and soft meshes |
 | `events` | Object, collision and PSI listeners |
 | `utility` | Active values, strings, interpolation |
 | `diagnostics` | Performance counter, statistics, debug managers |
