@@ -442,6 +442,7 @@ static void sq_simplex_closest_to_pt(sq_simplex_t *s, const double q[3], double 
         { 0, 1, 2 }, { 0, 3, 1 }, { 0, 2, 3 }, { 1, 3, 2 }
     };
     static const int k_opp[4] = { 3, 2, 1, 0 };
+    double vol[4], vol_sum = 0.0; /* share of the vertex opposite each face */
     bool inside = true;
     for (int f = 0; f < 4 && inside; ++f) {
         const double *a = s->v[k_faces[f][0]].p;
@@ -460,10 +461,13 @@ static void sq_simplex_closest_to_pt(sq_simplex_t *s, const double q[3], double 
         if (sign_d * sign_q < 0.0 ||
             sign_d * sign_d <= 1.0e-24 * sq_dot3(n, n) * sq_dot3(ad, ad)) {
             inside = false;
+        } else {
+            vol[k_opp[f]] = sign_q / sign_d;
+            vol_sum += vol[k_opp[f]];
         }
     }
     if (inside) {
-        for (int k = 0; k < 4; ++k) s->bary[k] = 0.25;
+        for (int k = 0; k < 4; ++k) s->bary[k] = vol[k] / vol_sum;
         for (int c = 0; c < 3; ++c) out_cl[c] = q[c];
         return;
     }
@@ -562,97 +566,98 @@ static void sq_simplex_witness(const sq_simplex_t *s, double pa[3], double pb[3]
     }
 }
 
-/* Expand a 1..3 vertex origin-containing simplex to a valid 4-vertex tetrahedron for EPA */
-static bool sq_epa_expand_simplex(const sq_convex_t *a,
-                                  const sq_convex_t *b,
-                                  sq_simplex_t *s)
+/* The support point farthest from the point, line or plane of `s`, on either
+ * side of each direction. Returns its distance along that direction. */
+static double sq_epa_far_support(const sq_convex_t *a, const sq_convex_t *b,
+                                 const sq_simplex_t *s, const double dirs[][3], int ndirs,
+                                 sq_gjk_vtx_t *out)
 {
-    static const double k_axes[6][3] = {
-        { 1.0, 0.0, 0.0 }, { -1.0, 0.0, 0.0 },
-        { 0.0, 1.0, 0.0 }, { 0.0, -1.0, 0.0 },
-        { 0.0, 0.0, 1.0 }, { 0.0, 0.0, -1.0 }
-    };
+    double far = 0.0;
+    for (int i = 0; i < 2 * ndirs; ++i) {
+        const double sign = (i & 1) ? -1.0 : 1.0;
+        const double d[3] = {
+            sign * dirs[i / 2][0], sign * dirs[i / 2][1], sign * dirs[i / 2][2]
+        };
+        sq_gjk_vtx_t cand;
+        sq_minkowski_support(a, b, d, &cand);
+        const double h = sq_dot3(cand.p, d) - sq_dot3(s->v[0].p, d);
+        if (h > far) {
+            far = h;
+            *out = cand;
+        }
+    }
+    return far;
+}
 
+/* Add support points of A - B until `s` is a tetrahedron. It keeps the vertices
+ * it has, and with them the origin, also when that lies on the surface of
+ * A - B. False if A - B is flat; `s` then spans it. */
+#define SQ_EPA_MIN_EXTENT 1.0e-7
+
+static bool sq_epa_expand_simplex(const sq_convex_t *a, const sq_convex_t *b, sq_simplex_t *s)
+{
+    static const double k_axes[3][3] = {
+        { 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 }, { 0.0, 0.0, 1.0 }
+    };
+    if (s->count == 4) {
+        /* A sliver has no usable normals: keep the face nearest to the origin. */
+        double n[3];
+        const double *p0 = s->v[0].p;
+        double e[3][3];
+        for (int k = 0; k < 3; ++k) {
+            for (int c = 0; c < 3; ++c) e[k][c] = s->v[k + 1].p[c] - p0[c];
+        }
+        sq_cross3(e[0], e[1], n);
+        double height = sq_norm3(n) ? fabs(sq_dot3(n, e[2])) : 0.0;
+        if (height > SQ_EPA_MIN_EXTENT) return true;
+        const double zero[3] = { 0.0, 0.0, 0.0 };
+        sq_simplex_t best = *s;
+        double best_d2 = DBL_MAX;
+        for (int drop = 0; drop < 4; ++drop) {
+            sq_simplex_t t;
+            memset(&t, 0, sizeof(t));
+            for (int k = 0; k < 4; ++k) {
+                if (k != drop) t.v[t.count++] = s->v[k];
+            }
+            double cl[3];
+            sq_simplex_closest_to_pt(&t, zero, cl);
+            const double d2 = sq_dot3(cl, cl);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = t;
+            }
+        }
+        *s = best;
+    }
     if (s->count == 0) {
         sq_minkowski_support(a, b, k_axes[0], &s->v[0]);
         s->count = 1;
     }
     if (s->count == 1) {
-        for (int i = 0; i < 6; ++i) {
-            sq_gjk_vtx_t cand;
-            sq_minkowski_support(a, b, k_axes[i], &cand);
-            const double d[3] = {
-                cand.p[0] - s->v[0].p[0],
-                cand.p[1] - s->v[0].p[1],
-                cand.p[2] - s->v[0].p[2]
-            };
-            if (sq_dot3(d, d) > 1.0e-12) {
-                s->v[1] = cand;
-                s->count = 2;
-                break;
-            }
-        }
-        if (s->count < 2) return false;
+        if (sq_epa_far_support(a, b, s, k_axes, 3, &s->v[1]) <= SQ_EPA_MIN_EXTENT) return false;
+        s->count = 2;
     }
     if (s->count == 2) {
-        const double ab[3] = {
-            s->v[1].p[0] - s->v[0].p[0],
-            s->v[1].p[1] - s->v[0].p[1],
-            s->v[1].p[2] - s->v[0].p[2]
-        };
-        for (int i = 0; i < 6; ++i) {
-            double dir[3];
-            sq_cross3(ab, k_axes[i], dir);
-            if (!sq_norm3(dir)) continue;
-            sq_gjk_vtx_t cand;
-            sq_minkowski_support(a, b, dir, &cand);
-            const double ac[3] = {
-                cand.p[0] - s->v[0].p[0],
-                cand.p[1] - s->v[0].p[1],
-                cand.p[2] - s->v[0].p[2]
-            };
-            double cr[3];
-            sq_cross3(ab, ac, cr);
-            if (sq_dot3(cr, cr) > 1.0e-12) {
-                s->v[2] = cand;
-                s->count = 3;
-                break;
-            }
-        }
-        if (s->count < 3) return false;
+        double ab[3], ref[3] = { 0.0, 0.0, 0.0 }, dirs[2][3];
+        for (int c = 0; c < 3; ++c) ab[c] = s->v[1].p[c] - s->v[0].p[c];
+        ref[fabs(ab[0]) <= fabs(ab[1]) ? (fabs(ab[0]) <= fabs(ab[2]) ? 0 : 2)
+                                       : (fabs(ab[1]) <= fabs(ab[2]) ? 1 : 2)] = 1.0;
+        sq_cross3(ab, ref, dirs[0]);
+        if (!sq_norm3(dirs[0])) return false;
+        sq_cross3(ab, dirs[0], dirs[1]);
+        if (!sq_norm3(dirs[1])) return false;
+        if (sq_epa_far_support(a, b, s, dirs, 2, &s->v[2]) <= SQ_EPA_MIN_EXTENT) return false;
+        s->count = 3;
     }
     if (s->count == 3) {
-        const double ab[3] = {
-            s->v[1].p[0] - s->v[0].p[0],
-            s->v[1].p[1] - s->v[0].p[1],
-            s->v[1].p[2] - s->v[0].p[2]
-        };
-        const double ac[3] = {
-            s->v[2].p[0] - s->v[0].p[0],
-            s->v[2].p[1] - s->v[0].p[1],
-            s->v[2].p[2] - s->v[0].p[2]
-        };
-        double n[3];
-        sq_cross3(ab, ac, n);
-        if (!sq_norm3(n)) return false;
-        sq_gjk_vtx_t cand;
-        sq_minkowski_support(a, b, n, &cand);
-        const double ad[3] = {
-            cand.p[0] - s->v[0].p[0],
-            cand.p[1] - s->v[0].p[1],
-            cand.p[2] - s->v[0].p[2]
-        };
-        if (fabs(sq_dot3(ad, n)) <= 1.0e-7) {
-            n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2];
-            sq_minkowski_support(a, b, n, &cand);
-            const double ad2[3] = {
-                cand.p[0] - s->v[0].p[0],
-                cand.p[1] - s->v[0].p[1],
-                cand.p[2] - s->v[0].p[2]
-            };
-            if (fabs(sq_dot3(ad2, n)) <= 1.0e-7) return false;
+        double ab[3], ac[3], n[1][3];
+        for (int c = 0; c < 3; ++c) {
+            ab[c] = s->v[1].p[c] - s->v[0].p[c];
+            ac[c] = s->v[2].p[c] - s->v[0].p[c];
         }
-        s->v[3] = cand;
+        sq_cross3(ab, ac, n[0]);
+        if (!sq_norm3(n[0])) return false;
+        if (sq_epa_far_support(a, b, s, n, 1, &s->v[3]) <= SQ_EPA_MIN_EXTENT) return false;
         s->count = 4;
     }
     return true;
@@ -660,15 +665,15 @@ static bool sq_epa_expand_simplex(const sq_convex_t *a,
 
 #define SQ_EPA_MAX_VERTS 128
 #define SQ_EPA_MAX_FACES 256
+#define SQ_EPA_TOLERANCE 1.0e-6
 
 typedef struct sq_epa_face {
     int    idx[3];
     double n[3];
     double dist;
-    bool   alive;
 } sq_epa_face_t;
 
-/* Construct an EPA face with exact CCW winding (i0, i1, i2) -> n = normalize((v1-v0)x(v2-v0)). */
+/* Face with outward normal normalize((v1 - v0) x (v2 - v0)) */
 static bool sq_epa_face_from_ccw(const sq_gjk_vtx_t *verts, int i0, int i1, int i2,
                                  sq_epa_face_t *out)
 {
@@ -683,181 +688,71 @@ static bool sq_epa_face_from_ccw(const sq_gjk_vtx_t *verts, int i0, int i1, int 
     out->idx[0] = i0;
     out->idx[1] = i1;
     out->idx[2] = i2;
-    out->n[0] = n[0]; out->n[1] = n[1]; out->n[2] = n[2];
+    for (int k = 0; k < 3; ++k) out->n[k] = n[k];
     out->dist = sq_dot3(n, a);
-    out->alive = true;
     return true;
 }
 
-/* Construct an initial face oriented strictly outward away from interior_pt. */
-static bool sq_epa_make_face(const sq_gjk_vtx_t *verts, int i0, int i1, int i2,
-                             const double interior_pt[3], sq_epa_face_t *out)
+/* Replace the faces that see `verts[nvi]` by a fan around it. False, with the
+ * faces unchanged, if the result would not be a closed polytope. */
+static bool sq_epa_add_vertex(const sq_gjk_vtx_t *verts, int nvi, int seed,
+                              sq_epa_face_t faces[SQ_EPA_MAX_FACES], int *fcount)
 {
-    if (!sq_epa_face_from_ccw(verts, i0, i1, i2, out)) return false;
-    const double *a = verts[i0].p;
-    const double ai[3] = { interior_pt[0] - a[0], interior_pt[1] - a[1], interior_pt[2] - a[2] };
-    if (sq_dot3(out->n, ai) > 0.0) {
-        int tmp = out->idx[1];
-        out->idx[1] = out->idx[2];
-        out->idx[2] = tmp;
-        out->n[0] = -out->n[0];
-        out->n[1] = -out->n[1];
-        out->n[2] = -out->n[2];
-        out->dist = -out->dist;
+    /* Grow the visible region from the face the point was searched for, so that
+     * rounding on faraway coplanar faces cannot tear a second hole. */
+    bool visible[SQ_EPA_MAX_FACES] = { false };
+    int queue[SQ_EPA_MAX_FACES], qn = 0;
+    int horizon[SQ_EPA_MAX_FACES][2], hn = 0;
+    visible[seed] = true;
+    queue[qn++] = seed;
+    for (int qi = 0; qi < qn; ++qi) {
+        const sq_epa_face_t *face = &faces[queue[qi]];
+        for (int e = 0; e < 3; ++e) {
+            const int u = face->idx[e], v = face->idx[(e + 1) % 3];
+            int nb = -1;
+            for (int f = 0; f < *fcount && nb < 0; ++f) {
+                for (int g = 0; g < 3; ++g) {
+                    if (faces[f].idx[g] == v && faces[f].idx[(g + 1) % 3] == u) nb = f;
+                }
+            }
+            if (nb < 0) return false;
+            if (visible[nb]) continue;
+            if (sq_dot3(faces[nb].n, verts[nvi].p) - faces[nb].dist > 1.0e-10) {
+                visible[nb] = true;
+                queue[qn++] = nb;
+            }
+        }
     }
+    for (int qi = 0; qi < qn; ++qi) {
+        const sq_epa_face_t *face = &faces[queue[qi]];
+        for (int e = 0; e < 3; ++e) {
+            const int u = face->idx[e], v = face->idx[(e + 1) % 3];
+            bool inner = false;
+            for (int qj = 0; qj < qn && !inner; ++qj) {
+                const int *id = faces[queue[qj]].idx;
+                for (int g = 0; g < 3; ++g) {
+                    if (id[g] == v && id[(g + 1) % 3] == u) inner = true;
+                }
+            }
+            if (inner) continue;
+            if (hn == SQ_EPA_MAX_FACES) return false;
+            horizon[hn][0] = u;
+            horizon[hn][1] = v;
+            hn++;
+        }
+    }
+    if (hn < 3 || *fcount - qn + hn > SQ_EPA_MAX_FACES) return false;
+    sq_epa_face_t fan[SQ_EPA_MAX_FACES];
+    for (int h = 0; h < hn; ++h) {
+        if (!sq_epa_face_from_ccw(verts, horizon[h][0], horizon[h][1], nvi, &fan[h])) return false;
+    }
+    int dst = 0;
+    for (int f = 0; f < *fcount; ++f) {
+        if (!visible[f]) faces[dst++] = faces[f];
+    }
+    for (int h = 0; h < hn; ++h) faces[dst++] = fan[h];
+    *fcount = dst;
     return true;
-}
-
-/* Build a closed convex initial EPA polytope strictly containing the origin. */
-static bool sq_epa_init_polytope(const sq_convex_t *a,
-                                 const sq_convex_t *b,
-                                 const sq_simplex_t *simplex,
-                                 sq_gjk_vtx_t verts[SQ_EPA_MAX_VERTS],
-                                 int *out_vcount,
-                                 sq_epa_face_t faces[SQ_EPA_MAX_FACES],
-                                 int *out_fcount)
-{
-    const double origin[3] = { 0.0, 0.0, 0.0 };
-    *out_vcount = 0;
-    *out_fcount = 0;
-
-    /* Fast path: 4-vertex tetrahedron from GJK with origin strictly inside */
-    if (simplex->count == 4) {
-        for (int i = 0; i < 4; ++i) verts[i] = simplex->v[i];
-        const double cen[3] = {
-            0.25 * (verts[0].p[0] + verts[1].p[0] + verts[2].p[0] + verts[3].p[0]),
-            0.25 * (verts[0].p[1] + verts[1].p[1] + verts[2].p[1] + verts[3].p[1]),
-            0.25 * (verts[0].p[2] + verts[1].p[2] + verts[2].p[2] + verts[3].p[2])
-        };
-        static const int tf[4][3] = { { 0, 1, 2 }, { 0, 3, 1 }, { 0, 2, 3 }, { 1, 3, 2 } };
-        int fc = 0;
-        bool orig_inside = true;
-        for (int f = 0; f < 4; ++f) {
-            if (!sq_epa_make_face(verts, tf[f][0], tf[f][1], tf[f][2], cen, &faces[fc])) {
-                orig_inside = false;
-                break;
-            }
-            if (faces[fc].dist < -1.0e-9) orig_inside = false;
-            fc++;
-        }
-        if (orig_inside && fc == 4) {
-            *out_vcount = 4;
-            *out_fcount = 4;
-            return true;
-        }
-    }
-
-    /* Case: origin lies in triangle (v0, v1, v2) -> 5-vertex 6-face bipyramid */
-    if (simplex->count == 3) {
-        const double ab[3] = {
-            simplex->v[1].p[0] - simplex->v[0].p[0],
-            simplex->v[1].p[1] - simplex->v[0].p[1],
-            simplex->v[1].p[2] - simplex->v[0].p[2]
-        };
-        const double ac[3] = {
-            simplex->v[2].p[0] - simplex->v[0].p[0],
-            simplex->v[2].p[1] - simplex->v[0].p[1],
-            simplex->v[2].p[2] - simplex->v[0].p[2]
-        };
-        double n[3];
-        sq_cross3(ab, ac, n);
-        if (sq_norm3(n)) {
-            const double neg_n[3] = { -n[0], -n[1], -n[2] };
-            sq_gjk_vtx_t p_top, p_bot;
-            sq_minkowski_support(a, b, n, &p_top);
-            sq_minkowski_support(a, b, neg_n, &p_bot);
-            const double h_top = sq_dot3(p_top.p, n) - sq_dot3(simplex->v[0].p, n);
-            const double h_bot = sq_dot3(p_bot.p, neg_n) - sq_dot3(simplex->v[0].p, neg_n);
-            if (h_top > 1.0e-7 && h_bot > 1.0e-7) {
-                verts[0] = simplex->v[0];
-                verts[1] = simplex->v[1];
-                verts[2] = simplex->v[2];
-                verts[3] = p_top;
-                verts[4] = p_bot;
-                static const int bf6[6][3] = {
-                    { 0, 1, 3 }, { 1, 2, 3 }, { 2, 0, 3 },
-                    { 1, 0, 4 }, { 2, 1, 4 }, { 0, 2, 4 }
-                };
-                int fc = 0;
-                for (int f = 0; f < 6; ++f) {
-                    if (sq_epa_make_face(verts, bf6[f][0], bf6[f][1], bf6[f][2], origin, &faces[fc])) {
-                        fc++;
-                    }
-                }
-                if (fc == 6) {
-                    *out_vcount = 5;
-                    *out_fcount = 6;
-                    return true;
-                }
-            }
-        }
-    }
-
-    /* Case: origin lies on segment (v0, v1) -> 5-vertex 6-face bipyramid around axis */
-    if (simplex->count == 2) {
-        double ab[3] = {
-            simplex->v[1].p[0] - simplex->v[0].p[0],
-            simplex->v[1].p[1] - simplex->v[0].p[1],
-            simplex->v[1].p[2] - simplex->v[0].p[2]
-        };
-        if (sq_norm3(ab)) {
-            double ref[3] = { 1.0, 0.0, 0.0 };
-            if (fabs(ab[0]) > 0.8) { ref[0] = 0.0; ref[1] = 1.0; }
-            double u[3], w[3];
-            sq_cross3(ab, ref, u);
-            if (sq_norm3(u)) {
-                sq_cross3(ab, u, w);
-                const double s60 = 0.8660254037844386;
-                const double dirs[3][3] = {
-                    { u[0], u[1], u[2] },
-                    { -0.5 * u[0] + s60 * w[0], -0.5 * u[1] + s60 * w[1], -0.5 * u[2] + s60 * w[2] },
-                    { -0.5 * u[0] - s60 * w[0], -0.5 * u[1] - s60 * w[1], -0.5 * u[2] - s60 * w[2] }
-                };
-                verts[0] = simplex->v[0];
-                verts[1] = simplex->v[1];
-                for (int k = 0; k < 3; ++k) sq_minkowski_support(a, b, dirs[k], &verts[2 + k]);
-                static const int seg6[6][3] = {
-                    { 2, 3, 1 }, { 3, 4, 1 }, { 4, 2, 1 },
-                    { 3, 2, 0 }, { 4, 3, 0 }, { 2, 4, 0 }
-                };
-                int fc = 0;
-                for (int f = 0; f < 6; ++f) {
-                    if (sq_epa_make_face(verts, seg6[f][0], seg6[f][1], seg6[f][2], origin, &faces[fc])) {
-                        fc++;
-                    }
-                }
-                if (fc == 6) {
-                    *out_vcount = 5;
-                    *out_fcount = 6;
-                    return true;
-                }
-            }
-        }
-    }
-
-    /* General fallback: 6-vertex 8-face octahedron from cardinal axes */
-    static const double k_card[6][3] = {
-        { 1.0, 0.0, 0.0 }, { -1.0, 0.0, 0.0 },
-        { 0.0, 1.0, 0.0 }, {  0.0, -1.0, 0.0 },
-        { 0.0, 0.0, 1.0 }, {  0.0, 0.0, -1.0 }
-    };
-    for (int i = 0; i < 6; ++i) sq_minkowski_support(a, b, k_card[i], &verts[i]);
-    static const int oct8[8][3] = {
-        { 0, 2, 4 }, { 4, 2, 1 }, { 1, 2, 5 }, { 5, 2, 0 },
-        { 4, 3, 0 }, { 1, 3, 4 }, { 5, 3, 1 }, { 0, 3, 5 }
-    };
-    int fc = 0;
-    for (int f = 0; f < 8; ++f) {
-        if (sq_epa_make_face(verts, oct8[f][0], oct8[f][1], oct8[f][2], origin, &faces[fc])) {
-            fc++;
-        }
-    }
-    if (fc >= 4) {
-        *out_vcount = 6;
-        *out_fcount = fc;
-        return true;
-    }
-    return false;
 }
 
 static bool sq_epa_solve(const sq_convex_t *a,
@@ -868,149 +763,91 @@ static bool sq_epa_solve(const sq_convex_t *a,
                          double out_pt_a[3],
                          double out_pt_b[3])
 {
+    static const double zero[3] = { 0.0, 0.0, 0.0 };
     sq_gjk_vtx_t verts[SQ_EPA_MAX_VERTS];
     sq_epa_face_t faces[SQ_EPA_MAX_FACES];
-    int vcount = 0;
-    int fcount = 0;
+    int vcount = 0, fcount = 0;
+    sq_epa_face_t best;
+    double depth = DBL_MAX;
 
-    if (!sq_epa_init_polytope(a, b, simplex, verts, &vcount, faces, &fcount)) {
-        /* Fallback to legacy tetrahedron expansion for degenerate flat shapes */
-        if (!sq_epa_expand_simplex(a, b, simplex)) return false;
-        vcount = 4;
+    if (sq_epa_expand_simplex(a, b, simplex)) {
+        static const int k_tetra[4][3] = { { 0, 1, 2 }, { 0, 3, 1 }, { 0, 2, 3 }, { 1, 3, 2 } };
         for (int i = 0; i < 4; ++i) verts[i] = simplex->v[i];
-        const double cen[3] = {
-            0.25 * (verts[0].p[0] + verts[1].p[0] + verts[2].p[0] + verts[3].p[0]),
-            0.25 * (verts[0].p[1] + verts[1].p[1] + verts[2].p[1] + verts[3].p[1]),
-            0.25 * (verts[0].p[2] + verts[1].p[2] + verts[2].p[2] + verts[3].p[2])
-        };
-        static const int init_f[4][3] = { { 0, 1, 2 }, { 0, 3, 1 }, { 0, 2, 3 }, { 1, 3, 2 } };
+        vcount = 4;
+        double e[3][3], n[3];
+        for (int k = 0; k < 3; ++k) {
+            for (int c = 0; c < 3; ++c) e[k][c] = verts[k + 1].p[c] - verts[0].p[c];
+        }
+        sq_cross3(e[0], e[1], n);
+        if (sq_dot3(n, e[2]) > 0.0) { /* make (0, 1, 2) face away from vertex 3 */
+            const sq_gjk_vtx_t t = verts[1];
+            verts[1] = verts[2];
+            verts[2] = t;
+        }
         for (int f = 0; f < 4; ++f) {
-            if (sq_epa_make_face(verts, init_f[f][0], init_f[f][1], init_f[f][2], cen, &faces[fcount])) {
+            if (sq_epa_face_from_ccw(verts, k_tetra[f][0], k_tetra[f][1], k_tetra[f][2],
+                                     &faces[fcount])) {
                 fcount++;
             }
         }
-        if (fcount < 4) return false;
+    } else if (simplex->count == 3) {
+        /* A - B is flat, and the origin in it: they touch in one plane. */
+        for (int i = 0; i < 3; ++i) verts[i] = simplex->v[i];
+        if (!sq_epa_face_from_ccw(verts, 0, 1, 2, &best)) return false;
+        double off = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            off += best.n[c] * ((double)b->pose.pos.k[c] - (double)a->pose.pos.k[c]);
+        }
+        if (off < 0.0) {
+            for (int c = 0; c < 3; ++c) best.n[c] = -best.n[c];
+        }
+        depth = 0.0;
+    } else {
+        return false;
     }
 
-    int best_face = 0;
-    for (int iter = 0; iter < 64; ++iter) {
-        best_face = -1;
-        double min_d = DBL_MAX;
-        for (int f = 0; f < fcount; ++f) {
-            if (!faces[f].alive) continue;
-            if (faces[f].dist < min_d) {
-                min_d = faces[f].dist;
-                best_face = f;
-            }
+    /* The nearest face bounds the depth from below, and the extent of A - B
+     * along any normal bounds it from above. The answer is the least such
+     * extent, so moving A by it always separates the shapes. */
+    for (int iter = 0; fcount == 4 || (fcount > 4 && iter < SQ_EPA_MAX_VERTS); ++iter) {
+        int nearest = 0;
+        for (int f = 1; f < fcount; ++f) {
+            if (faces[f].dist < faces[nearest].dist) nearest = f;
         }
-        if (best_face < 0) break;
-
+        const sq_epa_face_t face = faces[nearest];
         sq_gjk_vtx_t nv;
-        sq_minkowski_support(a, b, faces[best_face].n, &nv);
-        const double sup_d = sq_dot3(nv.p, faces[best_face].n);
-        if (sup_d - min_d < 1.0e-6 || vcount >= SQ_EPA_MAX_VERTS) {
-            break;
+        sq_minkowski_support(a, b, face.n, &nv);
+        const double extent = sq_dot3(nv.p, face.n);
+        if (extent < depth) {
+            depth = extent;
+            best = face;
         }
-
-        const int new_vi = vcount++;
-        verts[new_vi] = nv;
-
-        /* Remove faces visible from nv and collect CCW horizon silhouette edges */
-        int horizon[SQ_EPA_MAX_FACES * 3][2];
-        int hcount = 0;
-        for (int f = 0; f < fcount; ++f) {
-            if (!faces[f].alive) continue;
-            const double rel[3] = {
-                nv.p[0] - verts[faces[f].idx[0]].p[0],
-                nv.p[1] - verts[faces[f].idx[0]].p[1],
-                nv.p[2] - verts[faces[f].idx[0]].p[2]
-            };
-            if (sq_dot3(faces[f].n, rel) > 1.0e-9) {
-                faces[f].alive = false;
-                for (int e = 0; e < 3; ++e) {
-                    const int u = faces[f].idx[e];
-                    const int v = faces[f].idx[(e + 1) % 3];
-                    bool cancelled = false;
-                    for (int h = 0; h < hcount; ++h) {
-                        if (horizon[h][0] == v && horizon[h][1] == u) {
-                            horizon[h][0] = horizon[hcount - 1][0];
-                            horizon[h][1] = horizon[hcount - 1][1];
-                            hcount--;
-                            cancelled = true;
-                            break;
-                        }
-                    }
-                    if (!cancelled && hcount < SQ_EPA_MAX_FACES * 3) {
-                        horizon[hcount][0] = u;
-                        horizon[hcount][1] = v;
-                        hcount++;
-                    }
-                }
-            }
-        }
-
-        if (hcount == 0) break;
-
-        /* Compact live faces so slots are reused and polytope stays closed */
-        int dst = 0;
-        for (int f = 0; f < fcount; ++f) {
-            if (faces[f].alive) {
-                if (dst != f) faces[dst] = faces[f];
-                dst++;
-            }
-        }
-        fcount = dst;
-        if (fcount + hcount > SQ_EPA_MAX_FACES) {
-            /* Cannot grow without breaking topology: stop cleanly */
-            break;
-        }
-
-        for (int h = 0; h < hcount; ++h) {
-            /* Horizon edges (u -> v) preserve exact CCW outward winding around nv */
-            if (sq_epa_face_from_ccw(verts, horizon[h][0], horizon[h][1], new_vi, &faces[fcount])) {
-                fcount++;
-            }
-        }
+        if (depth - face.dist < SQ_EPA_TOLERANCE || vcount == SQ_EPA_MAX_VERTS) break;
+        verts[vcount] = nv;
+        if (!sq_epa_add_vertex(verts, vcount, nearest, faces, &fcount)) break;
+        vcount++;
     }
+    if (depth == DBL_MAX) return false;
 
-    /* Re-select best live face in case last iteration compacted the array */
-    best_face = -1;
-    double final_min_d = DBL_MAX;
-    for (int f = 0; f < fcount; ++f) {
-        if (faces[f].alive && faces[f].dist < final_min_d) {
-            final_min_d = faces[f].dist;
-            best_face = f;
-        }
-    }
-    if (best_face < 0) return false;
-    const sq_epa_face_t *bf = &faces[best_face];
-
-    /* Project origin onto closest face to recover barycentric witness points */
+    /* Witness points: the origin projected onto the face */
     sq_simplex_t tri;
+    memset(&tri, 0, sizeof(tri));
     tri.count = 3;
-    tri.v[0] = verts[bf->idx[0]];
-    tri.v[1] = verts[bf->idx[1]];
-    tri.v[2] = verts[bf->idx[2]];
-    const double zero[3] = { 0.0, 0.0, 0.0 };
+    for (int k = 0; k < 3; ++k) tri.v[k] = verts[best.idx[k]];
     double cl[3];
     sq_simplex_closest_to_pt(&tri, zero, cl);
-
-    double pa[3] = { 0.0, 0.0, 0.0 };
-    double pb[3] = { 0.0, 0.0, 0.0 };
-    for (int k = 0; k < tri.count; ++k) {
-        for (int c = 0; c < 3; ++c) {
-            pa[c] += tri.bary[k] * tri.v[k].a[c];
-            pb[c] += tri.bary[k] * tri.v[k].b[c];
-        }
+    const double foot[3] = { depth * best.n[0], depth * best.n[1], depth * best.n[2] };
+    if (sq_dist2(cl, foot) > SQ_EPA_TOLERANCE * SQ_EPA_TOLERANCE) {
+        /* It falls beside the triangle, onto another part of the same flat
+         * side of A - B: look for the points that make it up. */
+        sq_gjk_dist_t at_foot;
+        sq_gjk_distance(a, b, sq_support_ws, foot, &tri, &at_foot);
     }
+    sq_simplex_witness(&tri, out_pt_a, out_pt_b);
 
-    *out_depth = bf->dist > 0.0 ? bf->dist : 0.0;
-    /* bf->n is outward on (A - B), so -bf->n pushes A out of B (outward from B). */
-    out_normal[0] = -bf->n[0];
-    out_normal[1] = -bf->n[1];
-    out_normal[2] = -bf->n[2];
-    out_pt_a[0] = pa[0]; out_pt_a[1] = pa[1]; out_pt_a[2] = pa[2];
-    out_pt_b[0] = pb[0]; out_pt_b[1] = pb[1]; out_pt_b[2] = pb[2];
+    *out_depth = depth > 0.0 ? depth : 0.0;
+    /* The normal is outward on A - B; its reverse pushes A out of B. */
+    for (int c = 0; c < 3; ++c) out_normal[c] = -best.n[c];
     return true;
 }
 

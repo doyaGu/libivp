@@ -199,6 +199,119 @@ IVP_TEST(separated_distance_is_exact)
     IVP_ASSERT_EQ(bad_witness, 0);
 }
 
+/* ── Penetration ────────────────────────────────────────────────────────── */
+
+/* How far A must move along unit `u` to leave B */
+static double exit_along(const ivp_query_shape_t *a, const ivp_transform_r_t *ta,
+                         const ivp_query_shape_t *b, const ivp_transform_r_t *tb,
+                         const double u[3])
+{
+    const ivp_vec3r_t n = ivp_vec3r((ivp_real_t)u[0], (ivp_real_t)u[1], (ivp_real_t)u[2]);
+    return -gap_along(a, ta, b, tb, &n);
+}
+
+/* Exact depth of two boxes: the least exit along the 15 separating axes */
+static double box_box_depth(const ivp_query_shape_t *a, const ivp_transform_r_t *ta,
+                            const ivp_query_shape_t *b, const ivp_transform_r_t *tb,
+                            double best_u[3])
+{
+    double best = 1.0e30;
+    for (int i = 0; i < 15; ++i) {
+        double u[3], p[3], q[3], len = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            p[c] = (double)ta->rot.rows[c].k[i < 6 ? i % 3 : (i - 6) / 3];
+            q[c] = (double)tb->rot.rows[c].k[i % 3];
+        }
+        for (int c = 0; c < 3; ++c) {
+            const int c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+            u[c] = i < 3 ? p[c] : i < 6 ? q[c] : p[c1] * q[c2] - p[c2] * q[c1];
+            len += u[c] * u[c];
+        }
+        len = sqrt(len);
+        if (len < 1.0e-3) continue; /* parallel edges: a face axis does it */
+        for (int side = -1; side <= 1; side += 2) {
+            double w[3];
+            for (int c = 0; c < 3; ++c) w[c] = side * u[c] / len;
+            const double d = exit_along(a, ta, b, tb, w);
+            if (d < best) {
+                best = d;
+                memcpy(best_u, w, sizeof(w));
+            }
+        }
+    }
+    return best;
+}
+
+static void quarter_rotation(ivp_transform_r_t *t)
+{
+    const double half = 0.125 * 3.14159265358979323846 * floor(rnd(0.0, 8.0));
+    ivp_quatr_t q = ivp_quatr_identity();
+    const int axis = (int)rnd(0.0, 3.0);
+    const ivp_real_t s = (ivp_real_t)sin(half);
+    if (axis == 0) q.x = s;
+    else if (axis == 1) q.y = s;
+    else q.z = s;
+    q.w = (ivp_real_t)cos(half);
+    ivp_quat_to_mat3(&q, &t->rot);
+}
+
+/* Boxes deep in each other, and moved apart until they only just touch: the
+ * depth is the least of all exits and the witness points are that far apart. */
+IVP_TEST(box_penetration_is_exact_down_to_touching)
+{
+    int hits = 0, bad_depth = 0, bad_witness = 0;
+    s_rng = 5u;
+    for (int i = 0; i < 12000; ++i) {
+        const bool grid = i % 2;
+        ivp_query_shape_t s[2];
+        ivp_transform_r_t t[2];
+        for (int k = 0; k < 2; ++k) {
+            double h[3];
+            for (int c = 0; c < 3; ++c) {
+                h[c] = grid ? rnd_grid(0.1, 1.5) : rnd(0.1, 1.5);
+                t[k].pos.k[c] = (ivp_real_t)(grid ? rnd_grid(-1.2, 1.2) : rnd(-1.2, 1.2));
+            }
+            s[k] = ivp_query_shape_box((ivp_real_t)h[0], (ivp_real_t)h[1], (ivp_real_t)h[2],
+                                       IVP_REAL(0.0));
+            const ivp_vec3r_t pos = t[k].pos;
+            ivp_transform_identity(&t[k]);
+            t[k].pos = pos;
+            if (i % 3 == 1) random_rotation(&t[k]);
+            if (i % 3 == 2) quarter_rotation(&t[k]);
+        }
+        double u[3];
+        double depth = box_box_depth(&s[0], &t[0], &s[1], &t[1], u);
+        if (i % 4 >= 2) {
+            for (int c = 0; c < 3; ++c) {
+                t[0].pos.k[c] += (ivp_real_t)(u[c] * (depth - (i % 4 == 2 ? 1.0e-9 : 1.0e-4)));
+            }
+            depth = box_box_depth(&s[0], &t[0], &s[1], &t[1], u);
+        }
+        ivp_convex_collide_result_t r;
+        if (!ivp_convex_collide(&s[0], &t[0], &s[1], &t[1], &r)) {
+            if (depth > 10.0 * k_eps) bad_depth++;
+            continue;
+        }
+        hits++;
+        const double n[3] = { (double)r.normal_ws.k[0], (double)r.normal_ws.k[1],
+                              (double)r.normal_ws.k[2] };
+        if (fabs((double)r.depth - fmax(depth, 0.0)) > 10.0 * k_eps ||
+            fabs(exit_along(&s[0], &t[0], &s[1], &t[1], n) - (double)r.depth) > 10.0 * k_eps) {
+            bad_depth++;
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (fabs((double)r.point_b_ws.k[c] - (double)r.point_a_ws.k[c] -
+                     n[c] * (double)r.depth) > 100.0 * k_eps) {
+                bad_witness++;
+                break;
+            }
+        }
+    }
+    IVP_ASSERT_TRUE(hits > 6000);
+    IVP_ASSERT_EQ(bad_depth, 0);
+    IVP_ASSERT_EQ(bad_witness, 0);
+}
+
 /* ── Sphere against box: closed-form distance on a coarse grid ──────────── */
 
 static double sphere_box_distance(const double p[3], const double h[3], double r)
@@ -397,6 +510,7 @@ IVP_TEST(rounded_cylinder_rests_on_large_floor)
 int main(void)
 {
     IVP_REGISTER(separated_distance_is_exact);
+    IVP_REGISTER(box_penetration_is_exact_down_to_touching);
     IVP_REGISTER(sphere_box_overlap_and_sweep_match_closed_form);
     IVP_REGISTER(sweeps_stop_at_first_contact);
     IVP_REGISTER(rounded_cylinder_rests_on_large_floor);
