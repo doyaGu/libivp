@@ -1109,8 +1109,8 @@ void ivp_world_destroy(ivp_world_t *world)
 /* ── Simulation & world queries ─────────────────────────────────────────── */
 
 /* The engine has no failure path for most of its allocations: it skips the
- * work they were for and goes on.  A step that hit a full arena therefore
- * finished, but without some contacts or events. */
+ * work they were for and goes on.  A step or a terrain edit that hit a full
+ * arena therefore finished, but without some contacts or events. */
 static ivp_result_t world_step_result(const ivp_world_t *world, size_t failures_before)
 {
     return ivp_world_arena_failures(world->arena) != failures_before
@@ -4218,6 +4218,7 @@ ivp_result_t ivp_world_terrain_set_tile(ivp_world_t *world,
         return IVP_ERR_OUT_OF_MEMORY;
     }
 
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
 
     ivp_dirty_tile_box_t box;
@@ -4262,7 +4263,7 @@ ivp_result_t ivp_world_terrain_set_tile(ivp_world_t *world,
 
     ivp_world_arena_tls_leave(scope);
     if (old_tile) world_maybe_unpin_tile_asset(world, ws, old_tile);
-    return IVP_OK;
+    return world_step_result(world, failures_before);
 }
 
 ivp_result_t ivp_world_terrain_update_region(ivp_world_t *world,
@@ -4378,6 +4379,8 @@ ivp_result_t ivp_world_terrain_update_region(ivp_world_t *world,
 
     const ivp_dirty_region_t region = { &pose, boxes, num_dirty };
 
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
+
     /* Phase B: Atomic surgical invalidation -> batch swap & QBVH refit -> batch seam weld -> selective wake */
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     size_t npatch;
@@ -4426,6 +4429,7 @@ release_tiles:
         for (size_t i = 0; i < num_dirty; ++i) {
             if (old_tiles[i]) world_maybe_unpin_tile_asset(world, ws, old_tiles[i]);
         }
+        rc = world_step_result(world, failures_before);
     }
 free_scratch:
     world_scratch_release(boxes, capacity, sizeof(*boxes), heap_boxes);

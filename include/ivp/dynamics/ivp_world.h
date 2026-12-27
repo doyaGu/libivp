@@ -724,7 +724,10 @@ ivp_body_h_t    ivp_world_terrain_get_body(const ivp_world_t *world,
  * invalidating only contacts/mindists touching the old tile and waking only
  * overlapping bodies. A body whose step under way leads into the new tile stays
  * where the last PSI put it, with its velocity, and collides in the next step.
- * The engine does not push out a body that already overlaps the tile there. */
+ * The engine does not push out a body that already overlaps the tile there.
+ * IVP_ERR_OUT_OF_MEMORY with the new tile in place (ivp_world_terrain_get_tile)
+ * means that the arena ran out during the edit, as for ivp_world_step_psi:
+ * contacts with the tile may be missing. Restore an earlier snapshot. */
 ivp_result_t ivp_world_terrain_set_tile(ivp_world_t *world,
                                         ivp_terrain_h_t terrain,
                                         uint32_t tx,
@@ -744,7 +747,8 @@ ivp_terrain_tile_asset_t *ivp_world_terrain_get_tile(const ivp_world_t *world,
  * Invokes builder_cb(tx, ty, tz, tile_min_os, tile_max_os, user_ctx) for each
  * dirty tile (outside the arena lock), then atomically invalidates dirty local
  * contacts/mindists, swaps all updated tiles, refits the 4-way Tile QBVH, and
- * wakes ONLY bodies (and softbodies) overlapping the modified region. */
+ * wakes ONLY bodies (and softbodies) overlapping the modified region. An arena
+ * that runs out is reported as by ivp_world_terrain_set_tile. */
 ivp_result_t ivp_world_terrain_update_region(ivp_world_t *world,
                                              ivp_terrain_h_t terrain,
                                              const ivp_vec3r_t *dirty_min_ws,
