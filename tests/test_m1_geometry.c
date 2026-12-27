@@ -20,6 +20,7 @@
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_world.h>
 #include <ivp/geometry/ivp_edge_weld.h>
+#include <ivp/geometry/ivp_compact_ledge_geom.h>
 #include <ivp/serialize/ivp_serialize.h>
 #if IVP_ENABLE_SOFTBODY
 #include <ivp/softbody/ivp_softbody.h>
@@ -971,6 +972,127 @@ IVP_TEST(edge_weld_cliff_step_and_concave_classification)
 }
 
 /* ── Test 3: Pairwise GJK/EPA + GJK-RayCast (Shapecast) ─────────────────── */
+
+/* Counts the (ledge, vertex) pairs at `at` and those whose normal `n` is
+ * replaced by the weld table. */
+static int count_welded_at(const ivp_shape_t *shape, const double at[3], const float n[3], int *total)
+{
+    const ivp_compact_ledge_t *ledges[128];
+    const int count = ivp_ledgetree_collect_terminal_ledges(
+        ivp_surface_get_ledgetree_root(ivp_shape_compact_surface(shape)), ledges, 128);
+    int welded = 0;
+    *total = 0;
+    for (int i = 0; i < count; ++i) {
+        const ivp_compact_triangle_t *tris = ivp_ledge_get_first_triangle(ledges[i]);
+        bool seen = false;
+        for (int t = 0; t < ivp_ledge_get_n_triangles(ledges[i]) && !seen; ++t) {
+            for (int e = 0; e < 3 && !seen; ++e) {
+                const ivp_compact_edge_t *edge = &tris[t].edges[e];
+                const ivp_compact_poly_point_t *p = ivp_edge_get_start_point(edge, ledges[i]);
+                double d2 = 0.0;
+                for (int k = 0; k < 3; ++k) d2 += ((double)p->k[k] - at[k]) * ((double)p->k[k] - at[k]);
+                if (d2 > 1.0e-8) continue;
+                float out[3];
+                seen = true;
+                (*total)++;
+                if (ivp_edge_weld_clamp_vertex_normal(ivp_shape_edge_weld(shape), edge, n, out)) welded++;
+            }
+        }
+    }
+    return welded;
+}
+
+/* Seams also end at real corners and rims. Only vertices inside a flat
+ * surface may lose the direction of their contacts. */
+IVP_TEST(edge_weld_keeps_convex_corners)
+{
+    ivp_result_t res = IVP_OK;
+    int total = 0;
+
+    /* A closed cube, two triangles a side */
+    ivp_real_t verts[24];
+    for (int i = 0; i < 8; ++i) {
+        verts[i * 3] = (i & 1) ? IVP_REAL(0.5) : IVP_REAL(-0.5);
+        verts[i * 3 + 1] = (i & 2) ? IVP_REAL(0.5) : IVP_REAL(-0.5);
+        verts[i * 3 + 2] = (i & 4) ? IVP_REAL(0.5) : IVP_REAL(-0.5);
+    }
+    const uint32_t tris[36] = { 0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4,
+                                2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5 };
+    ivp_shape_t *cube = ivp_shape_create_trimesh(verts, 8u, tris, 12u, true, &res);
+    ivp_shape_t *ball = ivp_shape_create_ball(IVP_REAL(0.2), &res);
+    IVP_ASSERT_TRUE(cube != NULL && ball != NULL);
+    for (int c = 0; c < 8; ++c) {
+        const double at[3] = { (c & 1) ? 0.5 : -0.5, (c & 2) ? 0.5 : -0.5, (c & 4) ? 0.5 : -0.5 };
+        const float diag[3] = { (float)(at[0] * 1.1547005), (float)(at[1] * 1.1547005), (float)(at[2] * 1.1547005) };
+        IVP_ASSERT_EQ(count_welded_at(cube, at, diag, &total), 0);
+        IVP_ASSERT_TRUE(total >= 3);
+
+        /* A ball thrown at the corner along the diagonal comes straight back. */
+        ivp_world_config_t wc;
+        ivp_world_config_init(&wc);
+        wc.gravity = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_world_t *world = ivp_world_create(&wc, &res);
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = cube;
+        bd.unmovable = true;
+        (void)ivp_world_create_body(world, &bd, &res);
+        ivp_body_desc_init(&bd);
+        bd.shape = ball;
+        bd.mass = IVP_REAL(1.0);
+        bd.material.elasticity = IVP_REAL(0.8);
+        bd.position = ivp_vec3r((ivp_real_t)(2.0 * at[0]), (ivp_real_t)(2.0 * at[1]), (ivp_real_t)(2.0 * at[2]));
+        const ivp_body_h_t body = ivp_world_create_body(world, &bd, &res);
+        ivp_vec3r_t v = ivp_vec3r((ivp_real_t)(-4.0 * at[0]), (ivp_real_t)(-4.0 * at[1]), (ivp_real_t)(-4.0 * at[2]));
+        IVP_ASSERT_EQ(ivp_world_body_add_velocity(world, body, &v), IVP_OK);
+        for (int i = 0; i < 40; ++i) ivp_world_step_psi(world);
+        ivp_vec3f_t spin;
+        IVP_ASSERT_EQ(ivp_world_body_get_velocity(world, body, &v, &spin), IVP_OK);
+        const double back = (double)v.k[0] * at[0] * 2.0;
+        IVP_ASSERT_TRUE(back > 0.5);
+        IVP_ASSERT_NEAR((double)v.k[1] * at[1] * 2.0, back, 0.1);
+        IVP_ASSERT_NEAR((double)v.k[2] * at[2] * 2.0, back, 0.1);
+        ivp_world_destroy(world);
+    }
+    ivp_shape_release(ball);
+    ivp_shape_release(cube);
+
+    /* An open floor which ends at a wall */
+    ivp_shape_t *floor_mesh = make_flat_trimesh_with_step(true, &res);
+    IVP_ASSERT_TRUE(floor_mesh != NULL);
+    const float slanted[3] = { 0.6f, 0.8f, 0.0f };
+    const double inside[3] = { 0.0, 0.0, 0.0 };
+    IVP_ASSERT_EQ(count_welded_at(floor_mesh, inside, slanted, &total), total);
+    IVP_ASSERT_TRUE(total == 6);
+    const double rim[4][3] = { { 0.0, 0.0, 2.0 }, { -4.0, 0.0, 0.0 }, { -4.0, 0.0, -2.0 }, { -4.0, 0.0, 2.0 } };
+    for (int i = 0; i < 4; ++i) {
+        IVP_ASSERT_EQ(count_welded_at(floor_mesh, rim[i], slanted, &total), 0);
+        IVP_ASSERT_TRUE(total > 0);
+    }
+    ivp_shape_release(floor_mesh);
+
+    /* 2x2 boxes with a taller one behind: the middle of the top is flat, and
+     * so is the seam's end at the wall; the outer ends are corners. */
+    const double centers[5][3] = { { -0.5, -0.5, -0.5 }, { 0.5, -0.5, -0.5 }, { -0.5, -0.5, 0.5 },
+                                   { 0.5, -0.5, 0.5 }, { 1.5, 0.0, 0.0 } };
+    const double halfs[5][3] = { { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 },
+                                 { 0.5, 0.5, 0.5 }, { 0.5, 1.0, 1.0 } };
+    ivp_shape_t *boxes = ivp_shape_create_polygon_rounded(
+        make_shifted_box_soup(centers, halfs, 5), IVP_REAL(0.0), true, true, true, &res);
+    IVP_ASSERT_TRUE(boxes != NULL);
+    IVP_ASSERT_EQ(count_welded_at(boxes, inside, slanted, &total), 4);
+    IVP_ASSERT_EQ(total, 4);
+    const double at_wall[3] = { 1.0, 0.0, 0.0 };
+    const float off_wall[3] = { -0.6f, 0.8f, 0.0f };
+    IVP_ASSERT_EQ(count_welded_at(boxes, at_wall, off_wall, &total), 2);
+    IVP_ASSERT_EQ(total, 2);
+    const double outer[3][3] = { { -1.0, 0.0, 0.0 }, { 0.0, 0.0, 1.0 }, { 0.0, 0.0, -1.0 } };
+    for (int i = 0; i < 3; ++i) {
+        IVP_ASSERT_EQ(count_welded_at(boxes, outer[i], slanted, &total), 0);
+        IVP_ASSERT_EQ(total, 2);
+    }
+    ivp_shape_release(boxes);
+}
 
 IVP_TEST(pairwise_gjk_epa_and_shapecast)
 {
@@ -1957,6 +2079,7 @@ int main(void)
     IVP_REGISTER(analytic_wedged_slot_no_zeno_storm);
     IVP_REGISTER(internal_edge_voronoi_welding);
     IVP_REGISTER(edge_weld_cliff_step_and_concave_classification);
+    IVP_REGISTER(edge_weld_keeps_convex_corners);
     IVP_REGISTER(pairwise_gjk_epa_and_shapecast);
     IVP_REGISTER(world_at_spatial_queries_and_cow);
     IVP_REGISTER(spatial_query_edge_cases_const_and_threads);

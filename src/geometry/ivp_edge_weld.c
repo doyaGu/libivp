@@ -446,6 +446,135 @@ static bool ew_find_twin_exterior(const ew_tri_entry_t *tris,
     return true;
 }
 
+/* The directions which lead from `p` into triangle `t`: the arc of `sweep`
+ * radians which starts at `from` and turns around the normal of `t`.
+ * Returns false when `p` is not on the triangle. */
+static bool ew_tri_sector_at(const ew_tri_entry_t *t, const double p[3],
+                             double from[3], double *sweep)
+{
+    const double tol = 1.0e-3;
+    for (int k = 0; k < 3; ++k) {
+        if (p[k] < t->bmin[k] - tol || p[k] > t->bmax[k] + tol) return false;
+    }
+    if (fabs(ivp_v3d_dot(t->n, p) - t->plane_d) > tol) return false;
+
+    for (int i = 0; i < 3; ++i) {
+        const double *a = t->p[i], *b = t->p[(i + 1) % 3], *c = t->p[(i + 2) % 3];
+        const double rel[3] = { p[0] - a[0], p[1] - a[1], p[2] - a[2] };
+        if (ivp_v3d_dot(rel, rel) > tol * tol) continue;
+        double to_c[3], side[3];
+        for (int k = 0; k < 3; ++k) {
+            from[k] = b[k] - a[k];
+            to_c[k] = c[k] - a[k];
+        }
+        if (!ivp_v3d_norm(from) || !ivp_v3d_norm(to_c)) return false;
+        ivp_v3d_cross(from, to_c, side);
+        *sweep = atan2(sqrt(ivp_v3d_dot(side, side)), ivp_v3d_dot(from, to_c));
+        return true;
+    }
+
+    int on_edge = -1;
+    for (int i = 0; i < 3; ++i) {
+        const double *a = t->p[i], *b = t->p[(i + 1) % 3];
+        double dir[3], inward[3];
+        const double rel[3] = { p[0] - a[0], p[1] - a[1], p[2] - a[2] };
+        for (int k = 0; k < 3; ++k) dir[k] = b[k] - a[k];
+        if (!ivp_v3d_norm(dir)) return false;
+        ivp_v3d_cross(t->n, dir, inward);
+        const double dist = ivp_v3d_dot(rel, inward);
+        if (dist < -tol) return false;
+        if (dist <= tol) {
+            on_edge = i;
+            for (int k = 0; k < 3; ++k) from[k] = dir[k];
+        }
+    }
+    if (on_edge < 0) {
+        for (int k = 0; k < 3; ++k) from[k] = t->u[k];
+        *sweep = 2.0 * (double)IVP_PI;
+    } else {
+        *sweep = (double)IVP_PI;
+    }
+    return true;
+}
+
+/* Is `p`, a point of the plane of `t`, covered by a face of another ledge
+ * which looks the other way? */
+static bool ew_point_is_occluded(const ew_tri_entry_t *tris, uint32_t tri_count,
+                                 const ew_tri_entry_t *t, const double p[3])
+{
+    for (uint32_t i = 0u; i < tri_count; ++i) {
+        const ew_tri_entry_t *o = &tris[i];
+        double from[3], sweep;
+        if (o->ledge_id == t->ledge_id || o->is_two_tri_back) continue;
+        if (ivp_v3d_dot(o->n, t->n) > -0.999) continue;
+        if (ew_tri_sector_at(o, p, from, &sweep)) return true;
+    }
+    return false;
+}
+
+/* May every contact at the surface point `p` use the normal `n`? Only if no
+ * exposed face around the point falls away below the plane, and the faces
+ * in the plane do not end there. Seams also run into real corners and rims,
+ * whose contacts must keep their own direction. */
+static bool ew_vertex_is_flat(const ew_tri_entry_t *tris, uint32_t tri_count,
+                              const double p[3], const double n[3])
+{
+    enum { SAMPLES = 16 };
+    for (uint32_t i = 0u; i < tri_count; ++i) {
+        const ew_tri_entry_t *t = &tris[i];
+        double from[3], turned[3], sweep;
+        if (t->is_two_tri_back || t->is_fully_internal) continue;
+        if (!ew_tri_sector_at(t, p, from, &sweep)) continue;
+        ivp_v3d_cross(t->n, from, turned);
+
+        if (ivp_v3d_dot(t->n, n) < 0.999) {
+            double reach = 0.01;
+            for (int k = 0; k < 3; ++k) {
+                double e[3];
+                for (int c = 0; c < 3; ++c) e[c] = 0.25 * (t->p[(k + 1) % 3][c] - t->p[k][c]);
+                const double len = sqrt(ivp_v3d_dot(e, e));
+                if (len < reach) reach = len;
+            }
+            for (int k = 0; k < SAMPLES; ++k) {
+                const double angle = sweep * ((double)k + 0.5) / (double)(int)SAMPLES;
+                const double ca = cos(angle), sa = sin(angle);
+                double d[3], q[3];
+                for (int c = 0; c < 3; ++c) {
+                    d[c] = ca * from[c] + sa * turned[c];
+                    q[c] = p[c] + reach * d[c];
+                }
+                if (ivp_v3d_dot(d, n) < -0.02 &&
+                    !ew_point_is_occluded(tris, tri_count, t, q)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+
+        /* In the plane: something must continue the surface at both sides */
+        if (sweep > 1.5 * (double)IVP_PI) continue;
+        for (int side = 0; side < 2; ++side) {
+            const double angle = side ? sweep : 0.0;
+            double d[3];
+            for (int c = 0; c < 3; ++c) d[c] = cos(angle) * from[c] + sin(angle) * turned[c];
+            bool continued = false;
+            for (uint32_t j = 0u; j < tri_count && !continued; ++j) {
+                const ew_tri_entry_t *o = &tris[j];
+                double ofrom[3], oturned[3], osweep;
+                if (j == i || o->is_two_tri_back || o->is_fully_internal) continue;
+                if (!ew_tri_sector_at(o, p, ofrom, &osweep)) continue;
+                if (fabs(ivp_v3d_dot(d, o->n)) > 0.05) continue;
+                ivp_v3d_cross(o->n, ofrom, oturned);
+                double at = atan2(ivp_v3d_dot(d, oturned), ivp_v3d_dot(d, ofrom));
+                if (at < -0.02) at += 2.0 * (double)IVP_PI;
+                continued = at <= osweep + 0.02;
+            }
+            if (!continued) return false;
+        }
+    }
+    return true;
+}
+
 static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
                                       const ivp_compact_surface_t *const *neighbors,
                                       uint32_t neighbor_count,
@@ -773,8 +902,9 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
         rec->n_b[1] = ivp_v3d_canon_f((float)nb_n[1]);
         rec->n_b[2] = ivp_v3d_canon_f((float)nb_n[2]);
 
-        /* For coplanar seams, also register both edge endpoints as welded vertices
-         * so IVP_ST_POINT contacts on multi-tile corners get the clean floor normal. */
+        /* For coplanar seams, also register the edge endpoints inside the flat
+         * surface as welded vertices so IVP_ST_POINT contacts on multi-tile
+         * corners get the clean floor normal. */
         if ((flags & IVP_WELD_FLAG_COPLANAR) != 0u) {
             const uint32_t ledge_off = (uint32_t)((const char *)ta->ledge - surf_base);
             const ivp_compact_edge_t *ce = &ta->tri->edges[ea->local_edge];
@@ -783,6 +913,7 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
                 (uint16_t)ivp_edge_get_start_point_index(ivp_edge_get_next(ce))
             };
             for (int k = 0; k < 2; ++k) {
+                if (!ew_vertex_is_flat(tris, tri_count, k ? ea->b : ea->a, own_n)) continue;
                 ivp_welded_vertex_record_t *vr = &out_verts[n_out_verts++];
                 vr->ledge_offset = ledge_off;
                 vr->point_index = pids[k];
