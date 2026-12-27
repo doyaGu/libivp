@@ -1033,98 +1033,139 @@ bool ivp_qbvh_write_le(const ivp_qbvh_t *qbvh, uint8_t *out, size_t cap)
     return !w.failed && w.pos == need;
 }
 
-static bool qbvh_valid_lt_off(int32_t off, size_t surface_bytes)
+/* ── Structural validation of untrusted trees ───────────────────────────── */
+
+typedef struct qbvh_check {
+    ivp_qbvh_t *qbvh;
+    uint8_t    *seen;            /* [node_count] */
+    uint32_t    nodes_seen;
+    uint32_t    subtrees_seen;
+    uint32_t    max_stack;
+    bool        out_of_range;    /* a node only the fallback can query */
+} qbvh_check_t;
+
+static bool qbvh_lane_encloses(const ivp_qbvh_node_t *q, int k,
+                               const ivp_compact_ledgetree_node_t *c)
 {
-    if (off < (int32_t)sizeof(ivp_compact_surface_t)) return false;
-    return ivp_span_in_bounds((size_t)off, sizeof(ivp_compact_ledgetree_node_t), surface_bytes);
+    ivp_qbvh_node_t want;
+    fill_lane_bounds(&want, (uint8_t)k, c);
+    return q->min_x[k] <= want.min_x[k] && q->max_x[k] >= want.max_x[k] &&
+           q->min_y[k] <= want.min_y[k] && q->max_y[k] >= want.max_y[k] &&
+           q->min_z[k] <= want.min_z[k] && q->max_z[k] >= want.max_z[k];
 }
 
-/* Linear-time DFS cycle & worst-case traversal stack depth validator so
- * untrusted QBVH trees can never loop or overflow qbvh_traverse_from's stack. */
-static bool qbvh_validate_dag_and_stack(const ivp_qbvh_node_t *nodes,
-                                        uint32_t node_count,
-                                        int32_t start_idx,
-                                        uint8_t *visit_state,
-                                        uint16_t *stack_need)
+static bool qbvh_check_children(qbvh_check_t *chk, int32_t qidx,
+                                const ivp_compact_ledgetree_node_t *parent,
+                                int32_t self_off, uint32_t depth);
+
+static bool qbvh_check_subtree(qbvh_check_t *chk,
+                               const ivp_compact_ledgetree_node_t *node)
 {
-    if (start_idx < 0 || (uint32_t)start_idx >= node_count) return false;
+    const int32_t sub = qbvh_find_subtree(
+        chk->qbvh, qbvh_node_offset(chk->qbvh->surface, node));
+    if (sub < 0) return false;
+    chk->subtrees_seen++;
+    return qbvh_check_children(chk, sub, node, 0, 0u);
+}
 
-    typedef struct dfs_frame {
-        uint32_t idx;
-        int      lane;
-        uint32_t pushed_above;
-        uint16_t worst;
-        bool     inited;
-    } dfs_frame_t;
+/* Walk the ledge tree below `parent` and the QBVH node that stands for it
+ * together, as builder_build_children made them.  Every offset is compared
+ * with a node the surface check has already visited, never followed on its
+ * own, and no QBVH node may be reached twice.  So the tree has no cycles or
+ * shared children, and the walk ends with the ledge tree. */
+static bool qbvh_check_children(qbvh_check_t *chk, int32_t qidx,
+                                const ivp_compact_ledgetree_node_t *parent,
+                                int32_t self_off, uint32_t depth)
+{
+    const ivp_compact_surface_t *surface = chk->qbvh->surface;
+    if (qidx < 0 || (uint32_t)qidx >= chk->qbvh->node_count || chk->seen[qidx]) return false;
+    chk->seen[qidx] = 1u;
+    chk->nodes_seen++;
+    const uint32_t stack_needed = depth * 3u + 4u;
+    if (stack_needed > chk->max_stack) chk->max_stack = stack_needed;
 
-    dfs_frame_t stk[QBVH_STACK_CAP + 2u];
-    uint32_t sp = 0u;
+    ivp_qbvh_node_t *q = &chk->qbvh->nodes[qidx];
+    if (q->self_off != 0 && q->self_off != self_off) return false;
 
-    if (visit_state[start_idx] == 2u) return stack_need[start_idx] <= QBVH_STACK_CAP;
-
-    visit_state[start_idx] = 1u;
-    stk[sp++] = (dfs_frame_t){ (uint32_t)start_idx, 0, 0u, 1u, false };
-
-    while (sp > 0u) {
-        dfs_frame_t *fr = &stk[sp - 1u];
-        const ivp_qbvh_node_t *n = &nodes[fr->idx];
-
-        if ((n->lane_meta[0] & QBVH_FLAG_ALL_LEAVES) != 0u) {
-            visit_state[fr->idx] = 2u;
-            stack_need[fr->idx] = 1u;
-            sp--;
-            continue;
-        }
-
-        /* Count total non-empty lanes on first entry to compute worst-case siblings
-         * pushed alongside each child in qbvh_traverse_from (pushed k=3..0). */
-        if (!fr->inited) {
-            fr->inited = true;
-            uint32_t valid_cnt = 0u;
-            for (int k = 0; k < 4; ++k) {
-                if (n->child[k] != QBVH_CHILD_EMPTY) valid_cnt++;
+    const ivp_compact_ledgetree_node_t *lanes[4];
+    int count = 0;
+    bool has_mid = false, all_leaves = true;
+    for (int side = 0; side < 2; ++side) {
+        const ivp_compact_ledgetree_node_t *son =
+            side == 0 ? ivp_ledgetree_left_son(parent) : ivp_ledgetree_right_son(parent);
+        const int first = count;
+        if (q->mid_off[side] == 0) {
+            lanes[count++] = son;
+        } else {
+            if (qbvh_is_leaf(son) || q->mid_off[side] != qbvh_node_offset(surface, son)) {
+                return false;
             }
-            fr->pushed_above = valid_cnt;
-            fr->worst = (uint16_t)(valid_cnt > 0u ? valid_cnt : 1u);
+            lanes[count++] = ivp_ledgetree_left_son(son);
+            lanes[count++] = ivp_ledgetree_right_son(son);
         }
-
-        bool descended = false;
-        while (fr->lane < 4) {
-            const int k = fr->lane++;
-            const int32_t c = n->child[k];
-            if (c == QBVH_CHILD_EMPTY) continue;
-            if (fr->pushed_above > 0u) fr->pushed_above--;
-            const uint32_t siblings_below = fr->pushed_above;
-
-            if (c < 0) {
-                const uint32_t need = siblings_below + 1u;
-                if (need > QBVH_STACK_CAP) return false;
-                if (need > fr->worst) fr->worst = (uint16_t)need;
-                continue;
-            }
-            const uint32_t ci = (uint32_t)c;
-            if (visit_state[ci] == 1u) return false; /* cycle! */
-            if (visit_state[ci] == 0u) {
-                if (sp >= QBVH_STACK_CAP) return false; /* depth overflow! */
-                visit_state[ci] = 1u;
-                /* Re-evaluate lane k after child finishes */
-                fr->lane = k;
-                fr->pushed_above = siblings_below + 1u;
-                stk[sp++] = (dfs_frame_t){ ci, 0, 0u, 1u, false };
-                descended = true;
-                break;
-            }
-            const uint32_t need = siblings_below + (uint32_t)stack_need[ci];
-            if (need > QBVH_STACK_CAP) return false;
-            if (need > fr->worst) fr->worst = (uint16_t)need;
-        }
-        if (!descended) {
-            visit_state[fr->idx] = 2u;
-            stack_need[fr->idx] = fr->worst;
-            sp--;
+        for (int k = first; k < count; ++k) {
+            const uint8_t mid = q->lane_meta[k] & QBVH_MID_MASK;
+            if (mid == QBVH_MID_NONE) continue;
+            if (mid != side || q->mid_off[side] == 0) return false;
+            has_mid = true;
         }
     }
-    return stack_need[start_idx] <= QBVH_STACK_CAP;
+    for (int k = 0; k < count; ++k) {
+        const ivp_compact_ledgetree_node_t *c = lanes[k];
+        const int32_t coff = qbvh_node_offset(surface, c);
+        if (!node_within_fast_range(c)) chk->out_of_range = true;
+        if (!qbvh_lane_encloses(q, k, c)) return false;
+        if (!qbvh_is_leaf(c)) {
+            all_leaves = false;
+            if (!qbvh_check_children(chk, q->child[k], c, coff, depth + 1u)) return false;
+        } else {
+            if (q->child[k] != -coff) return false;
+            if (!ivp_ledgetree_is_terminal(c) && !qbvh_check_subtree(chk, c)) return false;
+        }
+    }
+    /* The traversal never looks at an unused lane: its bounds must miss. */
+    ivp_qbvh_node_t empty;
+    init_empty_qnode(&empty);
+    for (int k = count; k < 4; ++k) {
+        if (q->child[k] != QBVH_CHILD_EMPTY || (q->lane_meta[k] & QBVH_MID_MASK) != QBVH_MID_NONE ||
+            q->min_x[k] != empty.min_x[k] || q->max_x[k] != empty.max_x[k] ||
+            q->min_y[k] != empty.min_y[k] || q->max_y[k] != empty.max_y[k] ||
+            q->min_z[k] != empty.min_z[k] || q->max_z[k] != empty.max_z[k]) {
+            return false;
+        }
+    }
+    const uint8_t flags = q->lane_meta[0];
+    return ((flags & QBVH_FLAG_ALL_LEAVES) != 0u) == all_leaves &&
+           ((flags & QBVH_FLAG_HAS_MID) != 0u) == has_mid;
+}
+
+/* Whether the decoded tree is one that ivp_qbvh_build could have made for
+ * its surface, which must have passed ivp_compact_surface_check. */
+static bool qbvh_check_structure(ivp_qbvh_t *qbvh, const ivp_allocator_t *alloc)
+{
+    const ivp_compact_ledgetree_node_t *root = ivp_surface_get_ledgetree_root(qbvh->surface);
+    qbvh_check_t chk;
+    memset(&chk, 0, sizeof(chk));
+    chk.qbvh = qbvh;
+    chk.out_of_range = !node_within_fast_range(root);
+    if (qbvh->node_count > 0u) {
+        chk.seen = (uint8_t *)ivp_alloc(alloc, qbvh->node_count);
+        if (!chk.seen) return false;
+        memset(chk.seen, 0, qbvh->node_count);
+    }
+    bool ok;
+    if (!qbvh_is_leaf(root)) {
+        ok = qbvh_check_children(&chk, qbvh->root_index, root, 0, 0u);
+    } else {
+        ok = qbvh->root_index == -1 &&
+             (ivp_ledgetree_is_terminal(root) || qbvh_check_subtree(&chk, root));
+    }
+    ok = ok && chk.nodes_seen == qbvh->node_count &&
+         chk.subtrees_seen == qbvh->subtree_count &&
+         chk.max_stack == qbvh->max_stack &&
+         (qbvh->use_fallback || !chk.out_of_range);
+    if (chk.seen) ivp_free(alloc, chk.seen, qbvh->node_count);
+    return ok;
 }
 
 ivp_qbvh_t *ivp_qbvh_read_le(const ivp_compact_surface_t *surface,
@@ -1133,10 +1174,6 @@ ivp_qbvh_t *ivp_qbvh_read_le(const ivp_compact_surface_t *surface,
                              const ivp_allocator_t *allocator)
 {
     if (!surface || !in || size < 20u) return NULL;
-    const int surf_bytes_i = ivp_surface_get_byte_size(surface);
-    if (surf_bytes_i < (int)sizeof(ivp_compact_surface_t)) return NULL;
-    const size_t surf_bytes = (size_t)surf_bytes_i;
-
     ivp_le_reader_t r = { in, size, 0u, false };
     const uint32_t node_count = ivp_le_read_u32(&r);
     const uint32_t subtree_count = ivp_le_read_u32(&r);
@@ -1145,10 +1182,7 @@ ivp_qbvh_t *ivp_qbvh_read_le(const ivp_compact_surface_t *surface,
     const uint32_t use_fallback_u = ivp_le_read_u32(&r);
 
     if (r.failed || use_fallback_u > 1u || node_count > (1u << 22) ||
-        subtree_count > (1u << 22) || max_stack > QBVH_STACK_CAP) {
-        return NULL;
-    }
-    if (root_index != -1 && (root_index < 0 || (uint32_t)root_index >= node_count)) {
+        subtree_count > (1u << 22)) {
         return NULL;
     }
     size_t nodes_stream = 0u, subtrees_stream = 0u, expected = 0u;
@@ -1184,56 +1218,14 @@ ivp_qbvh_t *ivp_qbvh_read_le(const ivp_compact_surface_t *surface,
             ivp_le_read_bytes(&r, n->lane_meta, 4u);
 
             bool ok = !r.failed;
-            if (n->self_off != 0 && !qbvh_valid_lt_off(n->self_off, surf_bytes)) ok = false;
-            if ((n->mid_off[0] != 0 && !qbvh_valid_lt_off(n->mid_off[0], surf_bytes)) ||
-                (n->mid_off[1] != 0 && !qbvh_valid_lt_off(n->mid_off[1], surf_bytes))) {
-                ok = false;
-            }
-            const uint8_t flags = n->lane_meta[0];
             const unsigned known_flags =
                 QBVH_MID_MASK | QBVH_FLAG_HAS_MID | QBVH_FLAG_ALL_LEAVES;
-            if ((flags & ~known_flags) != 0u) {
-                ok = false;
-            }
-            const bool has_mid = (flags & QBVH_FLAG_HAS_MID) != 0u;
-            const bool all_leaves = (flags & QBVH_FLAG_ALL_LEAVES) != 0u;
-
             for (int k = 0; ok && k < 4; ++k) {
-                if (k > 0 && (n->lane_meta[k] & ~(unsigned)QBVH_MID_MASK) != 0u) {
-                    ok = false;
-                    break;
-                }
-                if (!isfinite(n->min_x[k]) || !isfinite(n->max_x[k]) ||
+                if ((n->lane_meta[k] & ~(k == 0 ? known_flags : (unsigned)QBVH_MID_MASK)) != 0u ||
+                    !isfinite(n->min_x[k]) || !isfinite(n->max_x[k]) ||
                     !isfinite(n->min_y[k]) || !isfinite(n->max_y[k]) ||
                     !isfinite(n->min_z[k]) || !isfinite(n->max_z[k])) {
                     ok = false;
-                    break;
-                }
-                const uint8_t mid_id = n->lane_meta[k] & QBVH_MID_MASK;
-                if (mid_id == 2u) { /* only 0, 1, or QBVH_MID_NONE(3) are valid */
-                    ok = false;
-                    break;
-                }
-                const int32_t c = n->child[k];
-                if (c == QBVH_CHILD_EMPTY) continue;
-                if (n->min_x[k] > n->max_x[k] || n->min_y[k] > n->max_y[k] || n->min_z[k] > n->max_z[k]) {
-                    ok = false;
-                    break;
-                }
-                if (has_mid && mid_id < 2u && n->mid_off[mid_id] == 0) {
-                    ok = false;
-                    break;
-                }
-                if (c >= 0) {
-                    if (all_leaves || (uint32_t)c >= node_count) {
-                        ok = false;
-                        break;
-                    }
-                } else {
-                    if (c == INT32_MIN || !qbvh_valid_lt_off(-c, surf_bytes)) {
-                        ok = false;
-                        break;
-                    }
                 }
             }
             if (!ok) {
@@ -1259,44 +1251,11 @@ ivp_qbvh_t *ivp_qbvh_read_le(const ivp_compact_surface_t *surface,
             subtrees[i].ledgetree_off = ivp_le_read_i32(&r);
             subtrees[i].qbvh_index = ivp_le_read_i32(&r);
             if (r.failed ||
-                !qbvh_valid_lt_off(subtrees[i].ledgetree_off, surf_bytes) ||
-                subtrees[i].qbvh_index < 0 ||
-                (uint32_t)subtrees[i].qbvh_index >= node_count ||
-                (i > 0u && subtrees[i].ledgetree_off < subtrees[i - 1u].ledgetree_off)) {
+                (i > 0u && subtrees[i].ledgetree_off <= subtrees[i - 1u].ledgetree_off)) {
                 ivp_free(alloc, subtrees, subtrees_bytes);
                 if (nodes) ivp_free_aligned(alloc, nodes);
                 return NULL;
             }
-        }
-    }
-
-    /* Verify graph acyclicity and bounded traversal stack depth for root & all subtrees */
-    if (node_count > 0u && (root_index >= 0 || subtree_count > 0u)) {
-        uint8_t *vstate = (uint8_t *)ivp_alloc(alloc, (size_t)node_count * sizeof(uint8_t));
-        uint16_t *sneed = (uint16_t *)ivp_alloc(alloc, (size_t)node_count * sizeof(uint16_t));
-        if (!vstate || !sneed) {
-            if (vstate) ivp_free(alloc, vstate, (size_t)node_count * sizeof(uint8_t));
-            if (sneed) ivp_free(alloc, sneed, (size_t)node_count * sizeof(uint16_t));
-            if (subtrees) ivp_free(alloc, subtrees, subtrees_bytes);
-            if (nodes) ivp_free_aligned(alloc, nodes);
-            return NULL;
-        }
-        memset(vstate, 0, (size_t)node_count * sizeof(uint8_t));
-        memset(sneed, 0, (size_t)node_count * sizeof(uint16_t));
-        bool topo_ok = true;
-        if (root_index >= 0) {
-            topo_ok = qbvh_validate_dag_and_stack(nodes, node_count, root_index, vstate, sneed);
-        }
-        for (uint32_t i = 0u; topo_ok && i < subtree_count; ++i) {
-            topo_ok = qbvh_validate_dag_and_stack(
-                nodes, node_count, subtrees[i].qbvh_index, vstate, sneed);
-        }
-        ivp_free(alloc, vstate, (size_t)node_count * sizeof(uint8_t));
-        ivp_free(alloc, sneed, (size_t)node_count * sizeof(uint16_t));
-        if (!topo_ok) {
-            if (subtrees) ivp_free(alloc, subtrees, subtrees_bytes);
-            if (nodes) ivp_free_aligned(alloc, nodes);
-            return NULL;
         }
     }
 
@@ -1316,5 +1275,9 @@ ivp_qbvh_t *ivp_qbvh_read_le(const ivp_compact_surface_t *surface,
     qbvh->use_fallback = (use_fallback_u != 0u);
     qbvh->nodes_bytes = nodes_bytes;
     qbvh->subtrees_bytes = subtrees_bytes;
+    if (!qbvh_check_structure(qbvh, alloc)) {
+        ivp_qbvh_destroy(qbvh, alloc);
+        return NULL;
+    }
     return qbvh;
 }

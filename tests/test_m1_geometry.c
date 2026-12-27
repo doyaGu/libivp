@@ -1791,14 +1791,14 @@ IVP_TEST(ivpasset_serialization_parity_and_corruption)
     const size_t qnode0 = qbvh_off + 20u;
     /* Invalid lane_meta mid_id == 2 */
     memcpy(corrupt, tm_blob, tm_blob_sz);
-    corrupt[qnode0 + 112u] = 0x02u;
+    corrupt[qnode0 + 124u] = 0x02u;
     forge_asset_crc(corrupt, tm_blob_sz);
     IVP_ASSERT_TRUE(ivp_asset_deserialize_shape(corrupt, tm_blob_sz, &res) == NULL);
     IVP_ASSERT_EQ(res, IVP_ERR_INVALID_ARG);
 
     /* QBVH ALL_LEAVES flag with non-negative child (root has internal children) */
     memcpy(corrupt, tm_blob, tm_blob_sz);
-    corrupt[qnode0 + 116u] = 0x80u;
+    corrupt[qnode0 + 124u] |= 0x80u;
     store_le_u32(corrupt + qnode0 + 96u, 0u); /* child[0] = 0 (also cyclic!) */
     forge_asset_crc(corrupt, tm_blob_sz);
     IVP_ASSERT_TRUE(ivp_asset_deserialize_shape(corrupt, tm_blob_sz, &res) == NULL);
@@ -1806,7 +1806,7 @@ IVP_TEST(ivpasset_serialization_parity_and_corruption)
 
     /* QBVH cycle without ALL_LEAVES flag (root child[0] -> root 0) */
     memcpy(corrupt, tm_blob, tm_blob_sz);
-    corrupt[qnode0 + 116u] = 0x00u;
+    corrupt[qnode0 + 124u] &= 0x7Fu;
     store_le_u32(corrupt + qnode0 + 96u, 0u);
     forge_asset_crc(corrupt, tm_blob_sz);
     IVP_ASSERT_TRUE(ivp_asset_deserialize_shape(corrupt, tm_blob_sz, &res) == NULL);
@@ -1957,6 +1957,182 @@ IVP_TEST(ivpasset_serialization_parity_and_corruption)
     ivp_shape_release(ball_a);
 }
 
+static bool asset_is_rejected(uint8_t *blob, size_t size)
+{
+    ivp_result_t rc = IVP_OK;
+    forge_asset_crc(blob, size);
+    ivp_shape_t *shape = ivp_asset_deserialize_shape(blob, size, &rc);
+    const bool rejected = shape == NULL && rc == IVP_ERR_INVALID_ARG;
+    ivp_shape_release(shape);
+    return rejected;
+}
+
+static uint8_t *asset_blob(const ivp_shape_t *shape, size_t *size)
+{
+    if (ivp_asset_serialize_shape(shape, NULL, 0u, size) != IVP_OK) return NULL;
+    uint8_t *blob = (uint8_t *)malloc(*size);
+    if (blob && ivp_asset_serialize_shape(shape, blob, *size, size) != IVP_OK) {
+        free(blob);
+        return NULL;
+    }
+    return blob;
+}
+
+/* Blobs with a valid checksum whose parts do not fit together.  Each of
+ * these used to load, and then corrupted memory, hung or lost collisions. */
+IVP_TEST(ivpasset_rejects_inconsistent_structure)
+{
+    ivp_result_t rc = IVP_OK;
+    const double centers[4][3] = {
+        { -1.5, 0.0, 0.0 }, { -0.5, 0.0, 0.0 }, { 0.5, 0.0, 0.0 }, { 1.5, 0.0, 0.0 } };
+    const double halfs[4][3] = {
+        { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 }, { 0.5, 0.5, 0.5 } };
+    ivp_shape_t *shape = ivp_shape_create_polygon(
+        make_shifted_box_soup(centers, halfs, 4), true, &rc);
+    IVP_ASSERT_TRUE(shape != NULL);
+    size_t size = 0u;
+    uint8_t *blob = asset_blob(shape, &size);
+    uint8_t *bad = (uint8_t *)malloc(size + 24u * 128u);
+    IVP_ASSERT_TRUE(blob != NULL && bad != NULL);
+    memcpy(bad, blob, size);
+    IVP_ASSERT_TRUE(!asset_is_rejected(bad, size));
+
+    const size_t surf = IVP_ASSET_HEADER_SIZE + 44u;
+    const uint32_t surf_size = load_le_u32(blob + surf - 4u);
+    const uint32_t root = load_le_u32(blob + surf + 32u);
+    const size_t qbvh = surf + surf_size + 4u;
+    const size_t node = qbvh + 20u;
+
+    /* A leaf offset inside the surface that is no ledge tree node */
+    static const uint32_t k_offsets[3] = { 48u, 64u, 100u };
+    for (int i = 0; i < 3; ++i) {
+        for (uint32_t lane = 0u; lane < 4u; ++lane) {
+            memcpy(bad, blob, size);
+            store_le_u32(bad + node + 96u + 4u * lane, 0u - k_offsets[i]);
+            IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+        }
+    }
+    /* A real ledge tree node, but not the one this lane stands for */
+    memcpy(bad, blob, size);
+    store_le_u32(bad + node + 96u, 0u - root);
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+
+    /* An unused lane that a query can hit, and a lane narrower than its ledge */
+    memcpy(bad, blob, size);
+    store_le_u32(bad + node + 96u + 12u, 0x80000000u);
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+    memcpy(bad, blob, size);
+    store_le_u32(bad + node + 16u, 0xC9742400u); /* max_x[0] = -1e6 */
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+
+    /* 24 nodes whose lanes all lead to the next: 4^24 paths */
+    const uint32_t old_qbvh_size = load_le_u32(blob + qbvh - 4u);
+    const uint32_t chain = 24u;
+    IVP_ASSERT_EQ(qbvh + old_qbvh_size, size);
+    memcpy(bad, blob, qbvh + 20u);
+    store_le_u32(bad + qbvh - 4u, 20u + chain * 128u);
+    store_le_u32(bad + qbvh, chain);
+    store_le_u32(bad + qbvh + 12u, 255u);
+    for (uint32_t i = 0u; i < chain; ++i) {
+        uint8_t *n = bad + node + i * 128u;
+        memset(n, 0, 128u);
+        for (uint32_t axis = 0u; axis < 3u; ++axis) {
+            for (uint32_t lane = 0u; lane < 4u; ++lane) {
+                store_le_u32(n + 32u * axis + 4u * lane, 0xC9742400u);
+                store_le_u32(n + 32u * axis + 16u + 4u * lane, 0x49742400u);
+            }
+        }
+        for (uint32_t lane = 0u; lane < 4u; ++lane) {
+            store_le_u32(n + 96u + 4u * lane, i + 1u < chain ? i + 1u : 0u - root);
+        }
+        memset(n + 124u, 3, 4u);
+        if (i + 1u == chain) n[124] |= 0x80u;
+    }
+    const size_t chain_size = node + chain * 128u;
+    store_le_u32(bad + 20u, (uint32_t)(chain_size - IVP_ASSET_HEADER_SIZE));
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, chain_size));
+
+    /* Triangle headers: opposite triangle and own index out of place */
+    uint32_t leaf = root;
+    while (load_le_u32(blob + surf + leaf) != 0u) leaf += 28u; /* left sons */
+    const uint32_t ledge = leaf + load_le_u32(blob + surf + leaf + 4u); /* signed offset */
+    const size_t tri = surf + ledge + 16u;
+    memcpy(bad, blob, size);
+    store_le_u32(bad + tri, (load_le_u32(bad + tri) & 0xFF000FFFu) | (4095u << 12));
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+    memcpy(bad, blob, size);
+    store_le_u32(bad + tri + 16u * 11u, load_le_u32(bad + tri + 16u * 11u) ^ 1u);
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+    free(bad);
+    free(blob);
+    ivp_shape_release(shape);
+
+    /* Analytic radii that the constructors would not produce */
+    static const double k_bad_values[4][2] = {
+        /* offset of the field, value */
+        { 32.0, 3.0 },    /* cylinder: rounding larger than the radius */
+        { 32.0, 0.0 },    /* capsule: rounding is its radius */
+        { 24.0, 50.0 },   /* capsule: half height of another surface */
+        { 24.0, 50.0 },   /* cylinder: likewise */
+    };
+    for (int i = 0; i < 4; ++i) {
+        const bool capsule = i == 1 || i == 2;
+        ivp_shape_t *round = capsule
+            ? ivp_shape_create_capsule(IVP_REAL(0.3), IVP_REAL(0.4), &rc)
+            : ivp_shape_create_cylinder(IVP_REAL(0.4), IVP_REAL(0.4), IVP_REAL(0.05), &rc);
+        IVP_ASSERT_TRUE(round != NULL);
+        uint8_t *b = asset_blob(round, &size);
+        IVP_ASSERT_TRUE(b != NULL);
+        IVP_ASSERT_TRUE(!asset_is_rejected(b, size));
+        uint64_t bits = 0u;
+        memcpy(&bits, &k_bad_values[i][1], sizeof(bits));
+        const size_t at = IVP_ASSET_HEADER_SIZE + (size_t)k_bad_values[i][0];
+        store_le_u32(b + at, (uint32_t)bits);
+        store_le_u32(b + at + 4u, (uint32_t)(bits >> 32));
+        IVP_ASSERT_TRUE(asset_is_rejected(b, size));
+        free(b);
+        ivp_shape_release(round);
+    }
+    /* The smallest capsules have a core larger than themselves. */
+    ivp_shape_t *tiny = ivp_shape_create_capsule(IVP_REAL(0.0005), IVP_REAL(0.0), &rc);
+    uint8_t *tiny_blob = asset_blob(tiny, &size);
+    IVP_ASSERT_TRUE(tiny_blob != NULL && !asset_is_rejected(tiny_blob, size));
+    free(tiny_blob);
+    ivp_shape_release(tiny);
+
+#if IVP_ENABLE_SOFTBODY
+    /* More surface triangles than a body of these tetrahedra has room for */
+    const uint8_t occupied = 1u;
+    ivp_soft_mesh_t *mesh = ivp_soft_mesh_create_from_voxel_grid(
+        &occupied, 1, 1, 1, IVP_REAL(0.5), false, &rc);
+    IVP_ASSERT_TRUE(mesh != NULL);
+    IVP_ASSERT_EQ(ivp_asset_serialize_soft_mesh(mesh, NULL, 0u, &size), IVP_OK);
+    uint8_t *soft = (uint8_t *)malloc(size);
+    IVP_ASSERT_TRUE(soft != NULL);
+    IVP_ASSERT_EQ(ivp_asset_serialize_soft_mesh(mesh, soft, size, &size), IVP_OK);
+    const uint8_t *payload = soft + IVP_ASSET_HEADER_SIZE;
+    const uint32_t tets = load_le_u32(payload + 16u), tris = load_le_u32(payload + 20u);
+    size_t faces = IVP_ASSET_HEADER_SIZE + 44u + (size_t)load_le_u32(payload + 8u) * 29u +
+                   (size_t)tets * 72u;
+    faces += 8u + 4u * ((size_t)tets + load_le_u32(soft + faces + 4u) + 1u);
+    const uint32_t many = tets * 4u + 1u;
+    const size_t tail = size - faces - (size_t)tris * 16u;
+    const size_t grown = faces + (size_t)many * 16u + tail;
+    uint8_t *big = (uint8_t *)calloc(1u, grown);
+    IVP_ASSERT_TRUE(big != NULL);
+    memcpy(big, soft, faces);
+    memcpy(big + faces + (size_t)many * 16u, soft + faces + (size_t)tris * 16u, tail);
+    store_le_u32(big + 20u, (uint32_t)(grown - IVP_ASSET_HEADER_SIZE));
+    store_le_u32(big + IVP_ASSET_HEADER_SIZE + 20u, many);
+    forge_asset_crc(big, grown);
+    IVP_ASSERT_TRUE(ivp_asset_deserialize_soft_mesh(big, grown, &rc) == NULL);
+    IVP_ASSERT_EQ(rc, IVP_ERR_INVALID_ARG);
+    free(big);
+    free(soft);
+    ivp_soft_mesh_release(mesh);
+#endif
+}
+
 IVP_TEST(analytic_core_intrusion_follows_signed_distance)
 {
     /* Probe both sides of the unrounded cylinder, including a penetration
@@ -2075,6 +2251,7 @@ IVP_TEST(analytic_wedged_slot_no_zeno_storm)
 int main(void)
 {
     IVP_REGISTER(analytic_capsule_cylinder_and_rounding);
+    IVP_REGISTER(ivpasset_rejects_inconsistent_structure);
     IVP_REGISTER(analytic_core_intrusion_follows_signed_distance);
     IVP_REGISTER(analytic_wedged_slot_no_zeno_storm);
     IVP_REGISTER(internal_edge_voronoi_welding);

@@ -334,9 +334,13 @@ static bool cs_validate_raw_le_before_swap(const uint8_t *raw, size_t surf_bytes
     return cs_validate_raw_le_node(raw, surf_bytes, (size_t)root_off, 0, &nodes_left);
 }
 
+/* The queries walk ledge trees with stacks of 64 (ivp_controller_raycast.c)
+ * and 128 entries and skip what does not fit. */
+#define CS_ASSET_MAX_TREE_DEPTH 63
+
 static bool cs_check_node_extras(const ivp_compact_ledgetree_node_t *n, int depth)
 {
-    if (depth > 256) return false;
+    if (depth > CS_ASSET_MAX_TREE_DEPTH) return false;
     for (int i = 0; i < 3; ++i) {
         if (!ivp_is_finite_double((double)n->center[i])) return false;
     }

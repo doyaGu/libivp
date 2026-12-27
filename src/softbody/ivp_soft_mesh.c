@@ -1566,7 +1566,8 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
                                    SOFT_OPT_TRI_REST_EDGE_LEN |
                                    (etc == 0u ? SOFT_OPT_EMBEDDED_TRIS : 0u) |
                                    (trc == 0u ? SOFT_OPT_TRI_OWNER_TET : 0u);
-        if (tc == 0u || bc != 0u || ec != 0u || rbc != 0u ||
+        /* a body reserves room for four faces a tetrahedron */
+        if (tc == 0u || trc > tc * 4u || bc != 0u || ec != 0u || rbc != 0u ||
             (opt_flags & req) != req || (opt_flags & forbidden) != 0u) {
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;

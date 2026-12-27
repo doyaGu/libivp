@@ -22,6 +22,7 @@
 #endif
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -188,6 +189,31 @@ ivp_result_t ivp_asset_serialize_shape(const ivp_shape_t *shape,
     return IVP_OK;
 }
 
+/* What ivp_shape_create_capsule and ivp_shape_create_cylinder make of their
+ * arguments; the tolerance allows for a float build. */
+static bool shape_radii_consistent(ivp_shape_kind_t kind, double r, double hh, double rc)
+{
+    if (kind == IVP_SHAPE_CAPSULE) return fabs(rc - r) <= 1.0e-6 * r;
+    if (kind == IVP_SHAPE_CYLINDER) return rc <= 0.49 * (r < hh ? r : hh) * (1.0 + 1.0e-6);
+    return true;
+}
+
+/* The polygon core of an analytic shape must have its size.  A flat or tiny
+ * capsule has a core of 1e-4 instead of its own half height. */
+static bool shape_surface_matches(ivp_shape_kind_t kind, const ivp_compact_surface_t *surf,
+                                  double r, double hh, double rc)
+{
+    double core = 0.0;
+    if (kind == IVP_SHAPE_CAPSULE) {
+        core = hh;
+    } else if (kind == IVP_SHAPE_CYLINDER) {
+        core = sqrt((r - rc) * (r - rc) + (hh - rc) * (hh - rc));
+    } else {
+        return true;
+    }
+    return fabs((double)surf->upper_limit_radius - core) <= 0.01 * (r + hh) + 2.0e-4;
+}
+
 ivp_shape_t *ivp_asset_deserialize_shape(const void *data,
                                          size_t size,
                                          ivp_result_t *result)
@@ -244,6 +270,10 @@ ivp_shape_t *ivp_asset_deserialize_shape(const void *data,
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
+    if (!shape_radii_consistent(kind, analytic_r, analytic_hh, convex_r)) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return NULL;
+    }
     if ((sflags & SHAPE_FLAG_HAS_SURFACE) == 0u) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
@@ -258,6 +288,12 @@ ivp_shape_t *ivp_asset_deserialize_shape(const void *data,
         ivp_compact_surface_read_le(r.buf + r.pos, (size_t)surf_bytes, alloc);
     r.pos += (size_t)surf_bytes;
     if (!surf) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return NULL;
+    }
+
+    if (!shape_surface_matches(kind, surf, analytic_r, analytic_hh, convex_r)) {
+        ivp_compact_surface_free(alloc, surf);
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }

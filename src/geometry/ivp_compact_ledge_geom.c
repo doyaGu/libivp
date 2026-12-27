@@ -388,6 +388,9 @@ static bool check_ledge_in_buffer(const surf_check_ctx_t *c, const ivp_compact_l
     int max_index = -1;
     const ivp_compact_triangle_t *tris = ivp_ledge_get_first_triangle(l);
     for (int t = 0; t < n_tri; t++) {
+        /* the accessors find the ledge through these, so check them first */
+        if (ivp_tri_get_tri_index(&tris[t]) != t) return false;
+        if (ivp_tri_get_pierce_index(&tris[t]) >= n_tri) return false;
         for (int e = 0; e < 3; e++) {
             int pi = ivp_edge_get_start_point_index(&tris[t].edges[e]);
             if (pi > max_index) max_index = pi;
