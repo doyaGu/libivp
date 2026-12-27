@@ -1776,6 +1776,32 @@ IVP_TEST(kcc_door_does_not_squeeze_through_wall)
     ivp_shape_release(floor);
 }
 
+/* A platform which moved while the character was inactive must not take it
+ * along when it is activated. */
+IVP_TEST(kcc_activation_does_not_follow_a_moved_platform)
+{
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_shape_t *plate = make_box_shape(3, 0.25, 3);
+    const ivp_body_h_t platform = add_box(w, plate, 1, 0, -0.25, 0, 1, true, 0.5);
+    ivp_world_char_desc_t cd;
+    ivp_world_char_desc_init(&cd);
+    cd.position_ws = ivp_vec3r(0, IVP_REAL(0.95), 0);
+    const ivp_char_h_t ch = ivp_world_create_character(w, &cd, NULL);
+    for (int i = 0; i < 15; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_set_active(w, ch, false), IVP_OK);
+    const ivp_vec3r_t away = ivp_vec3r(10, IVP_REAL(-0.25), 0);
+    const ivp_quatr_t rot = ivp_quatr_identity();
+    IVP_ASSERT_EQ(ivp_world_body_beam(w, platform, &away, &rot, false), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_character_set_active(w, ch, true), IVP_OK);
+    for (int i = 0; i < 5; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    const ivp_world_char_state_t st = rider_state(w, ch);
+    IVP_ASSERT_NEAR(st.position_ws.k[0], 0.0, 1e-6);
+    IVP_ASSERT_NEAR(st.linear_velocity_ws.k[0], 0.0, 1e-6);
+    ivp_world_destroy(w);
+    ivp_shape_release(plate);
+}
+
 #if IVP_ENABLE_TERRAIN
 IVP_TEST(kcc_removing_tiles_only_drops_their_riders)
 {
@@ -3142,6 +3168,7 @@ int main(void)
     IVP_REGISTER(kcc_leaving_a_platform_keeps_its_velocity);
     IVP_REGISTER(kcc_light_ground_does_not_throw_its_rider);
     IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
+    IVP_REGISTER(kcc_activation_does_not_follow_a_moved_platform);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(kcc_removing_tiles_only_drops_their_riders);
 #endif

@@ -2656,6 +2656,9 @@ ivp_result_t ivp_character_set_active(ivp_environment_t *env,
 {
     ivp_char_inst_t *inst = kcc_lookup(env, handle);
     if (!inst) return IVP_NOT_FOUND;
+    /* The ground may have moved in the meantime. Find it again instead of
+     * following it all the way in one step. */
+    if (active && !inst->num.active) kcc_reset_ground(inst);
     inst->num.active = active ? 1u : 0u;
     if (!active) inst->num.has_prev_psi = 0u;
     return IVP_OK;
