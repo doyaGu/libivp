@@ -12,6 +12,7 @@
 #include <ivp/base/ivp_assert.h>
 
 #include "base/ivp_le_stream.h"
+#include "geometry/ivp_compact_surface_internal.h"
 #include "geometry/ivp_edge_weld_internal.h"
 #include "math/ivp_finite.h"
 #include "math/ivp_vec3d_internal.h"
@@ -24,7 +25,7 @@
 
 struct ivp_edge_weld {
     const ivp_compact_surface_t *surface;
-    uint32_t                     surface_bytes;
+    size_t                       surface_bytes;
     ivp_welded_edge_record_t    *edges;
     uint32_t                     edge_count;
     ivp_welded_vertex_record_t  *vertices;
@@ -351,8 +352,7 @@ ivp_edge_weld_t *ivp_edge_weld_create_from_raw(
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
-    const int sbytes = ivp_surface_get_byte_size(surface);
-    if (sbytes <= (int)sizeof(ivp_compact_surface_t)) {
+    if (surface->offset_ledgetree_root < (int32_t)sizeof(ivp_compact_surface_t)) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
@@ -365,7 +365,7 @@ ivp_edge_weld_t *ivp_edge_weld_create_from_raw(
     }
     memset(w, 0, sizeof(*w));
     w->surface = surface;
-    w->surface_bytes = (uint32_t)sbytes;
+    w->surface_bytes = ivp_compact_surface_extent(surface);
 
     if (edge_count > 0u) {
         if (!edges) {

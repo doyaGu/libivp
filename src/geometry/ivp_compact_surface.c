@@ -32,6 +32,52 @@ void ivp_compact_surface_free(const ivp_allocator_t *alloc,
     }
 }
 
+static void cs_grow_extent(size_t *extent, const ivp_compact_surface_t *surf,
+                           const void *part, size_t bytes)
+{
+    const size_t end = (size_t)((const char *)part - (const char *)surf) + bytes;
+    if (end > *extent) *extent = end;
+}
+
+static void cs_measure_ledge(const ivp_compact_surface_t *surf,
+                             const ivp_compact_ledge_t *ledge, size_t *extent)
+{
+    cs_grow_extent(extent, surf, ledge, (size_t)ivp_ledge_get_size(ledge));
+    /* merged points lie outside the ledge */
+    const ivp_compact_triangle_t *tri = ivp_ledge_get_first_triangle(ledge);
+    for (int t = 0; t < ivp_ledge_get_n_triangles(ledge); ++t) {
+        for (int e = 0; e < 3; ++e) {
+            cs_grow_extent(extent, surf, ivp_edge_get_start_point(&tri[t].edges[e], ledge),
+                           sizeof(ivp_compact_poly_point_t));
+        }
+    }
+}
+
+static void cs_measure_tree(const ivp_compact_surface_t *surf,
+                            const ivp_compact_ledgetree_node_t *node, size_t *extent)
+{
+    for (;;) {
+        cs_grow_extent(extent, surf, node, sizeof(*node));
+        if (ivp_ledgetree_is_terminal(node)) {
+            cs_measure_ledge(surf, ivp_ledgetree_get_compact_ledge(node), extent);
+            return;
+        }
+        const ivp_compact_ledge_t *hull = ivp_ledgetree_get_compact_hull(node);
+        if (hull) cs_measure_ledge(surf, hull, extent);
+        cs_measure_tree(surf, ivp_ledgetree_left_son(node), extent);
+        node = ivp_ledgetree_right_son(node);
+    }
+}
+
+size_t ivp_compact_surface_extent(const ivp_compact_surface_t *surf)
+{
+    size_t extent = sizeof(*surf);
+    cs_measure_tree(surf, ivp_surface_get_ledgetree_root(surf), &extent);
+    extent = (extent + 15u) & ~(size_t)15u;
+    const int stored = ivp_surface_get_byte_size(surf);
+    return stored > 0 && (size_t)stored > extent ? (size_t)stored : extent;
+}
+
 /* ── Endian conversion ─────────────────────────────────────────────────── */
 
 static void bs32(void *p)

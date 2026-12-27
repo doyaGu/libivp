@@ -11,6 +11,7 @@
 
 #include "base/ivp_le_stream.h"
 #include "base/ivp_simd_internal.h"
+#include "geometry/ivp_compact_surface_internal.h"
 #include "geometry/ivp_edge_weld_internal.h"
 #include "geometry/ivp_ledgetree_query_internal.h"
 #include "math/ivp_finite.h"
@@ -91,18 +92,13 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_create_from_surface(
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
-    const int sz = ivp_surface_get_byte_size(surface);
-    if (sz < (int)sizeof(ivp_compact_surface_t)) {
-        ivp_result_set(result, IVP_ERR_INVALID_ARG);
-        return NULL;
-    }
 
     tile_bounds_ctx_t bctx;
     bctx.bmin[0] = bctx.bmin[1] = bctx.bmin[2] = FLT_MAX;
     bctx.bmax[0] = bctx.bmax[1] = bctx.bmax[2] = -FLT_MAX;
     bctx.ledges = 0u;
     const ivp_compact_ledgetree_node_t *root = ivp_surface_get_ledgetree_root(surface);
-    if (!root) {
+    if (surface->offset_ledgetree_root < (int32_t)sizeof(ivp_compact_surface_t)) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
@@ -121,7 +117,7 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_create_from_surface(
     atomic_init(&tile->refcount, 1u);
     tile->surface = surface;
     tile->owns_surface = take_ownership;
-    tile->surface_bytes = (size_t)sz;
+    tile->surface_bytes = ivp_compact_surface_extent(surface);
     tile->ledge_count = bctx.ledges;
     for (int k = 0; k < 3; ++k) {
         tile->aabb_min[k] = bctx.bmin[k];

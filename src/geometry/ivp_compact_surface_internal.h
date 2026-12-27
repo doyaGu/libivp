@@ -11,6 +11,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Bytes `surf` occupies, header included. The header stores its size in 24
+ * signed bits, which surfaces of 8 MB and more do not fit: there the size is
+ * measured from the ledge tree. The surface must be well formed. */
+size_t ivp_compact_surface_extent(const ivp_compact_surface_t *surf);
+
 /* Write `surf` (of `surf_bytes` bytes) in canonical little-endian form into `w`. */
 bool ivp_compact_surface_write_le(const ivp_compact_surface_t *surf,
                                   size_t surf_bytes,

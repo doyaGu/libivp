@@ -20,8 +20,11 @@
 #include <ivp/builder/ivp_build_surface.h>
 #if IVP_ENABLE_TERRAIN
 #include <ivp/builder/ivp_build_terrain_tile.h>
+#include <ivp/geometry/ivp_compact_ledge.h>
+#include <ivp/geometry/ivp_compact_surface.h>
 #include <ivp/geometry/ivp_edge_weld.h>
 #include <ivp/geometry/ivp_surman_mutable_tiles.h>
+#include "geometry/ivp_surman_mutable_tiles_internal.h"
 #endif
 #include <ivp/collision/ivp_spatial_query.h>
 #include <ivp/dynamics/ivp_environment.h>
@@ -358,6 +361,66 @@ static ivp_terrain_tile_asset_t *record_empty_tile(uint32_t x, uint32_t y, uint3
     (void)y; (void)z; (void)lo; (void)hi;
     *(unsigned *)ctx |= 1u << x;
     return NULL;
+}
+
+/* Surface sizes from 8 MB on do not fit the 24-bit header field. */
+IVP_TEST(terrain_tile_larger_than_size_field_is_replaced_cleanly)
+{
+    static const int32_t k_samples[2] = { 140, 181 }; /* about 11 MB and 19 MB */
+    for (int pass = 0; pass < 2; ++pass) {
+        const int32_t n = k_samples[pass];
+        const double cell = 90.0 / (double)(n - 1);
+        ivp_result_t rc = IVP_ERR_INVALID_STATE;
+        ivp_world_t *world = make_yup_world(64u);
+        ivp_terrain_desc_t td;
+        ivp_terrain_desc_init(&td);
+        td.tile_size[0] = td.tile_size[2] = 90.0f;
+        td.tile_size[1] = 4.0f;
+        td.origin_os[1] = -2.0f;
+        const ivp_terrain_h_t terrain = ivp_world_create_terrain(world, &td, &rc);
+        IVP_ASSERT_EQ(rc, IVP_OK);
+
+        float *heights = (float *)calloc((size_t)n * (size_t)n, sizeof(float));
+        IVP_ASSERT_TRUE(heights != NULL);
+        const float origin[3] = { 0.0f, 0.0f, 0.0f };
+        ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_build_from_heightfield(
+            heights, n, n, (ivp_real_t)cell, (ivp_real_t)cell, origin, IVP_REAL(1.0), false, &rc);
+        free(heights);
+        IVP_ASSERT_EQ(rc, IVP_OK);
+        IVP_ASSERT_TRUE(tile != NULL);
+
+        /* Every ledge belongs to the tile, also those past the wrapped size. */
+        const ivp_compact_ledgetree_node_t *node =
+            ivp_surface_get_ledgetree_root(ivp_terrain_tile_surface(tile));
+        while (!ivp_ledgetree_is_terminal(node)) node = ivp_ledgetree_right_son(node);
+        const ivp_compact_ledge_t *last = ivp_ledgetree_get_compact_ledge(node);
+        IVP_ASSERT_TRUE(ivp_terrain_tile_owns_edge(
+            tile, &ivp_ledge_get_first_triangle(last)->edges[0]));
+        IVP_ASSERT_TRUE(ivp_terrain_tile_memory_bytes(tile) > (pass ? 1u << 24 : 1u << 23));
+
+        IVP_ASSERT_EQ(ivp_world_terrain_set_tile(world, terrain, 0u, 0u, 0u, tile, NULL), IVP_OK);
+        ivp_terrain_tile_release(tile);
+
+        ivp_shape_t *shape = make_box_shape(0.25, 0.25, 0.25);
+        ivp_body_h_t boxes[9];
+        for (int i = 0; i < 9; ++i) {
+            boxes[i] = add_box(world, shape, (uint64_t)(1 + i), 10.2 + 30.0 * (i % 3), 0.27,
+                               10.1 + 30.0 * (i / 3), 5.0, false, 0.7);
+        }
+        for (int i = 0; i < 30; ++i) ivp_world_step_psi(world);
+
+        /* The world held the last reference: nothing may point into the tile now. */
+        ivp_terrain_update_stats_t stats;
+        IVP_ASSERT_EQ(ivp_world_terrain_set_tile(world, terrain, 0u, 0u, 0u, NULL, &stats), IVP_OK);
+        for (int i = 0; i < 60; ++i) ivp_world_step_psi(world);
+        for (int i = 0; i < 9; ++i) {
+            ivp_world_body_state_t st;
+            IVP_ASSERT_EQ(ivp_world_body_get_state(world, boxes[i], &st), IVP_OK);
+            IVP_ASSERT_TRUE((double)st.position.k[1] < -2.0);
+        }
+        ivp_world_destroy(world);
+        ivp_shape_release(shape);
+    }
 }
 
 IVP_TEST(terrain_region_distinguishes_boundary_from_one_ulp_overlap)
@@ -2705,6 +2768,7 @@ int main(void)
     IVP_REGISTER(m2_feature_toggle_sanity);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(terrain_seam_failure_preserves_both_tiles);
+    IVP_REGISTER(terrain_tile_larger_than_size_field_is_replaced_cleanly);
     IVP_REGISTER(terrain_region_distinguishes_boundary_from_one_ulp_overlap);
     IVP_REGISTER(terrain_weld_finds_geometry_far_outside_owning_cell);
     IVP_REGISTER(rotated_region_excludes_bounding_box_corners);
