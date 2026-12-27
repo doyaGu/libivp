@@ -363,6 +363,61 @@ static ivp_terrain_tile_asset_t *record_empty_tile(uint32_t x, uint32_t y, uint3
     return NULL;
 }
 
+/* A body in flight has watched the terrain only as far as its last scan
+ * reached. A tile placed inside that range must become known to it. */
+IVP_TEST(terrain_tile_placed_under_falling_body_catches_it)
+{
+    static const double k_speeds[4] = { 2.0, 8.0, 16.0, 32.0 };
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    ivp_result_t rc = IVP_ERR_INVALID_STATE;
+    ivp_terrain_tile_asset_t *tile =
+        make_flat_voxel_tile(16, 2, 16, 2, 1.0, origin, true);
+    ivp_shape_t *shape = make_box_shape(0.25, 0.25, 0.25);
+    IVP_ASSERT_TRUE(tile != NULL && shape != NULL);
+    int edits = 0;
+    for (int s = 0; s < 4; ++s) {
+        for (int g = 0; g < 12; ++g) {
+            const double wanted_gap = 0.1 + 0.25 * g;
+            ivp_world_t *world = make_yup_world(8u);
+            ivp_terrain_desc_t td;
+            ivp_terrain_desc_init(&td);
+            td.tile_size[1] = 2.0f;
+            const ivp_terrain_h_t terrain = ivp_world_create_terrain(world, &td, &rc);
+            IVP_ASSERT_EQ(rc, IVP_OK);
+            /* the slab fills y in [0, 2]: its top is at y = 2 */
+            const ivp_body_h_t body = add_box(world, shape, 1u, 8.3, 8.0, 8.1, 5.0, false, 0.7);
+            const ivp_vec3r_t v = ivp_vec3r(IVP_REAL(0.0), (ivp_real_t)-k_speeds[s], IVP_REAL(0.0));
+            IVP_ASSERT_EQ(ivp_world_body_set_velocity(world, body, &v, NULL), IVP_OK);
+
+            /* Edit once the next step would leave less than the wanted gap; the
+             * step already under way must not end inside the tile. */
+            ivp_world_body_state_t st;
+            double gap = 0.0, travel = 0.0;
+            for (int i = 0; i < 400; ++i) {
+                IVP_ASSERT_EQ(ivp_world_body_get_state(world, body, &st), IVP_OK);
+                gap = (double)st.position.k[1] - 0.25 - 2.0;
+                travel = -(double)st.linear_velocity.k[1] / 60.0;
+                if (gap - 2.0 * travel < wanted_gap) break;
+                ivp_world_step_psi(world);
+            }
+            IVP_ASSERT_TRUE(gap > travel + 0.02);
+            IVP_ASSERT_EQ(ivp_world_terrain_set_tile(world, terrain, 0u, 0u, 0u, tile, NULL), IVP_OK);
+            edits++;
+            double lowest = 1.0e9;
+            for (int i = 0; i < 150; ++i) {
+                ivp_world_step_psi(world);
+                IVP_ASSERT_EQ(ivp_world_body_get_state(world, body, &st), IVP_OK);
+                if ((double)st.position.k[1] < lowest) lowest = (double)st.position.k[1];
+            }
+            IVP_ASSERT_TRUE(lowest > 2.0);
+            ivp_world_destroy(world);
+        }
+    }
+    IVP_ASSERT_EQ(edits, 48);
+    ivp_shape_release(shape);
+    ivp_terrain_tile_release(tile);
+}
+
 /* Surface sizes from 8 MB on do not fit the 24-bit header field. */
 IVP_TEST(terrain_tile_larger_than_size_field_is_replaced_cleanly)
 {
@@ -2768,6 +2823,7 @@ int main(void)
     IVP_REGISTER(m2_feature_toggle_sanity);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(terrain_seam_failure_preserves_both_tiles);
+    IVP_REGISTER(terrain_tile_placed_under_falling_body_catches_it);
     IVP_REGISTER(terrain_tile_larger_than_size_field_is_replaced_cleanly);
     IVP_REGISTER(terrain_region_distinguishes_boundary_from_one_ulp_overlap);
     IVP_REGISTER(terrain_weld_finds_geometry_far_outside_owning_cell);

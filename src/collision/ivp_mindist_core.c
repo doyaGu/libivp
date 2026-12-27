@@ -2329,11 +2329,24 @@ static bool region_overlaps_sphere(const ivp_region_invalidation_t *inv,
     return false;
 }
 
-static bool region_overlaps_body(const ivp_region_invalidation_t *inv, const ivp_object_t *obj)
+/* `reach`: distance the body may still travel */
+static bool region_overlaps_body(const ivp_region_invalidation_t *inv, const ivp_object_t *obj,
+                                 double reach)
 {
     const ivp_core_t *core = obj->physical_core;
     return region_overlaps_sphere(inv, &core->m_world_f_core_last_psi.pos,
-                                  (double)core->upper_limit_radius + (double)obj->extra_radius);
+                                  (double)core->upper_limit_radius + (double)obj->extra_radius +
+                                      reach);
+}
+
+/* How far the object can move before its watcher looks for new ledge pairs.
+ * Until then the watcher knows only the ledges it found at its last scan. */
+static double region_watcher_slack(const ivp_synapse_oo_t *synapse)
+{
+    const ivp_hull_mgr_t *hm = synapse->object->hull_manager;
+    const double limit = (double)hm->sorted_synapses.elems[synapse->lh.minlist_index].value;
+    const double slack = limit - (double)hm->hull_value_last_vpsi;
+    return slack > 0.0 ? slack : 0.0;
 }
 
 typedef struct region_ov_ctx {
@@ -2364,7 +2377,7 @@ static bool region_ov_obj_filter(void *opaque, ivp_object_t *obj)
 static void region_ov_visit_obj(void *opaque, ivp_object_t *obj)
 {
     region_ov_ctx_t *ctx = (region_ov_ctx_t *)opaque;
-    if (!region_overlaps_body(ctx->inv, obj)) return;
+    if (!region_overlaps_body(ctx->inv, obj, 0.0)) return;
     if (ctx->wake_now) region_wake_body_now(obj, &ctx->inv->woken_bodies);
     else region_push_body(ctx->inv, obj);
 }
@@ -2443,9 +2456,9 @@ void ivp_mindist_region_begin_invalidation(ivp_region_invalidation_t *inv,
             if (!coll || coll->cvt != &oo_collision_vt) continue;
 
             ivp_oo_watcher_t *w = (ivp_oo_watcher_t *)coll;
-            ivp_object_t *other = (w->synapses[0].object == terrain_obj)
-                                      ? w->synapses[1].object
-                                      : w->synapses[0].object;
+            const ivp_synapse_oo_t *partner =
+                &w->synapses[w->synapses[0].object == terrain_obj ? 1 : 0];
+            ivp_object_t *other = partner->object;
             if (!other || !other->physical_core) continue;
 
             bool touched = false;
@@ -2467,9 +2480,12 @@ void ivp_mindist_region_begin_invalidation(ivp_region_invalidation_t *inv,
                 }
             }
 
-            if (touched || region_overlaps_body(inv, other)) {
+            if (touched || region_overlaps_body(inv, other, 0.0)) {
                 region_record_partner(&inv->refresh, other);
                 region_push_body(inv, other);
+            } else if (region_overlaps_body(inv, other, region_watcher_slack(partner))) {
+                /* On its way: it needs the new ledges, not a wake-up. */
+                region_record_partner(&inv->refresh, other);
             }
         }
     }

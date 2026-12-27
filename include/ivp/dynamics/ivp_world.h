@@ -722,7 +722,8 @@ ivp_body_h_t    ivp_world_terrain_get_body(const ivp_world_t *world,
 
 /* Replace one tile (retained by the world; NULL clears the tile), surgically
  * invalidating only contacts/mindists touching the old tile and waking only
- * overlapping bodies. */
+ * overlapping bodies. The engine does not push out a body that a new tile
+ * encloses; that includes one whose step already under way ends inside it. */
 ivp_result_t ivp_world_terrain_set_tile(ivp_world_t *world,
                                         ivp_terrain_h_t terrain,
                                         uint32_t tx,
