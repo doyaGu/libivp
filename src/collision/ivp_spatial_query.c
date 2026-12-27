@@ -203,11 +203,28 @@ static void sq_convex_bounds_ws(const sq_convex_t *c, double out_min[3], double 
     }
 }
 
-static void sq_support_ws(const sq_convex_t *c, const double dir_ws[3], double out_ws[3])
+/* Every shape is a sharp core dilated by a sphere of this radius. */
+static double sq_margin(const sq_convex_t *c)
 {
-    double u_dir[3] = { dir_ws[0], dir_ws[1], dir_ws[2] };
-    const bool valid_u = sq_norm3(u_dir);
+    if (c->is_tri) return c->tri_radius;
+    const ivp_query_shape_t *s = &c->shape;
+    const double cr = (double)s->convex_radius > 0.0 ? (double)s->convex_radius : 0.0;
+    switch (s->kind) {
+    case IVP_QUERY_SPHERE:
+    case IVP_QUERY_CAPSULE:
+        return (double)s->radius + cr;
+    case IVP_QUERY_CYLINDER:
+        return sq_clamp_cyl_cr((double)s->radius, (double)s->half_height, cr);
+    case IVP_QUERY_BOX:
+    case IVP_QUERY_LEDGE:
+        return cr;
+    }
+    return 0.0;
+}
 
+/* Support point of the sharp core: point, segment, box, cylinder, hull or triangle. */
+static void sq_support_core_ws(const sq_convex_t *c, const double dir_ws[3], double out_ws[3])
+{
     if (c->is_tri) {
         const double d0 = sq_dot3(c->tri[0], dir_ws);
         const double d1 = sq_dot3(c->tri[1], dir_ws);
@@ -216,9 +233,7 @@ static void sq_support_ws(const sq_convex_t *c, const double dir_ws[3], double o
         double bd = d0;
         if (d1 > bd) { bd = d1; best = 1; }
         if (d2 > bd) { best = 2; }
-        for (int k = 0; k < 3; ++k) {
-            out_ws[k] = c->tri[best][k] + (valid_u ? u_dir[k] * c->tri_radius : 0.0);
-        }
+        for (int k = 0; k < 3; ++k) out_ws[k] = c->tri[best][k];
         return;
     }
 
@@ -226,61 +241,31 @@ static void sq_support_ws(const sq_convex_t *c, const double dir_ws[3], double o
     sq_inv_xform_vec(&c->pose, dir_ws, d_os);
     double p_os[3] = { 0.0, 0.0, 0.0 };
     const ivp_query_shape_t *s = &c->shape;
-    const double cr = (double)s->convex_radius > 0.0 ? (double)s->convex_radius : 0.0;
 
     switch (s->kind) {
-    case IVP_QUERY_SPHERE: {
-        const double r = (double)s->radius + cr;
-        out_ws[0] = (double)c->pose.pos.k[0] + (valid_u ? u_dir[0] * r : 0.0);
-        out_ws[1] = (double)c->pose.pos.k[1] + (valid_u ? u_dir[1] * r : 0.0);
-        out_ws[2] = (double)c->pose.pos.k[2] + (valid_u ? u_dir[2] * r : 0.0);
-        return;
-    }
-    case IVP_QUERY_CAPSULE: {
-        const double hh = (double)s->half_height;
-        const double r = (double)s->radius + cr;
-        p_os[1] = d_os[1] >= 0.0 ? hh : -hh;
-        sq_xform_pt(&c->pose, p_os, out_ws);
-        if (valid_u) {
-            out_ws[0] += u_dir[0] * r;
-            out_ws[1] += u_dir[1] * r;
-            out_ws[2] += u_dir[2] * r;
-        }
-        return;
-    }
-    case IVP_QUERY_BOX: {
+    case IVP_QUERY_SPHERE:
+        break;
+    case IVP_QUERY_CAPSULE:
+        p_os[1] = d_os[1] >= 0.0 ? (double)s->half_height : -(double)s->half_height;
+        break;
+    case IVP_QUERY_BOX:
         p_os[0] = d_os[0] >= 0.0 ? (double)s->half_extents.k[0] : -(double)s->half_extents.k[0];
         p_os[1] = d_os[1] >= 0.0 ? (double)s->half_extents.k[1] : -(double)s->half_extents.k[1];
         p_os[2] = d_os[2] >= 0.0 ? (double)s->half_extents.k[2] : -(double)s->half_extents.k[2];
-        sq_xform_pt(&c->pose, p_os, out_ws);
-        if (cr > 0.0 && valid_u) {
-            out_ws[0] += u_dir[0] * cr;
-            out_ws[1] += u_dir[1] * cr;
-            out_ws[2] += u_dir[2] * cr;
-        }
-        return;
-    }
+        break;
     case IVP_QUERY_CYLINDER: {
-        const double R = (double)s->radius;
-        const double H = (double)s->half_height;
-        const double rc = sq_clamp_cyl_cr(R, H, cr);
-        const double core_r = R - rc;
-        const double core_h = H - rc;
+        const double rc = sq_margin(c);
+        const double core_r = (double)s->radius - rc;
+        const double core_h = (double)s->half_height - rc;
         p_os[1] = d_os[1] >= 0.0 ? core_h : -core_h;
         const double r_xz = sqrt(d_os[0] * d_os[0] + d_os[2] * d_os[2]);
         if (r_xz > 1.0e-12) {
             p_os[0] = (d_os[0] / r_xz) * core_r;
             p_os[2] = (d_os[2] / r_xz) * core_r;
         }
-        sq_xform_pt(&c->pose, p_os, out_ws);
-        if (rc > 0.0 && valid_u) {
-            out_ws[0] += u_dir[0] * rc;
-            out_ws[1] += u_dir[1] * rc;
-            out_ws[2] += u_dir[2] * rc;
-        }
-        return;
+        break;
     }
-    case IVP_QUERY_LEDGE: {
+    case IVP_QUERY_LEDGE:
         if (s->ledge) {
             const int nt = ivp_ledge_get_n_triangles(s->ledge);
             const ivp_compact_triangle_t *ft = ivp_ledge_get_first_triangle(s->ledge);
@@ -301,14 +286,18 @@ static void sq_support_ws(const sq_convex_t *c, const double dir_ws[3], double o
                 }
             }
         }
-        sq_xform_pt(&c->pose, p_os, out_ws);
-        if (cr > 0.0 && valid_u) {
-            out_ws[0] += u_dir[0] * cr;
-            out_ws[1] += u_dir[1] * cr;
-            out_ws[2] += u_dir[2] * cr;
-        }
-        return;
+        break;
     }
+    sq_xform_pt(&c->pose, p_os, out_ws);
+}
+
+static void sq_support_ws(const sq_convex_t *c, const double dir_ws[3], double out_ws[3])
+{
+    sq_support_core_ws(c, dir_ws, out_ws);
+    const double margin = sq_margin(c);
+    double u_dir[3] = { dir_ws[0], dir_ws[1], dir_ws[2] };
+    if (margin > 0.0 && sq_norm3(u_dir)) {
+        for (int k = 0; k < 3; ++k) out_ws[k] += u_dir[k] * margin;
     }
 }
 
@@ -339,15 +328,48 @@ static void sq_minkowski_support(const sq_convex_t *a,
     out->p[2] = out->a[2] - out->b[2];
 }
 
+static double sq_dist2(const double a[3], const double b[3])
+{
+    const double d[3] = { a[0] - b[0], a[1] - b[1], a[2] - b[2] };
+    return sq_dot3(d, d);
+}
+
+static void sq_simplex_closest_to_pt(sq_simplex_t *s, const double q[3], double out_cl[3]);
+
+/* Replace `s` by the closest of its sub-simplices listed in `sub`. */
+static void sq_simplex_closest_subset(sq_simplex_t *s, const double q[3], double out_cl[3],
+                                      const int sub[][3], int sub_count, int sub_verts)
+{
+    sq_simplex_t best_s = *s;
+    double best_d2 = DBL_MAX;
+    for (int i = 0; i < sub_count; ++i) {
+        sq_simplex_t fs;
+        double fcl[3];
+        fs.count = sub_verts;
+        for (int k = 0; k < sub_verts; ++k) fs.v[k] = s->v[sub[i][k]];
+        sq_simplex_closest_to_pt(&fs, q, fcl);
+        const double d2 = sq_dist2(fcl, q);
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_s = fs;
+            for (int c = 0; c < 3; ++c) out_cl[c] = fcl[c];
+        }
+    }
+    *s = best_s;
+}
+
 /* Reduce simplex (1..4 verts) to minimal subset closest to target point `q`.
- * Writes closest point `out_cl` and populates s->bary[0..s->count-1]. */
+ * Writes closest point `out_cl` and populates s->bary[0..s->count-1].
+ *
+ * Simplices against large flat shapes are slivers: two rim points a few
+ * micrometres apart and a floor corner a hundred metres away. The areas are
+ * therefore taken from the shortest edges, and a simplex too thin to have a
+ * reliable normal falls back to its faces or edges. */
 static void sq_simplex_closest_to_pt(sq_simplex_t *s, const double q[3], double out_cl[3])
 {
     if (s->count == 1) {
         s->bary[0] = 1.0;
-        out_cl[0] = s->v[0].p[0];
-        out_cl[1] = s->v[0].p[1];
-        out_cl[2] = s->v[0].p[2];
+        for (int c = 0; c < 3; ++c) out_cl[c] = s->v[0].p[c];
         return;
     }
 
@@ -357,157 +379,187 @@ static void sq_simplex_closest_to_pt(sq_simplex_t *s, const double q[3], double 
         const double ab[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
         const double aq[3] = { q[0] - a[0], q[1] - a[1], q[2] - a[2] };
         const double ab2 = sq_dot3(ab, ab);
-        if (ab2 <= 1.0e-24) {
-            s->count = 1;
-            s->bary[0] = 1.0;
-            out_cl[0] = a[0]; out_cl[1] = a[1]; out_cl[2] = a[2];
-            return;
-        }
-        const double t = sq_dot3(aq, ab) / ab2;
-        if (t <= 0.0) {
-            s->count = 1;
-            s->bary[0] = 1.0;
-            out_cl[0] = a[0]; out_cl[1] = a[1]; out_cl[2] = a[2];
-        } else if (t >= 1.0) {
-            s->v[0] = s->v[1];
-            s->count = 1;
-            s->bary[0] = 1.0;
-            out_cl[0] = s->v[0].p[0]; out_cl[1] = s->v[0].p[1]; out_cl[2] = s->v[0].p[2];
-        } else {
+        const double t = ab2 > 1.0e-24 ? sq_dot3(aq, ab) / ab2 : 0.0;
+        if (t > 0.0 && t < 1.0) {
             s->bary[0] = 1.0 - t;
             s->bary[1] = t;
-            out_cl[0] = a[0] + t * ab[0];
-            out_cl[1] = a[1] + t * ab[1];
-            out_cl[2] = a[2] + t * ab[2];
+            for (int c = 0; c < 3; ++c) out_cl[c] = a[c] + t * ab[c];
+            return;
         }
+        if (t >= 1.0) s->v[0] = s->v[1];
+        s->count = 1;
+        s->bary[0] = 1.0;
+        for (int c = 0; c < 3; ++c) out_cl[c] = s->v[0].p[c];
         return;
     }
 
     if (s->count == 3) {
-        /* Ericson Voronoi region test for closest point on triangle (a, b, c) to q */
-        const sq_gjk_vtx_t va = s->v[0], vb = s->v[1], vc = s->v[2];
-        const double ab[3] = { vb.p[0] - va.p[0], vb.p[1] - va.p[1], vb.p[2] - va.p[2] };
-        const double ac[3] = { vc.p[0] - va.p[0], vc.p[1] - va.p[1], vc.p[2] - va.p[2] };
-        const double ap[3] = { q[0] - va.p[0], q[1] - va.p[1], q[2] - va.p[2] };
-        const double d1 = sq_dot3(ab, ap);
-        const double d2 = sq_dot3(ac, ap);
-        if (d1 <= 0.0 && d2 <= 0.0) {
-            s->count = 1; s->bary[0] = 1.0;
-            out_cl[0] = va.p[0]; out_cl[1] = va.p[1]; out_cl[2] = va.p[2];
-            return;
+        /* e[k] and w[k] belong to the edge opposite vertex k. */
+        double r[3][3], e[3][3], len2[3];
+        for (int k = 0; k < 3; ++k) {
+            for (int c = 0; c < 3; ++c) r[k][c] = s->v[k].p[c] - q[c];
         }
-        const double bp[3] = { q[0] - vb.p[0], q[1] - vb.p[1], q[2] - vb.p[2] };
-        const double d3 = sq_dot3(ab, bp);
-        const double d4 = sq_dot3(ac, bp);
-        if (d3 >= 0.0 && d4 <= d3) {
-            s->v[0] = vb; s->count = 1; s->bary[0] = 1.0;
-            out_cl[0] = vb.p[0]; out_cl[1] = vb.p[1]; out_cl[2] = vb.p[2];
-            return;
+        int longest = 0;
+        for (int k = 0; k < 3; ++k) {
+            const double *from = s->v[(k + 1) % 3].p;
+            const double *to = s->v[(k + 2) % 3].p;
+            for (int c = 0; c < 3; ++c) e[k][c] = to[c] - from[c];
+            len2[k] = sq_dot3(e[k], e[k]);
+            if (len2[k] > len2[longest]) longest = k;
         }
-        const double vcc = d1 * d4 - d3 * d2;
-        if (vcc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
-            const double t = d1 / (d1 - d3);
-            s->v[0] = va; s->v[1] = vb; s->count = 2;
-            s->bary[0] = 1.0 - t; s->bary[1] = t;
-            out_cl[0] = va.p[0] + t * ab[0];
-            out_cl[1] = va.p[1] + t * ab[1];
-            out_cl[2] = va.p[2] + t * ab[2];
-            return;
+        const int i1 = (longest + 1) % 3, i2 = (longest + 2) % 3;
+        double n[3];
+        sq_cross3(e[i1], e[i2], n);
+        const double nn = sq_dot3(n, n);
+        if (nn > 1.0e-24 * len2[i1] * len2[i2]) {
+            double w[3], sum = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                /* n . (r[from] x e[k]), measured from the nearer end of the edge */
+                const double *from = r[(k + 1) % 3];
+                const double *to = r[(k + 2) % 3];
+                double x[3];
+                sq_cross3(sq_dot3(from, from) <= sq_dot3(to, to) ? from : to, e[k], x);
+                w[k] = sq_dot3(n, x);
+                sum += w[k];
+            }
+            if (w[0] > 0.0 && w[1] > 0.0 && w[2] > 0.0) {
+                const int k0 = sq_dot3(r[0], r[0]) <= sq_dot3(r[1], r[1])
+                                   ? (sq_dot3(r[0], r[0]) <= sq_dot3(r[2], r[2]) ? 0 : 2)
+                                   : (sq_dot3(r[1], r[1]) <= sq_dot3(r[2], r[2]) ? 1 : 2);
+                const double h = sq_dot3(n, r[k0]) / nn;
+                for (int k = 0; k < 3; ++k) s->bary[k] = w[k] / sum;
+                for (int c = 0; c < 3; ++c) out_cl[c] = q[c] + h * n[c];
+                return;
+            }
         }
-        const double cp[3] = { q[0] - vc.p[0], q[1] - vc.p[1], q[2] - vc.p[2] };
-        const double d5 = sq_dot3(ab, cp);
-        const double d6 = sq_dot3(ac, cp);
-        if (d6 >= 0.0 && d5 <= d6) {
-            s->v[0] = vc; s->count = 1; s->bary[0] = 1.0;
-            out_cl[0] = vc.p[0]; out_cl[1] = vc.p[1]; out_cl[2] = vc.p[2];
-            return;
-        }
-        const double vbb = d5 * d2 - d1 * d6;
-        if (vbb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
-            const double w = d2 / (d2 - d6);
-            s->v[0] = va; s->v[1] = vc; s->count = 2;
-            s->bary[0] = 1.0 - w; s->bary[1] = w;
-            out_cl[0] = va.p[0] + w * ac[0];
-            out_cl[1] = va.p[1] + w * ac[1];
-            out_cl[2] = va.p[2] + w * ac[2];
-            return;
-        }
-        const double vaa = d3 * d6 - d5 * d4;
-        if (vaa <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
-            const double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-            s->v[0] = vb; s->v[1] = vc; s->count = 2;
-            s->bary[0] = 1.0 - w; s->bary[1] = w;
-            out_cl[0] = vb.p[0] + w * (vc.p[0] - vb.p[0]);
-            out_cl[1] = vb.p[1] + w * (vc.p[1] - vb.p[1]);
-            out_cl[2] = vb.p[2] + w * (vc.p[2] - vb.p[2]);
-            return;
-        }
-        const double denom = 1.0 / (vaa + vbb + vcc);
-        const double v = vbb * denom;
-        const double w = vcc * denom;
-        s->bary[0] = 1.0 - v - w;
-        s->bary[1] = v;
-        s->bary[2] = w;
-        out_cl[0] = va.p[0] + ab[0] * v + ac[0] * w;
-        out_cl[1] = va.p[1] + ab[1] * v + ac[1] * w;
-        out_cl[2] = va.p[2] + ab[2] * v + ac[2] * w;
+        static const int k_edges[3][3] = { { 0, 1, 0 }, { 1, 2, 0 }, { 0, 2, 0 } };
+        sq_simplex_closest_subset(s, q, out_cl, k_edges, 3, 2);
         return;
     }
 
-    /* Tetrahedron (s->count == 4): check if q is strictly inside, else pick closest face */
+    /* Tetrahedron: q is inside when it lies on the inner side of all four faces */
     static const int k_faces[4][3] = {
         { 0, 1, 2 }, { 0, 3, 1 }, { 0, 2, 3 }, { 1, 3, 2 }
     };
     static const int k_opp[4] = { 3, 2, 1, 0 };
-
-    sq_simplex_t best_s = *s;
-    double best_cl[3] = { q[0], q[1], q[2] };
-    double best_d2 = DBL_MAX;
-    bool outside_any = false;
-
-    for (int f = 0; f < 4; ++f) {
+    bool inside = true;
+    for (int f = 0; f < 4 && inside; ++f) {
         const double *a = s->v[k_faces[f][0]].p;
         const double *b = s->v[k_faces[f][1]].p;
         const double *c = s->v[k_faces[f][2]].p;
         const double *d = s->v[k_opp[f]].p;
         const double ab[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
         const double ac[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
-        double n[3];
-        sq_cross3(ab, ac, n);
         const double ad[3] = { d[0] - a[0], d[1] - a[1], d[2] - a[2] };
         const double aq[3] = { q[0] - a[0], q[1] - a[1], q[2] - a[2] };
+        double n[3];
+        sq_cross3(ab, ac, n);
         const double sign_d = sq_dot3(n, ad);
         const double sign_q = sq_dot3(n, aq);
-        if (sign_d * sign_q < 0.0 || fabs(sign_d) <= 1.0e-18) {
-            outside_any = true;
-            sq_simplex_t fs;
-            fs.count = 3;
-            fs.v[0] = s->v[k_faces[f][0]];
-            fs.v[1] = s->v[k_faces[f][1]];
-            fs.v[2] = s->v[k_faces[f][2]];
-            double fcl[3];
-            sq_simplex_closest_to_pt(&fs, q, fcl);
-            const double diff[3] = { fcl[0] - q[0], fcl[1] - q[1], fcl[2] - q[2] };
-            const double d2 = sq_dot3(diff, diff);
-            if (d2 < best_d2) {
-                best_d2 = d2;
-                best_s = fs;
-                best_cl[0] = fcl[0]; best_cl[1] = fcl[1]; best_cl[2] = fcl[2];
-            }
+        /* A flat tetrahedron contains nothing, whatever its size. */
+        if (sign_d * sign_q < 0.0 ||
+            sign_d * sign_d <= 1.0e-24 * sq_dot3(n, n) * sq_dot3(ad, ad)) {
+            inside = false;
         }
     }
-
-    if (!outside_any) {
-        /* q is inside tetrahedron -> distance = 0! */
-        s->bary[0] = 0.25; s->bary[1] = 0.25; s->bary[2] = 0.25; s->bary[3] = 0.25;
-        out_cl[0] = q[0]; out_cl[1] = q[1]; out_cl[2] = q[2];
+    if (inside) {
+        for (int k = 0; k < 4; ++k) s->bary[k] = 0.25;
+        for (int c = 0; c < 3; ++c) out_cl[c] = q[c];
         return;
     }
+    sq_simplex_closest_subset(s, q, out_cl, k_faces, 4, 3);
+}
 
-    *s = best_s;
-    out_cl[0] = best_cl[0];
-    out_cl[1] = best_cl[1];
-    out_cl[2] = best_cl[2];
+/* Distance between `a`, displaced by -q, and `b`: the closest point of the
+ * Minkowski difference A - B to `q`. `support` selects the shapes, the sharp
+ * cores or the rounded solids. */
+typedef void (*sq_support_fn)(const sq_convex_t *c, const double dir_ws[3], double out_ws[3]);
+
+#define SQ_GJK_MAX_ITER     128
+#define SQ_CORE_CONTACT     1.0e-7
+
+typedef struct sq_core_dist {
+    double dist;      /* length of the closest vector found, an upper bound */
+    double sep;       /* certified gap between the shapes along `n` */
+    double n[3];      /* unit, from B toward A; undefined when they touch */
+    bool   touching;  /* the shapes overlap or are closer than SQ_CORE_CONTACT */
+} sq_gjk_dist_t;
+
+/* `s` may hold vertices of A - B from an earlier call; it returns the closest
+ * simplex with its barycentrics. */
+static void sq_gjk_distance(const sq_convex_t *a, const sq_convex_t *b, sq_support_fn support,
+                            const double q[3], sq_simplex_t *s, sq_gjk_dist_t *out)
+{
+    double cl[3];
+    if (s->count == 0) {
+        double dir[3];
+        for (int c = 0; c < 3; ++c) {
+            dir[c] = (double)b->pose.pos.k[c] - (double)a->pose.pos.k[c] + q[c];
+        }
+        if (!sq_norm3(dir)) dir[0] = 1.0;
+        support(a, dir, s->v[0].a);
+        const double neg[3] = { -dir[0], -dir[1], -dir[2] };
+        support(b, neg, s->v[0].b);
+        for (int c = 0; c < 3; ++c) s->v[0].p[c] = s->v[0].a[c] - s->v[0].b[c];
+        s->count = 1;
+    }
+    sq_simplex_closest_to_pt(s, q, cl);
+
+    memset(out, 0, sizeof(*out));
+    out->sep = -DBL_MAX;
+    double v[3] = { cl[0] - q[0], cl[1] - q[1], cl[2] - q[2] };
+    double d2 = sq_dot3(v, v);
+
+    for (int iter = 0; iter < SQ_GJK_MAX_ITER; ++iter) {
+        /* A certified gap overrules a simplex that rounding made contain q. */
+        if (d2 <= SQ_CORE_CONTACT * SQ_CORE_CONTACT && out->sep <= SQ_CORE_CONTACT) {
+            out->touching = true;
+            out->dist = sqrt(d2);
+            return;
+        }
+        const double d = sqrt(d2);
+        const double search[3] = { -v[0], -v[1], -v[2] };
+        sq_gjk_vtx_t nv;
+        support(a, search, nv.a);
+        support(b, v, nv.b);
+        for (int c = 0; c < 3; ++c) nv.p[c] = nv.a[c] - nv.b[c];
+
+        const double w[3] = { nv.p[0] - q[0], nv.p[1] - q[1], nv.p[2] - q[2] };
+        out->dist = d;
+        out->sep = sq_dot3(w, v) / d;
+        for (int c = 0; c < 3; ++c) out->n[c] = v[c] / d;
+        if (d - out->sep <= 1.0e-11) return;
+
+        for (int k = 0; k < s->count; ++k) {
+            if (sq_dist2(nv.p, s->v[k].p) <= 1.0e-24) return;
+        }
+        if (s->count >= 4) return;
+
+        sq_simplex_t next = *s;
+        next.v[next.count++] = nv;
+        sq_simplex_closest_to_pt(&next, q, cl);
+        const double nv3[3] = { cl[0] - q[0], cl[1] - q[1], cl[2] - q[2] };
+        const double next_d2 = sq_dot3(nv3, nv3);
+        /* The distance falls strictly until rounding takes over; stopping there
+         * is what keeps a sliver simplex from cycling. */
+        if (!(next_d2 < d2)) return;
+        if (next_d2 <= SQ_CORE_CONTACT * SQ_CORE_CONTACT && out->sep > SQ_CORE_CONTACT) return;
+        *s = next;
+        d2 = next_d2;
+        for (int c = 0; c < 3; ++c) v[c] = nv3[c];
+    }
+}
+
+static void sq_simplex_witness(const sq_simplex_t *s, double pa[3], double pb[3])
+{
+    for (int c = 0; c < 3; ++c) {
+        pa[c] = 0.0;
+        pb[c] = 0.0;
+        for (int k = 0; k < s->count; ++k) {
+            pa[c] += s->bary[k] * s->v[k].a[c];
+            pb[c] += s->bary[k] * s->v[k].b[c];
+        }
+    }
 }
 
 /* Expand a 1..3 vertex origin-containing simplex to a valid 4-vertex tetrahedron for EPA */
@@ -993,80 +1045,43 @@ static bool sq_gjk_collide_internal(const sq_convex_t *a,
         return *out_depth > 0.0;
     }
 
-    double dir[3] = {
-        (double)a->pose.pos.k[0] - (double)b->pose.pos.k[0],
-        (double)a->pose.pos.k[1] - (double)b->pose.pos.k[1],
-        (double)a->pose.pos.k[2] - (double)b->pose.pos.k[2]
-    };
-    if (!sq_norm3(dir)) {
-        dir[0] = 1.0; dir[1] = 0.0; dir[2] = 0.0;
-    }
-
-    sq_simplex_t s;
-    memset(&s, 0, sizeof(s));
-    sq_minkowski_support(a, b, dir, &s.v[0]);
-    s.count = 1;
-    s.bary[0] = 1.0;
-
+    /* GJK sees only the sharp cores; the rounding is added to the result. This
+     * is exact while the cores are apart, shallow penetration included. */
     const double zero[3] = { 0.0, 0.0, 0.0 };
-    double cl[3] = { s.v[0].p[0], s.v[0].p[1], s.v[0].p[2] };
-
-    for (int iter = 0; iter < 64; ++iter) {
-        const double d2 = sq_dot3(cl, cl);
-        if (d2 <= 1.0e-14) {
-            return sq_epa_solve(a, b, &s, out_depth, out_normal, out_pt_a, out_pt_b);
+    sq_simplex_t s;
+    sq_gjk_dist_t core;
+    memset(&s, 0, sizeof(s));
+    sq_gjk_distance(a, b, sq_support_core_ws, zero, &s, &core);
+    const double ma = sq_margin(a), mb = sq_margin(b);
+    if (core.touching) {
+        /* EPA works on the solids, whose surface is at least the rounding away
+         * from the origin: start it from a simplex of the solids too. */
+        if (ma + mb > 0.0) {
+            sq_gjk_dist_t solid;
+            memset(&s, 0, sizeof(s));
+            sq_gjk_distance(a, b, sq_support_ws, zero, &s, &solid);
         }
-
-        const double search[3] = { -cl[0], -cl[1], -cl[2] };
-        sq_gjk_vtx_t nv;
-        sq_minkowski_support(a, b, search, &nv);
-
-        /* Termination when no support vertex gets closer to origin */
-        const double progress = sq_dot3(nv.p, search) - sq_dot3(cl, search);
-        if (progress <= 1.0e-11 * sqrt(d2) || s.count >= 4) {
-            const double dist = sqrt(d2);
-            *out_depth = -dist;
-            out_normal[0] = cl[0] / dist;
-            out_normal[1] = cl[1] / dist;
-            out_normal[2] = cl[2] / dist;
-            double pa[3] = { 0.0, 0.0, 0.0 }, pb[3] = { 0.0, 0.0, 0.0 };
-            for (int k = 0; k < s.count; ++k) {
-                for (int c = 0; c < 3; ++c) {
-                    pa[c] += s.bary[k] * s.v[k].a[c];
-                    pb[c] += s.bary[k] * s.v[k].b[c];
-                }
-            }
-            out_pt_a[0] = pa[0]; out_pt_a[1] = pa[1]; out_pt_a[2] = pa[2];
-            out_pt_b[0] = pb[0]; out_pt_b[1] = pb[1]; out_pt_b[2] = pb[2];
-            return false;
-        }
-
-        s.v[s.count++] = nv;
-        sq_simplex_closest_to_pt(&s, zero, cl);
-    }
-
-    const double dist = sq_len3(cl);
-    if (dist <= 1.0e-7) {
         return sq_epa_solve(a, b, &s, out_depth, out_normal, out_pt_a, out_pt_b);
     }
-    *out_depth = -dist;
-    out_normal[0] = cl[0] / dist;
-    out_normal[1] = cl[1] / dist;
-    out_normal[2] = cl[2] / dist;
-    double pa[3] = { 0.0, 0.0, 0.0 }, pb[3] = { 0.0, 0.0, 0.0 };
-    for (int k = 0; k < s.count; ++k) {
-        for (int c = 0; c < 3; ++c) {
-            pa[c] += s.bary[k] * s.v[k].a[c];
-            pb[c] += s.bary[k] * s.v[k].b[c];
-        }
+
+    double pa[3], pb[3];
+    sq_simplex_witness(&s, pa, pb);
+    *out_depth = (ma + mb) - core.dist;
+    for (int c = 0; c < 3; ++c) {
+        out_normal[c] = core.n[c];
+        out_pt_a[c] = pa[c] - ma * core.n[c];
+        out_pt_b[c] = pb[c] + mb * core.n[c];
     }
-    out_pt_a[0] = pa[0]; out_pt_a[1] = pa[1]; out_pt_a[2] = pa[2];
-    out_pt_b[0] = pb[0]; out_pt_b[1] = pb[1]; out_pt_b[2] = pb[2];
-    return false;
+    return *out_depth > 0.0;
 }
 
-/* Gino van den Bergen (2004) GJK-RayCast on Minkowski difference (B - A):
- * Casts ray x(t) = t * r (t in [0, 1]) into C = B - A. */
+/* Linear sweep of A along `delta_ws` against B. The gap along the closest
+ * normal is a certified lower bound of the distance, so every step stays in
+ * front of the first contact, and the steps are Newton iterations on a convex
+ * function. A - B does not change during the sweep: the simplex carries over. */
+#define SQ_CAST_MAX_ITER    64
+#define SQ_CAST_TOLERANCE   1.0e-6
+
 static bool sq_gjk_shapecast_internal(const sq_convex_t *a,
                                       const double delta_ws[3],
                                       const sq_convex_t *b,
@@ -1086,150 +1101,56 @@ static bool sq_gjk_shapecast_internal(const sq_convex_t *a,
         out_normal_ws[0] = n0[0]; out_normal_ws[1] = n0[1]; out_normal_ws[2] = n0[2];
         return true;
     }
+    if (sq_dot3(delta_ws, delta_ws) <= 1.0e-20) return false;
 
-    const double r2 = sq_dot3(delta_ws, delta_ws);
-    if (r2 <= 1.0e-20) return false;
-
-    /* 2. GJK-RayCast against C = B - A starting from separated closest vector */
+    /* 2. Advance to the first contact */
+    const double mb = sq_margin(b);
+    const double margin = sq_margin(a) + mb;
     double lambda = 0.0;
-    double x[3] = { 0.0, 0.0, 0.0 };
-    /* v points from x toward C = B - A: since pa0 - pb0 = -dist * (-n0),
-     * initial vector from origin to B - A is pb0 - pa0 = -n0 * dist */
-    double v[3] = { pb0[0] - pa0[0], pb0[1] - pa0[1], pb0[2] - pa0[2] };
     double hit_n[3] = { n0[0], n0[1], n0[2] };
-
     sq_simplex_t s;
+    sq_gjk_dist_t core;
     memset(&s, 0, sizeof(s));
 
-    for (int iter = 0; iter < 64; ++iter) {
-        const double v2 = sq_dot3(v, v);
-        if (v2 <= 1.0e-12) {
-            /* Hit at lambda! Recover witness point on B from simplex barycentrics */
-            double pt_b[3] = { 0.0, 0.0, 0.0 };
-            if (s.count > 0) {
-                for (int k = 0; k < s.count; ++k) {
-                    for (int c = 0; c < 3; ++c) {
-                        pt_b[c] += s.bary[k] * s.v[k].a[c]; /* note: s.v.a stores B here! */
-                    }
-                }
-            } else {
-                pt_b[0] = pb0[0]; pt_b[1] = pb0[1]; pt_b[2] = pb0[2];
-            }
-            if (!sq_norm3(hit_n)) {
-                hit_n[0] = -delta_ws[0]; hit_n[1] = -delta_ws[1]; hit_n[2] = -delta_ws[2];
-                (void)sq_norm3(hit_n);
-            }
-            *out_toi = lambda;
-            *out_init_overlap = false;
-            *out_pen_depth = 0.0;
-            out_pt_ws[0] = pt_b[0]; out_pt_ws[1] = pt_b[1]; out_pt_ws[2] = pt_b[2];
-            out_normal_ws[0] = hit_n[0]; out_normal_ws[1] = hit_n[1]; out_normal_ws[2] = hit_n[2];
-            return true;
+    for (int iter = 0;; ++iter) {
+        const double q[3] = { -lambda * delta_ws[0], -lambda * delta_ws[1], -lambda * delta_ws[2] };
+        sq_gjk_distance(a, b, sq_support_core_ws, q, &s, &core);
+        /* The normal of a sharp contact is the last plane that separated it. */
+        if (!core.touching && margin > 0.0) {
+            for (int c = 0; c < 3; ++c) hit_n[c] = core.n[c];
         }
+        if (core.touching || core.dist - margin <= SQ_CAST_TOLERANCE) break;
 
-        /* Support of C = B - A in direction -v (minimizing dot(q, v)) */
-        const double neg_v[3] = { -v[0], -v[1], -v[2] };
-        sq_gjk_vtx_t p;
-        /* Pass (b, a) so p.a is on B, p.b is on A, p.p = p.a - p.b in (B - A)! */
-        sq_minkowski_support(b, a, neg_v, &p);
-
-        const double w[3] = { p.p[0] - x[0], p.p[1] - x[1], p.p[2] - x[2] };
-        const double w_dot_v = sq_dot3(w, v);
-
-        if (w_dot_v > 0.0) {
-            const double r_dot_v = sq_dot3(delta_ws, v);
-            if (r_dot_v <= 1.0e-14) {
-                /* Ray moves away from or parallel to separating plane -> guaranteed miss */
-                return false;
-            }
-            const double d_lam = w_dot_v / r_dot_v;
-            lambda += d_lam;
-            if (lambda > 1.0) return false;
-            x[0] = lambda * delta_ws[0];
-            x[1] = lambda * delta_ws[1];
-            x[2] = lambda * delta_ws[2];
-            /* Normal pointing out of B toward A opposes v (which points from A toward B) */
-            const double inv_v = 1.0 / sqrt(v2);
-            hit_n[0] = -v[0] * inv_v;
-            hit_n[1] = -v[1] * inv_v;
-            hit_n[2] = -v[2] * inv_v;
-            /* Keep existing simplex vertices (all still belong to C = B - A) and
-             * insert `p` so tall flat faces/edges (e.g. box edge vs capsule) never
-             * thrash across opposite endpoints when advancing lambda! */
-            bool p_in_s = false;
-            for (int k = 0; k < s.count; ++k) {
-                const double dd[3] = {
-                    p.p[0] - s.v[k].p[0],
-                    p.p[1] - s.v[k].p[1],
-                    p.p[2] - s.v[k].p[2]
-                };
-                if (sq_dot3(dd, dd) <= 1.0e-16) {
-                    p_in_s = true;
-                    break;
-                }
-            }
-            if (!p_in_s) {
-                if (s.count >= 4) {
-                    int drop_k = 0;
-                    for (int k = 1; k < 4; ++k) {
-                        if (s.bary[k] < s.bary[drop_k]) drop_k = k;
-                    }
-                    s.v[drop_k] = p;
-                } else {
-                    s.v[s.count++] = p;
-                }
-            }
-            double cl_adv[3];
-            sq_simplex_closest_to_pt(&s, x, cl_adv);
-            v[0] = cl_adv[0] - x[0];
-            v[1] = cl_adv[1] - x[1];
-            v[2] = cl_adv[2] - x[2];
-            continue;
-        }
-
-        /* Check duplicate vertex / stalled progress */
-        bool dup = false;
-        for (int k = 0; k < s.count; ++k) {
-            const double dd[3] = {
-                p.p[0] - s.v[k].p[0],
-                p.p[1] - s.v[k].p[1],
-                p.p[2] - s.v[k].p[2]
-            };
-            if (sq_dot3(dd, dd) <= 1.0e-16) {
-                dup = true;
-                break;
+        const double gap = core.sep - margin;
+        const double closing = -sq_dot3(delta_ws, core.n);
+        if (gap > 0.0) {
+            for (int c = 0; c < 3; ++c) hit_n[c] = core.n[c];
+            if (closing <= 0.0) return false;
+            const double next = lambda + gap / closing;
+            if (next > 1.0) return false;
+            if (next > lambda && iter < SQ_CAST_MAX_ITER) {
+                lambda = next;
+                continue;
             }
         }
-        if (dup || s.count >= 4) {
-            /* Converged at numerical boundary */
-            if (v2 <= 1.0e-8) {
-                double pt_b[3] = { 0.0, 0.0, 0.0 };
-                for (int k = 0; k < s.count; ++k) {
-                    for (int c = 0; c < 3; ++c) pt_b[c] += s.bary[k] * s.v[k].a[c];
-                }
-                if (!sq_norm3(hit_n)) {
-                    hit_n[0] = -delta_ws[0]; hit_n[1] = -delta_ws[1]; hit_n[2] = -delta_ws[2];
-                    (void)sq_norm3(hit_n);
-                }
-                *out_toi = lambda;
-                *out_init_overlap = false;
-                *out_pen_depth = 0.0;
-                out_pt_ws[0] = pt_b[0]; out_pt_ws[1] = pt_b[1]; out_pt_ws[2] = pt_b[2];
-                out_normal_ws[0] = hit_n[0]; out_normal_ws[1] = hit_n[1]; out_normal_ws[2] = hit_n[2];
-                return true;
-            }
-            return false;
-        }
-
-        s.v[s.count++] = p;
-        double cl[3];
-        sq_simplex_closest_to_pt(&s, x, cl);
-        v[0] = cl[0] - x[0];
-        v[1] = cl[1] - x[1];
-        v[2] = cl[2] - x[2];
+        /* No certified progress is left: report the contact rather than lose it. */
+        break;
     }
 
-    return false;
+    double pa[3], pb[3];
+    sq_simplex_witness(&s, pa, pb);
+    if (!sq_norm3(hit_n)) {
+        for (int c = 0; c < 3; ++c) hit_n[c] = -delta_ws[c];
+        (void)sq_norm3(hit_n);
+    }
+    *out_toi = lambda;
+    *out_init_overlap = false;
+    *out_pen_depth = 0.0;
+    for (int c = 0; c < 3; ++c) {
+        out_pt_ws[c] = pb[c] + mb * hit_n[c];
+        out_normal_ws[c] = hit_n[c];
+    }
+    return true;
 }
 
 /* ── Public pairwise wrappers ───────────────────────────────────────────── */
