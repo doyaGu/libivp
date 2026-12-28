@@ -547,6 +547,7 @@ static void kcc_reset_ground(ivp_char_inst_t *inst)
     n->is_grounded = n->was_grounded_psi = 0u;
     n->ground_state = IVP_CHAR_GROUND_AIRBORNE;
     n->step_up_cooldown = 0u;
+    n->step_ahead = 0.0;
     for (int k = 0; k < 3; ++k) {
         n->ground_normal_ws[k] = n->up_dir_ws[k];
         n->ground_point_ws[k] = n->pos_ws[k];
@@ -1091,6 +1092,28 @@ static void kcc_depenetrate(const ivp_environment_t *env,
 
 /* ── Auto-Step Up helper ────────────────────────────────────────────────── */
 
+/* How far the capsule must reach over the lip of a step to stand on it: its round
+ * bottom touches the lip with a walkable normal only then. */
+static double kcc_step_reach(const ivp_char_numeric_t *n)
+{
+    const double sin2_max = 1.0 - n->cos_max_slope * n->cos_max_slope;
+    const double sin_max_slope = sin2_max > 0.0 ? sqrt(sin2_max) : 0.0;
+    return n->skin_width + n->radius * (1.0 - sin_max_slope) + 0.02;
+}
+
+/* Climbing a step moves the capsule farther than it walks. It walks slower
+ * afterwards, until its pace is right again. Returns how far it was to walk. */
+static double kcc_make_up_for_step(ivp_char_numeric_t *n, const double walk_dir[3], double rem[3])
+{
+    const double walk = kcc_dot(rem, walk_dir);
+    if (n->step_ahead > 0.0) {
+        double wait = n->step_ahead > 1.5 * kcc_step_reach(n) ? walk : 0.5 * walk;
+        if (wait > n->step_ahead) wait = n->step_ahead;
+        for (int k = 0; k < 3; ++k) rem[k] -= wait * walk_dir[k];
+    }
+    return walk;
+}
+
 static bool kcc_try_step_up(const ivp_environment_t *env,
                             const ivp_char_numeric_t *n,
                             ivp_time_t at_time,
@@ -1141,31 +1164,37 @@ static bool kcc_try_step_up(const ivp_environment_t *env,
         fwd_d = (double)fwd_hit.distance - n->skin_width;
         if (!(fwd_d > 1.0e-3)) return false;
     }
-    double over_lip[3] = {
-        lifted[0] + hdir[0] * fwd_d,
-        lifted[1] + hdir[1] * fwd_d,
-        lifted[2] + hdir[2] * fwd_d
-    };
 
-    /* 3. Sweep straight down from probe position to verify a walkable flat top */
+    /* 3. Sweep straight down from probe position to verify a walkable flat top. That
+     *    far ahead the capsule may already meet the edge of the next step, above all
+     *    when it climbs stairs at an angle: look closer by then. */
     const double down_max = up_d + n->skin_width * 2.0;
-    kcc_build_pose(over_lip, n->up_dir_ws, n->basis_fwd_ws, n->yaw, &pose);
     const ivp_vec3r_t dn_v = ivp_vec3r((ivp_real_t)(-n->up_dir_ws[0]),
                                        (ivp_real_t)(-n->up_dir_ws[1]),
                                        (ivp_real_t)(-n->up_dir_ws[2]));
     ivp_shapecast_hit_t dn_hit;
-    if (!ivp_environment_shapecast_at(env, at_time, capsule, &pose, &dn_v,
-                                      (ivp_real_t)down_max, filter, &dn_hit)) {
-        return false;
+    bool walkable = false;
+    for (int probe = 0; probe < 3 && !walkable; ++probe) {
+        const double d = fwd_d * (1.0 - 0.25 * probe);
+        const double over_lip[3] = {
+            lifted[0] + hdir[0] * d,
+            lifted[1] + hdir[1] * d,
+            lifted[2] + hdir[2] * d
+        };
+        kcc_build_pose(over_lip, n->up_dir_ws, n->basis_fwd_ws, n->yaw, &pose);
+        if (!ivp_environment_shapecast_at(env, at_time, capsule, &pose, &dn_v,
+                                          (ivp_real_t)down_max, filter, &dn_hit) ||
+            dn_hit.initially_overlapping) {
+            return false;
+        }
+        const double dn_n[3] = {
+            (double)dn_hit.hit_normal_ws.k[0],
+            (double)dn_hit.hit_normal_ws.k[1],
+            (double)dn_hit.hit_normal_ws.k[2]
+        };
+        walkable = kcc_dot(dn_n, n->up_dir_ws) >= n->cos_max_slope;
     }
-    if (dn_hit.initially_overlapping) return false;
-
-    const double dn_n[3] = {
-        (double)dn_hit.hit_normal_ws.k[0],
-        (double)dn_hit.hit_normal_ws.k[1],
-        (double)dn_hit.hit_normal_ws.k[2]
-    };
-    if (kcc_dot(dn_n, n->up_dir_ws) < n->cos_max_slope) return false;
+    if (!walkable) return false;
 
     double drop_d = (double)dn_hit.distance - n->skin_width;
     if (drop_d < 0.0) drop_d = 0.0;
@@ -1178,9 +1207,7 @@ static bool kcc_try_step_up(const ivp_environment_t *env,
      *    misses (thin air / gap) or hits a non-walkable rounded corner on the
      *    step lip, advance just far enough for the capsule's bottom hemisphere
      *    to reach a genuinely walkable normal (clamped to fwd_d). */
-    const double sin2_max = 1.0 - n->cos_max_slope * n->cos_max_slope;
-    const double sin_max_slope = sin2_max > 0.0 ? sqrt(sin2_max) : 0.0;
-    const double lip_fwd = n->skin_width + n->radius * (1.0 - sin_max_slope) + 0.02;
+    const double lip_fwd = kcc_step_reach(n);
     double actual_fwd = fwd_d < hlen ? fwd_d : hlen;
     ivp_shapecast_hit_t settle_hit = {0};
     double actual_climb = 0.0;
@@ -1389,6 +1416,15 @@ void ivp_char_step_substep(ivp_environment_t *env,
 
     /* 4. Multi-iteration Capsule Shapecast Collide-and-Slide */
     double rem[3] = { n->vel_ws[0] * dt, n->vel_ws[1] * dt, n->vel_ws[2] * dt };
+    double walk_dir[3] = { v_horiz[0], v_horiz[1], v_horiz[2] };
+    /* It stopped, turned aside or left the ground: nothing to make up for. */
+    if (jumped || !was_grounded || !kcc_norm(walk_dir) ||
+        kcc_dot(walk_dir, n->step_dir_ws) < 0.7) {
+        n->step_ahead = 0.0;
+    }
+    const double walk = kcc_make_up_for_step(n, walk_dir, rem);
+    const double walk_from = kcc_dot(n->pos_ws, walk_dir);
+    bool climbed = false;
     bool grounded_now = false;
     bool hit_steep = false;
     ivp_shapecast_hit_t best_ground_hit;
@@ -1493,6 +1529,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
                 const double hlen = kcc_len(horiz_rem);
                 const double frac = hlen > 1.0e-9 ? (1.0 - consumed / hlen) : 0.0;
                 const double keep = frac > 0.0 ? frac : 0.0;
+                climbed = true;
                 rem[0] = horiz_rem[0] * keep;
                 rem[1] = horiz_rem[1] * keep;
                 rem[2] = horiz_rem[2] * keep;
@@ -1667,6 +1704,12 @@ void ivp_char_step_substep(ivp_environment_t *env,
             plane_normals[plane_count][2] = slide_n[2];
             plane_count++;
         }
+    }
+
+    if (climbed || n->step_ahead > 0.0) {
+        n->step_ahead += kcc_dot(n->pos_ws, walk_dir) - walk_from - walk;
+        if (n->step_ahead < 0.0) n->step_ahead = 0.0;
+        memcpy(n->step_dir_ws, walk_dir, sizeof(walk_dir));
     }
 
     /* 5. Ground-Contact & Downhill Snap-Down (decrement cooldown once per PSI).

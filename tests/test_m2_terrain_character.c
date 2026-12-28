@@ -1858,6 +1858,46 @@ IVP_TEST(kcc_landing_passes_momentum_to_the_ground)
     ivp_shape_release(plate);
 }
 
+/* Steps lift the character ahead, but must not speed it up, and stairs can also be
+ * climbed at an angle. */
+IVP_TEST(kcc_stairs_keep_the_walking_pace)
+{
+    static const double k_step[3][2] = { { 0.2, 0.3 }, { 0.3, 0.3 }, { 0.2, 0.5 } }; /* height, depth */
+    enum { STEPS = 14 };
+    ivp_shape_t *floor = make_box_shape(60, 0.25, 60);
+    for (int c = 0; c < 12; ++c) {
+        const double rise = k_step[c % 3][0], depth = k_step[c % 3][1];
+        const double pace = (c / 3) % 2 ? 3.0 : 1.0, angle = c / 6 ? 0.6 : 0.0;
+        ivp_shape_t *step = make_box_shape(20, rise * 0.5, 20);
+        ivp_world_t *w = make_yup_world(8u);
+        add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+        for (int i = 0; i < STEPS; ++i) {
+            add_box(w, step, 2u + (uint64_t)i, 21.0 + depth * i, rise * (0.5 + i), 0, 1, true, 0.5);
+        }
+        const ivp_char_h_t ch = add_character(w, 0, 0.92, 0);
+        for (int i = 0; i < 10; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        walk(w, ch, pace * cos(angle), pace * sin(angle), 0.0);
+        double first = 0.0, last = 0.0;
+        int steps = 0;
+        for (int i = 0; i < 900; ++i) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            const ivp_world_char_state_t st = rider_state(w, ch);
+            const double x = (double)st.position_ws.k[0];
+            if (x < 1.5) continue;
+            IVP_ASSERT_TRUE(st.is_grounded);
+            if (steps++ == 0) first = x;
+            last = x;
+            if (x > 0.7 + depth * STEPS) break;
+        }
+        IVP_ASSERT_TRUE(last > 0.7 + depth * STEPS);
+        const double share = (last - first) / ((steps - 1) / 60.0) / (pace * cos(angle));
+        IVP_ASSERT_TRUE(share > 0.85 && share < 1.08);
+        ivp_world_destroy(w);
+        ivp_shape_release(step);
+    }
+    ivp_shape_release(floor);
+}
+
 /* A walking character shoves light crates along at its own pace. */
 IVP_TEST(pushed_crates_keep_walking_pace)
 {
@@ -3389,6 +3429,7 @@ int main(void)
     IVP_REGISTER(kcc_light_ground_does_not_throw_its_rider);
     IVP_REGISTER(kcc_riders_keep_their_place_on_a_moving_body);
     IVP_REGISTER(kcc_landing_passes_momentum_to_the_ground);
+    IVP_REGISTER(kcc_stairs_keep_the_walking_pace);
     IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
     IVP_REGISTER(pushed_crates_keep_walking_pace);
     IVP_REGISTER(idle_character_does_not_creep_down_a_walkable_slope);

@@ -7,7 +7,8 @@
  *     sideways, or planetary spherical gravity)
  *   - EPA depenetration, opposing-normal crush detection, and fast-impact tracking
  *   - Walkable slope angle limit (max_slope_rad) with steep-slope tangential slide
- *   - Auto-Step Up (step_height) and Downhill Snap-Down (step_down_height)
+ *   - Auto-Step Up (step_height) and Downhill Snap-Down (step_down_height); it walks slower
+ *     after a step until the distance that the step added is made up for
  *   - Moving and rotating rigid platform + deforming softbody reference-frame following
  *   - Two-way impulse coupling onto dynamic rigid bodies (seesaws, crates) and
  *     softbodies (rope bridges, cloth) in the same PSI step; a rigid body also takes its share

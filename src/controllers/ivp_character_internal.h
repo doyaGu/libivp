@@ -99,6 +99,8 @@ typedef struct ivp_char_numeric {
     double                       support_carried_yaw; /* turned with the support since that pose */
     double                       psi_elapsed;         /* substeps of this PSI so far */
     double                       leave_ride_ws[3];    /* left it in this PSI: motion with it before */
+    double                       step_ahead;          /* moved ahead of the walk onto steps */
+    double                       step_dir_ws[3];      /* in this direction */
 #if IVP_ENABLE_SOFTBODY
     ivp_softbody_handle_t        support_softbody;
     uint32_t                     support_soft_element;
