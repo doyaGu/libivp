@@ -1955,6 +1955,59 @@ IVP_TEST(kcc_low_steps_keep_the_walking_pace)
     ivp_shape_release(floor);
 }
 
+/* On treads that are too shallow to stand on, the edges carry the character. It climbs at
+ * its pace, straight and at an angle, but still not up a ramp that is as steep. */
+IVP_TEST(kcc_shallow_steps_keep_the_walking_pace)
+{
+    static const double k_step[4][2] = { { 0.12, 0.12 }, { 0.15, 0.12 }, { 0.2, 0.12 }, { 0.15, 0.1 } };
+    enum { STEPS = 50 };
+    ivp_shape_t *floor = make_box_shape(60, 0.25, 60);
+    for (int c = 0; c < 16; ++c) {
+        const double rise = k_step[c % 4][0], depth = k_step[c % 4][1];
+        const double pace = (c / 4) % 2 ? 3.0 : 1.0, angle = c / 8 ? 0.6 : 0.0;
+        ivp_shape_t *step = make_box_shape(20, rise * 0.5, 20);
+        ivp_world_t *w = make_yup_world(8u);
+        add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+        for (int i = 0; i < STEPS; ++i) {
+            add_box(w, step, 2u + (uint64_t)i, 21.0 + depth * i, rise * (0.5 + i), 0, 1, true, 0.5);
+        }
+        const ivp_char_h_t ch = add_character(w, 0, 0.92, 0);
+        for (int i = 0; i < 10; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        const double x0 = (double)rider_state(w, ch).position_ws.k[0];
+        walk(w, ch, pace * cos(angle), pace * sin(angle), 0.0);
+        const int psis = (int)(4.5 / (pace * cos(angle)) * 60.0);
+        for (int i = 0; i < psis; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        const ivp_world_char_state_t st = rider_state(w, ch);
+        /* A step takes it up to 0.27 ahead, which it makes up for. */
+        IVP_ASSERT_NEAR((double)st.position_ws.k[0] - x0, pace * cos(angle) * psis / 60.0, 0.3);
+        IVP_ASSERT_TRUE((double)st.position_ws.k[1] > 3.0 * rise / depth);
+        ivp_world_destroy(w);
+        ivp_shape_release(step);
+    }
+
+    const double tilt = 50.0 * 3.14159265358979 / 180.0;
+    ivp_world_t *w = make_yup_world(8u);
+    add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+    ivp_shape_t *ramp = make_box_shape(6, 0.25, 6);
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.shape = ramp;
+    bd.mass = 1;
+    bd.unmovable = true;
+    bd.start_in_simulation = false;
+    bd.position = ivp_vec3r((ivp_real_t)(1.5 + 6.0 * cos(tilt)), (ivp_real_t)(6.0 * sin(tilt) - 0.2), 0);
+    bd.orientation.z = (ivp_real_t)sin(0.5 * tilt);
+    bd.orientation.w = (ivp_real_t)cos(0.5 * tilt);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(ivp_world_create_body(w, &bd, NULL)));
+    const ivp_char_h_t ch = add_character(w, 0, 0.92, 0);
+    walk(w, ch, 2, 0, 0.0);
+    for (int i = 0; i < 200; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_TRUE((double)rider_state(w, ch).position_ws.k[1] < 1.0);
+    ivp_world_destroy(w);
+    ivp_shape_release(ramp);
+    ivp_shape_release(floor);
+}
+
 /* A walking character shoves light crates along at its own pace. */
 IVP_TEST(pushed_crates_keep_walking_pace)
 {
@@ -3488,6 +3541,7 @@ int main(void)
     IVP_REGISTER(kcc_landing_passes_momentum_to_the_ground);
     IVP_REGISTER(kcc_stairs_keep_the_walking_pace);
     IVP_REGISTER(kcc_low_steps_keep_the_walking_pace);
+    IVP_REGISTER(kcc_shallow_steps_keep_the_walking_pace);
     IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
     IVP_REGISTER(pushed_crates_keep_walking_pace);
     IVP_REGISTER(idle_character_does_not_creep_down_a_walkable_slope);

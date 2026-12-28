@@ -1095,11 +1095,15 @@ static void kcc_depenetrate(const ivp_environment_t *env,
 
 /* How far the capsule must reach over the lip of a step to stand on it: its round
  * bottom touches the lip with a walkable normal only then. */
-static double kcc_step_reach(const ivp_char_numeric_t *n)
+static double kcc_sin_max_slope(const ivp_char_numeric_t *n)
 {
     const double sin2_max = 1.0 - n->cos_max_slope * n->cos_max_slope;
-    const double sin_max_slope = sin2_max > 0.0 ? sqrt(sin2_max) : 0.0;
-    return n->skin_width + n->radius * (1.0 - sin_max_slope) + 0.02;
+    return sin2_max > 0.0 ? sqrt(sin2_max) : 0.0;
+}
+
+static double kcc_step_reach(const ivp_char_numeric_t *n)
+{
+    return n->skin_width + n->radius * (1.0 - kcc_sin_max_slope(n)) + 0.02;
 }
 
 /* Climbing a step moves the capsule farther than it walks. It walks slower
@@ -1144,12 +1148,168 @@ static bool kcc_is_low_edge(const ivp_environment_t *env,
     return kcc_dot(face, u) > 0.5 * (1.0 + cos_slope);
 }
 
+/* Lowers the lifted capsule after `fwd`. Does it land on walkable ground? Returns by
+ * how much it is higher than before, or a negative value. */
+static double kcc_step_landing(const ivp_environment_t *env,
+                               const ivp_char_numeric_t *n,
+                               ivp_time_t at_time,
+                               const ivp_query_shape_t *capsule,
+                               const ivp_spatial_filter_t *filter,
+                               const double lifted[3], double up_d,
+                               const double hdir[3], double fwd,
+                               ivp_shapecast_hit_t *hit)
+{
+    const double *const u = n->up_dir_ws;
+    double top[3];
+    ivp_vec3r_t down;
+    ivp_transform_r_t pose;
+    for (int k = 0; k < 3; ++k) {
+        top[k] = lifted[k] + hdir[k] * fwd;
+        down.k[k] = (ivp_real_t)-u[k];
+    }
+    kcc_build_pose(top, u, n->basis_fwd_ws, n->yaw, &pose);
+    if (!ivp_environment_shapecast_at(env, at_time, capsule, &pose, &down,
+                                      (ivp_real_t)(up_d + n->skin_width * 2.0), filter, hit) ||
+        hit->initially_overlapping) {
+        return -1.0;
+    }
+    const double normal[3] = { (double)hit->hit_normal_ws.k[0], (double)hit->hit_normal_ws.k[1],
+                               (double)hit->hit_normal_ws.k[2] };
+    if (kcc_dot(normal, u) < n->cos_max_slope) return -1.0;
+    const double drop = (double)hit->distance - n->skin_width;
+    return up_d - (drop > 0.0 ? drop : 0.0);
+}
+
+/* Finds how far the lifted capsule walks to stand on the tread. */
+static bool kcc_step_onto_tread(const ivp_environment_t *env,
+                                const ivp_char_numeric_t *n,
+                                ivp_time_t at_time,
+                                const ivp_query_shape_t *capsule,
+                                const ivp_spatial_filter_t *filter,
+                                const double lifted[3], double up_d,
+                                const double hdir[3], double hlen, double fwd_d,
+                                double *out_fwd, double *out_climb,
+                                ivp_shapecast_hit_t *out_land_hit)
+{
+    /* 3. Sweep straight down from probe position to verify a walkable flat top. That
+     *    far ahead the capsule may already meet the edge of the next step, above all
+     *    when it climbs stairs at an angle: look closer by then. */
+    const double down_max = up_d + n->skin_width * 2.0;
+    const ivp_vec3r_t dn_v = ivp_vec3r((ivp_real_t)(-n->up_dir_ws[0]),
+                                       (ivp_real_t)(-n->up_dir_ws[1]),
+                                       (ivp_real_t)(-n->up_dir_ws[2]));
+    ivp_transform_r_t pose;
+    ivp_shapecast_hit_t dn_hit;
+    bool walkable = false;
+    for (int probe = 0; probe < 3 && !walkable; ++probe) {
+        const double d = fwd_d * (1.0 - 0.25 * probe);
+        const double over_lip[3] = {
+            lifted[0] + hdir[0] * d,
+            lifted[1] + hdir[1] * d,
+            lifted[2] + hdir[2] * d
+        };
+        kcc_build_pose(over_lip, n->up_dir_ws, n->basis_fwd_ws, n->yaw, &pose);
+        if (!ivp_environment_shapecast_at(env, at_time, capsule, &pose, &dn_v,
+                                          (ivp_real_t)down_max, filter, &dn_hit) ||
+            dn_hit.initially_overlapping) {
+            return false;
+        }
+        const double dn_n[3] = {
+            (double)dn_hit.hit_normal_ws.k[0],
+            (double)dn_hit.hit_normal_ws.k[1],
+            (double)dn_hit.hit_normal_ws.k[2]
+        };
+        walkable = kcc_dot(dn_n, n->up_dir_ws) >= n->cos_max_slope;
+    }
+    if (!walkable) return false;
+
+    double drop_d = (double)dn_hit.distance - n->skin_width;
+    if (drop_d < 0.0) drop_d = 0.0;
+    const double verified_climb = up_d - drop_d;
+    if (!(verified_climb > 1.0e-4) || verified_climb > n->step_height + n->skin_width) {
+        return false;
+    }
+
+    /* 4. Settle at this substep's actual horizontal advance. If the settle sweep
+     *    misses (thin air / gap) or hits a non-walkable rounded corner on the
+     *    step lip, advance just far enough for the capsule's bottom hemisphere
+     *    to reach a genuinely walkable normal (clamped to fwd_d). */
+    const double lip_fwd = kcc_step_reach(n);
+    double actual_fwd = fwd_d < hlen ? fwd_d : hlen;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const double climb = kcc_step_landing(env, n, at_time, capsule, filter, lifted, up_d,
+                                              hdir, actual_fwd, out_land_hit);
+        if (climb > 1.0e-4) {
+            *out_fwd = actual_fwd;
+            *out_climb = climb > verified_climb ? verified_climb : climb;
+            return true;
+        }
+        /* Tiny substep did not clear the rounded step lip yet: nudge over lip */
+        if (attempt == 0 && actual_fwd < lip_fwd && lip_fwd <= fwd_d) {
+            actual_fwd = lip_fwd;
+            continue;
+        }
+        if (attempt <= 1 && actual_fwd < fwd_d) {
+            const double step_fwd = lip_fwd + n->radius * 0.35;
+            const double next_fwd = step_fwd < fwd_d ? step_fwd : fwd_d;
+            if (next_fwd > actual_fwd + 1.0e-4) {
+                actual_fwd = next_fwd;
+                continue;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+/* On stairs with shallow treads the capsule never stands on a tread, only on the edges,
+ * and what is as far ahead as on a wide tread is the edge of the next step. It goes just
+ * far enough for the edge that it touches to carry it. `to_edge` leads from its axis to
+ * the edge, at a right angle to both. A ramp is no flatter there than where it stopped
+ * the capsule, at a slope with the cosine `barrier_cos`. */
+static bool kcc_step_onto_edge(const ivp_environment_t *env,
+                               const ivp_char_numeric_t *n,
+                               ivp_time_t at_time,
+                               const ivp_query_shape_t *capsule,
+                               const ivp_spatial_filter_t *filter,
+                               const double lifted[3], double up_d,
+                               const double hdir[3], double fwd_d, const double to_edge[3],
+                               double barrier_cos,
+                               double *out_fwd, double *out_climb,
+                               ivp_shapecast_hit_t *out_land_hit)
+{
+    const double dist = kcc_len(to_edge);
+    const double toward = kcc_dot(to_edge, hdir);
+    if (!(toward > 0.1 * dist)) return false;
+    const double carried = dist - n->radius * kcc_sin_max_slope(n);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const double fwd = (carried + 0.005 * (double)(1 << attempt)) * dist / toward;
+        if (fwd <= 0.0) continue;
+        if (fwd > fwd_d) return false;
+        const double climb = kcc_step_landing(env, n, at_time, capsule, filter, lifted, up_d,
+                                              hdir, fwd, out_land_hit);
+        const double landing_cos = (double)out_land_hit->hit_normal_ws.k[0] * n->up_dir_ws[0] +
+                                   (double)out_land_hit->hit_normal_ws.k[1] * n->up_dir_ws[1] +
+                                   (double)out_land_hit->hit_normal_ws.k[2] * n->up_dir_ws[2];
+        if (climb > 1.0e-4 && climb <= n->step_height + n->skin_width &&
+            landing_cos > barrier_cos + 0.005) {
+            *out_fwd = fwd;
+            *out_climb = climb;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* `barrier` is the point where the capsule touches what is in its way, and `barrier_cos`
+ * the cosine of the slope there. */
 static bool kcc_try_step_up(const ivp_environment_t *env,
                             const ivp_char_numeric_t *n,
                             ivp_time_t at_time,
                             const ivp_query_shape_t *capsule,
                             const ivp_spatial_filter_t *filter,
                             const double horiz_rem[3],
+                            const double barrier[3], double barrier_cos,
                             double cur_pos[3],
                             double out_new_pos[3],
                             double *out_horiz_consumed,
@@ -1195,102 +1355,22 @@ static bool kcc_try_step_up(const ivp_environment_t *env,
         if (!(fwd_d > 1.0e-3)) return false;
     }
 
-    /* 3. Sweep straight down from probe position to verify a walkable flat top. That
-     *    far ahead the capsule may already meet the edge of the next step, above all
-     *    when it climbs stairs at an angle: look closer by then. */
-    const double down_max = up_d + n->skin_width * 2.0;
-    const ivp_vec3r_t dn_v = ivp_vec3r((ivp_real_t)(-n->up_dir_ws[0]),
-                                       (ivp_real_t)(-n->up_dir_ws[1]),
-                                       (ivp_real_t)(-n->up_dir_ws[2]));
-    ivp_shapecast_hit_t dn_hit;
-    bool walkable = false;
-    for (int probe = 0; probe < 3 && !walkable; ++probe) {
-        const double d = fwd_d * (1.0 - 0.25 * probe);
-        const double over_lip[3] = {
-            lifted[0] + hdir[0] * d,
-            lifted[1] + hdir[1] * d,
-            lifted[2] + hdir[2] * d
-        };
-        kcc_build_pose(over_lip, n->up_dir_ws, n->basis_fwd_ws, n->yaw, &pose);
-        if (!ivp_environment_shapecast_at(env, at_time, capsule, &pose, &dn_v,
-                                          (ivp_real_t)down_max, filter, &dn_hit) ||
-            dn_hit.initially_overlapping) {
-            return false;
-        }
-        const double dn_n[3] = {
-            (double)dn_hit.hit_normal_ws.k[0],
-            (double)dn_hit.hit_normal_ws.k[1],
-            (double)dn_hit.hit_normal_ws.k[2]
-        };
-        walkable = kcc_dot(dn_n, n->up_dir_ws) >= n->cos_max_slope;
-    }
-    if (!walkable) return false;
-
-    double drop_d = (double)dn_hit.distance - n->skin_width;
-    if (drop_d < 0.0) drop_d = 0.0;
-    const double verified_climb = up_d - drop_d;
-    if (!(verified_climb > 1.0e-4) || verified_climb > n->step_height + n->skin_width) {
+    double actual_fwd = 0.0, actual_climb = 0.0;
+    double to_edge[3];
+    for (int k = 0; k < 3; ++k) to_edge[k] = barrier[k] - cur_pos[k];
+    const double above = kcc_dot(to_edge, n->up_dir_ws);
+    for (int k = 0; k < 3; ++k) to_edge[k] -= above * n->up_dir_ws[k];
+    if (!kcc_step_onto_tread(env, n, at_time, capsule, filter, lifted, up_d, hdir, hlen, fwd_d,
+                             &actual_fwd, &actual_climb, out_land_hit) &&
+        !kcc_step_onto_edge(env, n, at_time, capsule, filter, lifted, up_d, hdir, fwd_d, to_edge,
+                            barrier_cos, &actual_fwd, &actual_climb, out_land_hit)) {
         return false;
     }
-
-    /* 4. Settle at this substep's actual horizontal advance. If the settle sweep
-     *    misses (thin air / gap) or hits a non-walkable rounded corner on the
-     *    step lip, advance just far enough for the capsule's bottom hemisphere
-     *    to reach a genuinely walkable normal (clamped to fwd_d). */
-    const double lip_fwd = kcc_step_reach(n);
-    double actual_fwd = fwd_d < hlen ? fwd_d : hlen;
-    ivp_shapecast_hit_t settle_hit = {0};
-    double actual_climb = 0.0;
-    bool settled = false;
-
-    for (int attempt = 0; attempt < 3 && !settled; ++attempt) {
-        double settle_top[3] = {
-            lifted[0] + hdir[0] * actual_fwd,
-            lifted[1] + hdir[1] * actual_fwd,
-            lifted[2] + hdir[2] * actual_fwd
-        };
-        kcc_build_pose(settle_top, n->up_dir_ws, n->basis_fwd_ws, n->yaw, &pose);
-        bool hit_ok = ivp_environment_shapecast_at(env, at_time, capsule, &pose, &dn_v,
-                                                   (ivp_real_t)down_max, filter, &settle_hit) &&
-                      !settle_hit.initially_overlapping;
-        if (hit_ok) {
-            const double sn[3] = {
-                (double)settle_hit.hit_normal_ws.k[0],
-                (double)settle_hit.hit_normal_ws.k[1],
-                (double)settle_hit.hit_normal_ws.k[2]
-            };
-            const double settle_cos = kcc_dot(sn, n->up_dir_ws);
-            double settle_drop = (double)settle_hit.distance - n->skin_width;
-            if (settle_drop < 0.0) settle_drop = 0.0;
-            const double climb = up_d - settle_drop;
-            if (climb > 1.0e-4 && settle_cos >= n->cos_max_slope) {
-                actual_climb = climb > verified_climb ? verified_climb : climb;
-                settled = true;
-                break;
-            }
-        }
-        /* Tiny substep did not clear the rounded step lip yet: nudge over lip */
-        if (attempt == 0 && actual_fwd < lip_fwd && lip_fwd <= fwd_d) {
-            actual_fwd = lip_fwd;
-            continue;
-        }
-        if (attempt <= 1 && actual_fwd < fwd_d) {
-            const double step_fwd = lip_fwd + n->radius * 0.35;
-            const double next_fwd = step_fwd < fwd_d ? step_fwd : fwd_d;
-            if (next_fwd > actual_fwd + 1.0e-4) {
-                actual_fwd = next_fwd;
-                continue;
-            }
-        }
-        return false;
-    }
-    if (!settled) return false;
 
     out_new_pos[0] = cur_pos[0] + hdir[0] * actual_fwd + n->up_dir_ws[0] * actual_climb;
     out_new_pos[1] = cur_pos[1] + hdir[1] * actual_fwd + n->up_dir_ws[1] * actual_climb;
     out_new_pos[2] = cur_pos[2] + hdir[2] * actual_fwd + n->up_dir_ws[2] * actual_climb;
     *out_horiz_consumed = actual_fwd < hlen ? actual_fwd : hlen;
-    *out_land_hit = settle_hit;
     return true;
 }
 
@@ -1551,7 +1631,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
             };
             double stepped_pos[3], consumed = 0.0;
             ivp_shapecast_hit_t step_land;
-            if (kcc_try_step_up(env, n, at_time, &capsule, &filter, horiz_rem,
+            if (kcc_try_step_up(env, n, at_time, &capsule, &filter, horiz_rem, hpt, cos_slope,
                                 n->pos_ws, stepped_pos, &consumed, &step_land)) {
                 n->pos_ws[0] = stepped_pos[0];
                 n->pos_ws[1] = stepped_pos[1];
