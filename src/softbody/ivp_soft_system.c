@@ -612,6 +612,19 @@ ivp_result_t ivp_softbody_create(ivp_environment_t *env,
     return IVP_OK;
 }
 
+static bool soft_fat_aabbs_overlap(const ivp_softbody_inst_t *a,
+                                   const ivp_softbody_inst_t *b)
+{
+    if (a->collision_group != 0 && a->collision_group == b->collision_group) return false;
+    if ((a->layer_mask & b->layer_mask) == 0u) return false;
+    return (double)a->fat_aabb_min.k[0] <= (double)b->fat_aabb_max.k[0] &&
+           (double)a->fat_aabb_max.k[0] >= (double)b->fat_aabb_min.k[0] &&
+           (double)a->fat_aabb_min.k[1] <= (double)b->fat_aabb_max.k[1] &&
+           (double)a->fat_aabb_max.k[1] >= (double)b->fat_aabb_min.k[1] &&
+           (double)a->fat_aabb_min.k[2] <= (double)b->fat_aabb_max.k[2] &&
+           (double)a->fat_aabb_max.k[2] >= (double)b->fat_aabb_min.k[2];
+}
+
 ivp_result_t ivp_softbody_destroy(ivp_environment_t *env, ivp_softbody_handle_t handle)
 {
     ivp_softbody_inst_t *sb = soft_lookup(env, handle);
@@ -637,6 +650,14 @@ ivp_result_t ivp_softbody_destroy(ivp_environment_t *env, ivp_softbody_handle_t 
                 break;
             }
         }
+    }
+
+    /* Others may rest on it. */
+    for (uint32_t i = sys->first_live; i != UINT32_MAX; i = sys->bodies[i].next_live) {
+        ivp_softbody_inst_t *const other = &sys->bodies[i];
+        if (other == sb || !other->is_sleeping || !soft_fat_aabbs_overlap(sb, other)) continue;
+        other->is_sleeping = false;
+        other->calm_time = 0.0f;
     }
 
 #if IVP_ENABLE_CHARACTER
@@ -1201,19 +1222,6 @@ static ivp_mp_bus_ctrl_t *soft_acquire_bus_ctrl(ivp_soft_system_t *sys, uint32_t
     return sys->bus_ctrls[idx];
 }
 
-static bool soft_fat_aabbs_overlap(const ivp_softbody_inst_t *a,
-                                   const ivp_softbody_inst_t *b)
-{
-    if (a->collision_group != 0 && a->collision_group == b->collision_group) return false;
-    if ((a->layer_mask & b->layer_mask) == 0u) return false;
-    return (double)a->fat_aabb_min.k[0] <= (double)b->fat_aabb_max.k[0] &&
-           (double)a->fat_aabb_max.k[0] >= (double)b->fat_aabb_min.k[0] &&
-           (double)a->fat_aabb_min.k[1] <= (double)b->fat_aabb_max.k[1] &&
-           (double)a->fat_aabb_max.k[1] >= (double)b->fat_aabb_min.k[1] &&
-           (double)a->fat_aabb_min.k[2] <= (double)b->fat_aabb_max.k[2] &&
-           (double)a->fat_aabb_max.k[2] >= (double)b->fat_aabb_min.k[2];
-}
-
 static bool soft_cores_share_island(const ivp_core_t *ca, const ivp_core_t *cb)
 {
     if (!ca || !cb) return false;
@@ -1739,7 +1747,7 @@ static float soft_compute_max_strain_rate(const ivp_softbody_inst_t *sb, float i
     return max_sr;
 }
 
-static void soft_update_sleep_state(ivp_environment_t *env, ivp_softbody_inst_t *sb, float dt_psi)
+static void soft_update_calm_time(ivp_environment_t *env, ivp_softbody_inst_t *sb, float dt_psi)
 {
     if (!sb->alive || sb->is_sleeping) return;
     if (sb->wind_drag > IVP_REAL(0.0) || sb->wind_lift > IVP_REAL(0.0)) {
@@ -1764,14 +1772,22 @@ static void soft_update_sleep_state(ivp_environment_t *env, ivp_softbody_inst_t 
     /* Require both low nodal speed AND low element strain rate (<= 0.05 /s) before sleeping */
     if (max_v2 < v_thresh * v_thresh && max_sr < 0.05f) {
         sb->calm_time += dt_psi;
-        /* With rigid bodies awake around it the soft body only stops keeping
-         * them awake, and falls asleep after them. */
-        if (!sb->stepped_in_bus && soft_is_calm(env, sb)) {
-            soft_fall_asleep(sb);
-        }
     } else {
         sb->calm_time = 0.0f;
     }
+}
+
+/* Soft bodies that touch fall asleep together: one that is awake wakes the others up,
+ * and bodies that come to rest at different times would do so in turns for ever.
+ * With rigid bodies awake around it a soft body only stops keeping them awake, and falls
+ * asleep after them (soft_follow_to_sleep). */
+static void soft_group_fall_asleep(const ivp_environment_t *env, ivp_softbody_inst_t *const *group,
+                                   uint32_t count)
+{
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (!group[i]->alive || !soft_is_calm(env, group[i])) return;
+    }
+    for (uint32_t i = 0u; i < count; ++i) soft_fall_asleep(group[i]);
 }
 
 void ivp_soft_system_post_sim_units(ivp_environment_t *env)
@@ -1821,6 +1837,7 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
     const bool any_group_has_chars = false;
 #endif
 
+    uint32_t group_count = 0u;
     if (all_slots && cand && grouped && groups && vis && q
 #if IVP_ENABLE_CHARACTER
         && grouped_chars
@@ -1833,7 +1850,6 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
         }
 
         uint32_t grouped_total = 0u;
-        uint32_t group_count = 0u;
         memset(vis, 0, (size_t)cand_count);
 
         for (uint32_t i = 0u; i < cand_count; ++i) {
@@ -1981,7 +1997,7 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
             soft_compute_aabb(sb, (double)sb->material.thickness + 0.05);
             soft_compute_raycast_aabb(sb);
             ivp_dqbvh_refit_swept(sb, (float)sb->material.thickness);
-            soft_update_sleep_state(env, sb, (float)dt_psi);
+            soft_update_calm_time(env, sb, (float)dt_psi);
         }
         if (sys->event_sink && sb->local_event_count > 0u) {
             for (uint32_t e = 0u; e < sb->local_event_count; ++e) {
@@ -1997,6 +2013,9 @@ void ivp_soft_system_post_sim_units(ivp_environment_t *env)
         sb->overlap_count = 0u;
         sb->active_anchors = NULL;
         sb->active_anchor_count = 0u;
+    }
+    for (uint32_t g = 0u; g < group_count; ++g) {
+        soft_group_fall_asleep(env, grouped + groups[g].start, groups[g].count);
     }
 
     for (uint32_t i = 0u; i < sys->bus_ctrl_count; ++i) {

@@ -2877,6 +2877,67 @@ IVP_TEST(rods_rest_on_each_other)
     ivp_soft_mesh_release(mesh);
 }
 
+/* Crossed flexible rods come to rest at different times, but the pile falls asleep. What
+ * is left of it wakes up and sinks when the lowest rod is taken away. */
+IVP_TEST(piles_of_rods_fall_asleep)
+{
+    enum { RODS = 6 };
+    ivp_compact_surface_t *floor_surface =
+        ivp_build_box_surface(ivp_default_allocator(), 5.0f, 0.5f, 5.0f);
+    ivp_soft_mesh_t *mesh = make_rod_mesh(8u, IVP_REAL(0.05), false);
+    for (int c = 0; c < 3; ++c) {
+        const int count = c == 0 ? 2 : RODS;
+        ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+        ivp_object_template_t ot;
+        ivp_object_template_init(&ot);
+        ivp_surman_polygon_t sm;
+        ivp_surman_polygon_init(&sm, floor_surface);
+        ot.type = IVP_OBJECT_POLYGON;
+        ot.mass = IVP_REAL(1000.0);
+        ot.physical_unmoveable = true;
+        ot.position = ivp_vec3r(0, IVP_REAL(0.5), 0);
+        IVP_ASSERT_NOT_NULL(ivp_environment_create_object(env, &ot, &sm.base));
+        ivp_softbody_handle_t h[RODS];
+        for (int i = 0; i < count; ++i) {
+            ivp_softbody_desc_t d;
+            ivp_softbody_desc_init(&d);
+            d.mesh = mesh;
+            d.material.thickness = IVP_REAL(0.01);
+            d.material.youngs_modulus = c == 1 ? IVP_REAL(1.0e5) : IVP_REAL(1.0e6);
+            d.world_from_mesh.pos = ivp_vec3r(0, IVP_REAL(-0.05) - IVP_REAL(0.08) * (ivp_real_t)i, 0);
+            IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
+        }
+        const ivp_softbody_inst_t *const sb = env->pl->soft_system->bodies;
+        for (int i = 1; i < count; i += 2) { /* turned about their middle */
+            ivp_soft_nodes_soa_t *const n = &env->pl->soft_system->bodies[h[i].slot].nodes;
+            double middle = 0.0;
+            for (uint32_t v = 0u; v < n->count; ++v) middle += (double)n->pos_x[v] / n->count;
+            for (uint32_t v = 0u; v < n->count; ++v) {
+                n->pos_z[v] = (ivp_real_t)((double)n->pos_x[v] - middle);
+                n->pos_x[v] = (ivp_real_t)middle;
+            }
+        }
+        int asleep = 0;
+        for (int k = 0; k < 1000 && asleep < count; ++k) {
+            ivp_environment_simulate_one_psi(env);
+            asleep = 0;
+            for (int i = 0; i < count; ++i) asleep += sb[h[i].slot].is_sleeping;
+        }
+        IVP_ASSERT_EQ(asleep, count);
+        for (int k = 0; k < 20; ++k) ivp_environment_simulate_one_psi(env);
+        for (int i = 0; i < count; ++i) IVP_ASSERT_TRUE(sb[h[i].slot].is_sleeping);
+
+        const double before = (double)sb[h[1].slot].nodes.pos_y[4];
+        IVP_ASSERT_EQ(ivp_softbody_destroy(env, h[0]), IVP_OK);
+        IVP_ASSERT_TRUE(!sb[h[1].slot].is_sleeping);
+        for (int k = 0; k < 60; ++k) ivp_environment_simulate_one_psi(env);
+        IVP_ASSERT_TRUE((double)sb[h[1].slot].nodes.pos_y[4] > before + 0.005);
+        ivp_environment_destroy(env);
+    }
+    ivp_compact_surface_free(ivp_default_allocator(), floor_surface);
+    ivp_soft_mesh_release(mesh);
+}
+
 /* A rod through the given points, which are also its shape at rest */
 static ivp_soft_mesh_t *make_curved_rod_mesh(const ivp_real_t *points, uint32_t count)
 {
@@ -3487,6 +3548,7 @@ int main(void)
     IVP_REGISTER(soft_bodies_never_pass_through_each_other);
     IVP_REGISTER(rods_never_pass_through_each_other);
     IVP_REGISTER(rods_rest_on_each_other);
+    IVP_REGISTER(piles_of_rods_fall_asleep);
     IVP_REGISTER(rod_never_passes_through_itself);
     IVP_REGISTER(ropes_pile_up_on_themselves);
     IVP_REGISTER(bent_rods_do_not_push_themselves_apart);
