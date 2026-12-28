@@ -650,8 +650,15 @@ static inline unsigned sc_boxes_meet(sc_box_t a, sc_box_t b)
 #define SC_NODES_CLEAR 1u
 #define SC_EDGES_CLEAR 2u
 
+static bool sc_turned(const double a[3], const double b[3])
+{
+    const double d = sc_dot(a, b);
+    return d <= 0.0 || 4.0 * d * d <= sc_dot(a, a) * sc_dot(b, b); /* by 60 degrees */
+}
+
 /* Triangles with a common edge cannot cut each other while they open away from it to
- * different sides. Did they fold onto each other at the start or now? */
+ * different sides. Did they fold onto each other at the start or now, or turn so far
+ * that they may have in between? */
 static bool sc_may_fold_over(const ivp_softbody_inst_t *sb, const uint32_t *va, const uint32_t *vb,
                              bool swept)
 {
@@ -679,7 +686,7 @@ static bool sc_may_fold_over(const ivp_softbody_inst_t *sb, const uint32_t *va, 
         }
         if (sc_dot(w[when][0], w[when][1]) > 0.0) return true;
     }
-    return false;
+    return swept && (sc_turned(e[0], e[1]) || sc_turned(w[0][0], w[1][0]) || sc_turned(w[0][1], w[1][1]));
 }
 
 /* How far apart are the boxes of the nodes of two triangles, without the margin,

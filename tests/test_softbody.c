@@ -2739,6 +2739,41 @@ IVP_TEST(crumpled_cloth_stays_untangled_and_comes_to_rest)
     }
 }
 
+/* Two triangles with a common edge open to different sides of it before and after a
+ * substep, but swing through each other in between. */
+IVP_TEST(neighbour_triangles_do_not_swing_through_each_other)
+{
+    ivp_environment_t *env = make_bare_env(0);
+    ivp_softbody_desc_t d;
+    ivp_softbody_desc_init(&d);
+    ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(1, 1, IVP_REAL(0.1), IVP_REAL(0.1), false);
+    d.mesh = mesh;
+    d.material.thickness = IVP_REAL(0.001);
+    d.self_collision = true;
+    ivp_softbody_handle_t h;
+    ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+    IVP_ASSERT_NOT_NULL(sb);
+    /* The nodes 0 and 3 are the edge. */
+    static const double k_start[4][3] = { { 0, 0, 0 }, { -0.03, 0.05, 0.03 }, { 0.06, 0.05, 0.05 }, { 0, 0.1, 0 } };
+    for (int i = 0; i < 4; ++i) {
+        sb->nodes.pos_x[i] = sb->nodes.sub_prev_x[i] = (ivp_real_t)k_start[i][0];
+        sb->nodes.pos_y[i] = sb->nodes.sub_prev_y[i] = (ivp_real_t)k_start[i][1];
+        sb->nodes.pos_z[i] = sb->nodes.sub_prev_z[i] = (ivp_real_t)k_start[i][2];
+    }
+    ivp_soft_self_collision_begin_substep(sb, true, 1);
+    sb->nodes.pos_x[1] = IVP_REAL(0.03);
+    sb->nodes.pos_x[2] = IVP_REAL(-0.06);
+    ivp_soft_solve_self_collisions(sb, false);
+    double tip[2][3];
+    for (int i = 0; i < 2; ++i) {
+        tip[i][0] = (double)(sb->nodes.pos_x[i + 1] - sb->nodes.pos_x[0]);
+        tip[i][2] = (double)(sb->nodes.pos_z[i + 1] - sb->nodes.pos_z[0]);
+    }
+    IVP_ASSERT_TRUE(tip[0][0] * tip[1][2] - tip[0][2] * tip[1][0] < 0.0);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+}
+
 IVP_TEST(rods_keep_their_spin_and_their_length)
 {
     /* Free rod turning about its middle */
@@ -2849,6 +2884,7 @@ int main(void)
     IVP_REGISTER(folded_cloth_gains_no_energy_from_self_collision);
     IVP_REGISTER(folded_cloth_never_passes_through_itself);
     IVP_REGISTER(crumpled_cloth_stays_untangled_and_comes_to_rest);
+    IVP_REGISTER(neighbour_triangles_do_not_swing_through_each_other);
     IVP_REGISTER(rods_keep_their_spin_and_their_length);
     IVP_REGISTER(tear_next_to_an_anchor_leaves_the_rest_attached);
     IVP_REGISTER(tet_volume_never_gains_energy);
