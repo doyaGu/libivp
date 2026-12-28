@@ -247,6 +247,8 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
     }
     if (mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && mesh->tri_count > 0u) {
         SLAB_RESERVE(mesh->tri_count * 3u, float); /* tri_lambda_s */
+        SLAB_RESERVE((size_t)tri_cap * IVP_SOFT_NEAR_PER_TRI, ivp_soft_tri_pair_t); /* near.pairs */
+        SLAB_RESERVE((size_t)ncap * 3u, ivp_real_t); /* near.at */
     }
     if (bends > 0u) {
         SLAB_RESERVE(bends * 4u, uint32_t); /* bend_nodes */
@@ -273,8 +275,8 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
     }
     SLAB_RESERVE(qbvh_nodes, ivp_dqbvh_node_t);
     SLAB_RESERVE(prim_cap > 0u ? prim_cap : 1u, uint32_t);
-    SLAB_RESERVE((size_t)prim_cap * 6u, float); /* qbvh.prim_boxes */
-    SLAB_RESERVE((size_t)ncap * 6u, float);     /* qbvh.node_boxes */
+    SLAB_RESERVE((size_t)prim_cap * IVP_SOFT_BOX_STRIDE, float); /* qbvh.prim_boxes */
+    SLAB_RESERVE((size_t)ncap * IVP_SOFT_BOX_STRIDE, float);     /* qbvh.node_boxes */
 #undef SLAB_RESERVE
 
     off = ivp_soft_align_up(off, IVP_SOFT_SLAB_ALIGN);
@@ -335,6 +337,9 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
     }
     if (mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && mesh->tri_count > 0u) {
         SLAB_TAKE(sb->tri_lambda_s, mesh->tri_count * 3u, float);
+        SLAB_TAKE(sb->near.pairs, (size_t)tri_cap * IVP_SOFT_NEAR_PER_TRI, ivp_soft_tri_pair_t);
+        SLAB_TAKE(sb->near.at, (size_t)ncap * 3u, ivp_real_t);
+        sb->near.cap = tri_cap * IVP_SOFT_NEAR_PER_TRI;
     }
     if (bends > 0u) {
         SLAB_TAKE(sb->bend_nodes, bends * 4u, uint32_t);
@@ -361,8 +366,8 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
     }
     SLAB_TAKE(sb->qbvh.nodes, qbvh_nodes, ivp_dqbvh_node_t);
     SLAB_TAKE(sb->qbvh.prim_indices, prim_cap > 0u ? prim_cap : 1u, uint32_t);
-    SLAB_TAKE(sb->qbvh.prim_boxes, (size_t)prim_cap * 6u, float);
-    SLAB_TAKE(sb->qbvh.node_boxes, (size_t)ncap * 6u, float);
+    SLAB_TAKE(sb->qbvh.prim_boxes, (size_t)prim_cap * IVP_SOFT_BOX_STRIDE, float);
+    SLAB_TAKE(sb->qbvh.node_boxes, (size_t)ncap * IVP_SOFT_BOX_STRIDE, float);
     sb->qbvh.node_cap = qbvh_nodes;
     sb->qbvh.prim_cap = prim_cap > 0u ? prim_cap : 1u;
     sb->qbvh.root_index = -1;

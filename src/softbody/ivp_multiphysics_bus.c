@@ -2072,7 +2072,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
         /* 2. Predict softbody nodal positions + apply wind & gravity */
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
             ivp_softbody_inst_t *sb = sbs[bi];
-            ivp_soft_self_collision_begin_substep(sb);
+            ivp_soft_self_collision_begin_substep(sb, s == 0, substeps - s);
             ivp_soft_apply_wind_forces(sb, h);
             ivp_soft_rod_predict(sb, h);
             const uint32_t nc = sb->nodes.count;

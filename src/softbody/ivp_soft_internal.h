@@ -299,11 +299,34 @@ typedef struct ivp_dqbvh_node {
     uint32_t pad[2];
 } ivp_dqbvh_node_t;
 
+typedef struct ivp_soft_tri_pair {
+    uint32_t a;
+    uint32_t b;
+} ivp_soft_tri_pair_t;
+
+#define IVP_SOFT_NEAR_PER_TRI 24u
+
+/* Self-collision of cloth: the pairs of triangles that can meet while no two nodes
+ * move more than `slack` towards each other. Kept for one PSI at most. */
+typedef struct ivp_soft_near_pairs {
+    ivp_soft_tri_pair_t *pairs;  /* slab: from the front, and from the end those with
+                                  * a common edge */
+    ivp_real_t          *at;     /* slab: x, y and z of all nodes at the time */
+    uint32_t             cap;
+    uint32_t             count;
+    uint32_t             wing_count;
+    double               slack;
+    bool                 valid;
+    bool                 this_substep; /* found in the running substep */
+    int                  substeps_left;
+} ivp_soft_near_pairs_t;
+
 typedef struct ivp_dqbvh {
     ivp_dqbvh_node_t *nodes;         /* points into softbody numeric slab */
     uint32_t         *prim_indices;  /* points into softbody numeric slab */
-    float            *prim_boxes;    /* min and max of each entry of prim_indices */
-    float            *node_boxes;    /* min and max of each node at the last refit */
+    /* Boxes of the last refit, IVP_SOFT_BOX_STRIDE floats each: min, 0, max, 0 */
+    float            *prim_boxes;    /* of each entry of prim_indices */
+    float            *node_boxes;    /* of each node of the body */
     uint32_t          node_count;
     uint32_t          node_cap;
     uint32_t          prim_count;
@@ -401,6 +424,7 @@ typedef struct ivp_softbody_inst {
     uint8_t              *tri_alive;       /* tri_cap (for cloth tearing) */
     uint8_t              *tri_features;  /* self-collision: bits 0-2 nodes, 3-5 edges
                                           * (k, k + 1) that this triangle tests */
+    ivp_soft_near_pairs_t near;
     uint8_t              *node_has_tri;  /* scratch for tri_features */
     float                *tri_lambda_s;    /* 3 * tri_count (cloth in-plane FEM lambdas) */
     uint32_t              active_tri_count;
@@ -585,15 +609,33 @@ uint32_t ivp_dqbvh_calc_max_nodes(uint32_t prim_cap);
 void     ivp_dqbvh_build(ivp_softbody_inst_t *sb);
 void     ivp_dqbvh_refit(ivp_softbody_inst_t *sb, float fat_margin);
 void     ivp_dqbvh_refit_swept(ivp_softbody_inst_t *sb, float fat_margin);
-/* Called for each pair of triangles whose boxes come within 2 * margin of each
- * other. Refits the tree first; `swept` boxes also cover the start of the
- * substep (nodes.interp_*). Boxes are min and max; fn may move nodes, which
- * leaves the boxes behind. */
-typedef void (*ivp_soft_tri_pair_fn)(ivp_softbody_inst_t *sb,
-                                     uint32_t tri_a, const float box_a[6],
-                                     uint32_t tri_b, const float box_b[6], void *user);
+#define IVP_SOFT_BOX_STRIDE 8u
+#define IVP_SOFT_PAIR_BATCH 128u
+
+static inline bool ivp_soft_boxes_meet(const float *a, const float *b)
+{
+#if IVP_ARM64_NEON
+    /* By the signs of the differences: with -frounding-math, clang splits vector
+     * comparisons into scalar ones. */
+    const float32x4_t ab = vsubq_f32(vld1q_f32(b + 4), vld1q_f32(a));
+    const float32x4_t ba = vsubq_f32(vld1q_f32(a + 4), vld1q_f32(b));
+    return vminvq_s32(vorrq_s32(vreinterpretq_s32_f32(ab), vreinterpretq_s32_f32(ba))) >= 0;
+#else
+    return (a[0] <= b[4]) & (b[0] <= a[4]) & (a[1] <= b[5]) & (b[1] <= a[5]) &
+           (a[2] <= b[6]) & (b[2] <= a[6]);
+#endif
+}
+
+/* Finds all pairs of triangles whose boxes come within 2 * margin of each other and
+ * hands them to fn in batches. Refits the tree first; `swept` boxes also cover the
+ * start of the substep (nodes.interp_*). fn may move nodes, which leaves the boxes
+ * behind. */
+typedef void (*ivp_soft_tri_pairs_fn)(ivp_softbody_inst_t *sb, const ivp_soft_tri_pair_t *pairs,
+                                      uint32_t count, void *user);
 void     ivp_dqbvh_visit_self_pairs(ivp_softbody_inst_t *sb, float margin, bool swept,
-                                    ivp_soft_tri_pair_fn fn, void *user);
+                                    ivp_soft_tri_pairs_fn fn, void *user);
+/* Only the boxes of the nodes, not the tree */
+void     ivp_dqbvh_refit_node_boxes(ivp_softbody_inst_t *sb, float margin, bool swept);
 bool     ivp_dqbvh_raycast_interp(const ivp_softbody_inst_t *sb,
                                   const ivp_vec3r_t *start_ws,
                                   const ivp_vec3r_t *dir_unit_ws,
@@ -601,7 +643,7 @@ bool     ivp_dqbvh_raycast_interp(const ivp_softbody_inst_t *sb,
                                   ivp_soft_ray_hit_t *out_hit);
 
 /* ivp_soft_self_collision.c */
-void ivp_soft_self_collision_begin_substep(ivp_softbody_inst_t *sb);
+void ivp_soft_self_collision_begin_substep(ivp_softbody_inst_t *sb, bool first, int substeps_left);
 /* crossings_only: only undo what later solvers of the substep pushed through. */
 void ivp_soft_solve_self_collisions(ivp_softbody_inst_t *sb, bool crossings_only);
 

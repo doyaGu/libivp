@@ -33,25 +33,25 @@ static void dqbvh_refit_nodes(ivp_softbody_inst_t *sb, float margin,
         const ivp_real_t *p = pos[d];
         const ivp_real_t *f = from ? from[d] : p;
         float *box = sb->qbvh.node_boxes + d;
-        for (uint32_t i = 0u; i < sb->nodes.count; ++i, box += 6) {
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i, box += IVP_SOFT_BOX_STRIDE) {
             const float a = (float)p[i], b = (float)f[i];
             box[0] = ivp_soft_canon_f32((a < b ? a : b) - margin);
-            box[3] = ivp_soft_canon_f32((a > b ? a : b) + margin);
+            box[4] = ivp_soft_canon_f32((a > b ? a : b) + margin);
         }
     }
 }
 
-static inline void dqbvh_prim_bounds(const ivp_softbody_inst_t *sb, uint32_t prim_id, float box[6])
+static inline void dqbvh_prim_bounds(const ivp_softbody_inst_t *sb, uint32_t prim_id, float *box)
 {
     const bool rod = sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD;
     const uint32_t n = rod ? 2u : 3u;
     const uint32_t *v = (rod ? sb->mesh->edge_indices : sb->tri_nodes) + (size_t)prim_id * n;
-    memcpy(box, sb->qbvh.node_boxes + (size_t)v[0] * 6u, 6u * sizeof(float));
+    memcpy(box, sb->qbvh.node_boxes + (size_t)v[0] * IVP_SOFT_BOX_STRIDE, IVP_SOFT_BOX_STRIDE * sizeof(float));
     for (uint32_t i = 1u; i < n; ++i) {
-        const float *nb = sb->qbvh.node_boxes + (size_t)v[i] * 6u;
+        const float *nb = sb->qbvh.node_boxes + (size_t)v[i] * IVP_SOFT_BOX_STRIDE;
         for (int d = 0; d < 3; ++d) {
             if (nb[d] < box[d]) box[d] = nb[d];
-            if (nb[d + 3] > box[d + 3]) box[d + 3] = nb[d + 3];
+            if (nb[d + 4] > box[d + 4]) box[d + 4] = nb[d + 4];
         }
     }
 }
@@ -298,11 +298,11 @@ static void dqbvh_refit_impl(ivp_softbody_inst_t *sb, float fat_margin,
                 float bmin[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
                 float bmax[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
                 for (uint32_t i = start; i < start + count; ++i) {
-                    float *box = q->prim_boxes + (size_t)i * 6u;
+                    float *box = q->prim_boxes + (size_t)i * IVP_SOFT_BOX_STRIDE;
                     dqbvh_prim_bounds(sb, q->prim_indices[i], box);
                     for (int d = 0; d < 3; ++d) {
                         if (box[d] < bmin[d]) bmin[d] = box[d];
-                        if (box[d + 3] > bmax[d]) bmax[d] = box[d + 3];
+                        if (box[d + 4] > bmax[d]) bmax[d] = box[d + 4];
                     }
                 }
                 node->min_x[k] = bmin[0];
@@ -380,32 +380,25 @@ void ivp_dqbvh_refit_swept(ivp_softbody_inst_t *sb, float fat_margin)
 
 /* ── Self-collision pair traversal ─ */
 
-static inline int dqbvh_shared_nodes(const uint32_t *tri_nodes, uint32_t ta, uint32_t tb)
-{
-    const uint32_t *va = tri_nodes + (size_t)ta * 3u;
-    const uint32_t *vb = tri_nodes + (size_t)tb * 3u;
-    int n = 0;
-    for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) n += va[i] == vb[j];
-    }
-    return n;
-}
-
 static inline uint32_t dqbvh_overlap_mask_4(const ivp_dqbvh_node_t *node,
                                             float bmin_x, float bmax_x,
                                             float bmin_y, float bmax_y,
                                             float bmin_z, float bmax_z)
 {
 #if IVP_ARM64_NEON
-    uint32x4_t mx = vandq_u32(vcleq_f32(vld1q_f32(node->min_x), vdupq_n_f32(bmax_x)),
-                              vcgeq_f32(vld1q_f32(node->max_x), vdupq_n_f32(bmin_x)));
-    uint32x4_t my = vandq_u32(vcleq_f32(vld1q_f32(node->min_y), vdupq_n_f32(bmax_y)),
-                              vcgeq_f32(vld1q_f32(node->max_y), vdupq_n_f32(bmin_y)));
-    uint32x4_t mz = vandq_u32(vcleq_f32(vld1q_f32(node->min_z), vdupq_n_f32(bmax_z)),
-                              vcgeq_f32(vld1q_f32(node->max_z), vdupq_n_f32(bmin_z)));
-    uint32x4_t hit = vandq_u32(vandq_u32(mx, my), mz);
+    /* A lane misses where one of these is negative, see ivp_soft_boxes_meet. */
+    const float32x4_t x0 = vsubq_f32(vdupq_n_f32(bmax_x), vld1q_f32(node->min_x));
+    const float32x4_t x1 = vsubq_f32(vld1q_f32(node->max_x), vdupq_n_f32(bmin_x));
+    const float32x4_t y0 = vsubq_f32(vdupq_n_f32(bmax_y), vld1q_f32(node->min_y));
+    const float32x4_t y1 = vsubq_f32(vld1q_f32(node->max_y), vdupq_n_f32(bmin_y));
+    const float32x4_t z0 = vsubq_f32(vdupq_n_f32(bmax_z), vld1q_f32(node->min_z));
+    const float32x4_t z1 = vsubq_f32(vld1q_f32(node->max_z), vdupq_n_f32(bmin_z));
+    const uint32x4_t x = vorrq_u32(vreinterpretq_u32_f32(x0), vreinterpretq_u32_f32(x1));
+    const uint32x4_t y = vorrq_u32(vreinterpretq_u32_f32(y0), vreinterpretq_u32_f32(y1));
+    const uint32x4_t z = vorrq_u32(vreinterpretq_u32_f32(z0), vreinterpretq_u32_f32(z1));
+    const uint32x4_t miss = vshrq_n_u32(vorrq_u32(vorrq_u32(x, y), z), 31);
     static const uint32_t bits[4] = { 1u, 2u, 4u, 8u };
-    return vaddvq_u32(vandq_u32(hit, vld1q_u32(bits)));
+    return 15u ^ vaddvq_u32(vmulq_u32(miss, vld1q_u32(bits)));
 #elif IVP_X86_SSE2
     __m128 mx = _mm_and_ps(_mm_cmple_ps(_mm_loadu_ps(node->min_x), _mm_set1_ps(bmax_x)),
                            _mm_cmpge_ps(_mm_loadu_ps(node->max_x), _mm_set1_ps(bmin_x)));
@@ -428,82 +421,12 @@ static inline uint32_t dqbvh_overlap_mask_4(const ivp_dqbvh_node_t *node,
 }
 
 typedef struct dqbvh_self_visit {
-    ivp_softbody_inst_t *sb;
-    bool                 swept;
-    ivp_soft_tri_pair_fn fn;
-    void                *user;
+    ivp_softbody_inst_t  *sb;
+    ivp_soft_tri_pairs_fn fn;
+    void                 *user;
+    uint32_t              count;
+    ivp_soft_tri_pair_t   pairs[IVP_SOFT_PAIR_BATCH];
 } dqbvh_self_visit_t;
-
-/* Triangles with a common edge: do they lie on the same side of it? If not, they
- * open away from each other and cannot cut each other. */
-static bool dqbvh_folded_over(const ivp_softbody_inst_t *sb, uint32_t ta, uint32_t tb,
-                              const ivp_real_t *px, const ivp_real_t *py, const ivp_real_t *pz)
-{
-    const uint32_t *va = sb->tri_nodes + (size_t)ta * 3u;
-    const uint32_t *vb = sb->tri_nodes + (size_t)tb * 3u;
-    uint32_t edge[2] = { va[0], va[0] }, wing[2] = { va[0], vb[0] };
-    int n = 0;
-    for (int i = 0; i < 3; ++i) {
-        if (va[i] == vb[0] || va[i] == vb[1] || va[i] == vb[2]) edge[n++ & 1] = va[i];
-        else wing[0] = va[i];
-    }
-    for (int i = 0; i < 3; ++i) {
-        if (vb[i] != edge[0] && vb[i] != edge[1]) wing[1] = vb[i];
-    }
-    const uint32_t id[3] = { edge[1], wing[0], wing[1] };
-    double v[3][3];
-    for (int i = 0; i < 3; ++i) {
-        v[i][0] = (double)(px[id[i]] - px[edge[0]]);
-        v[i][1] = (double)(py[id[i]] - py[edge[0]]);
-        v[i][2] = (double)(pz[id[i]] - pz[edge[0]]);
-    }
-    double ee = 0.0, ea = 0.0, eb = 0.0, ab = 0.0;
-    for (int k = 0; k < 3; ++k) {
-        ee += v[0][k] * v[0][k];
-        ea += v[0][k] * v[1][k];
-        eb += v[0][k] * v[2][k];
-        ab += v[1][k] * v[2][k];
-    }
-    return ab * ee - ea * eb > 0.0;
-}
-
-static inline bool dqbvh_boxes_meet(const float a[6], const float b[6])
-{
-    return (a[0] <= b[3]) & (b[0] <= a[3]) & (a[1] <= b[4]) & (b[1] <= a[4]) &
-           (a[2] <= b[5]) & (b[2] <= a[5]);
-}
-
-/* Lanes ka and kb of the nodes na and nb are leaves. The boxes are those of the
- * refit: the callback may have moved nodes since. */
-static void dqbvh_visit_leaves(const dqbvh_self_visit_t *v,
-                               const ivp_dqbvh_node_t *na, int ka,
-                               const ivp_dqbvh_node_t *nb, int kb)
-{
-    const ivp_dqbvh_t *q = &v->sb->qbvh;
-    const ivp_soft_nodes_soa_t *n = &v->sb->nodes;
-    const uint32_t *tris = v->sb->tri_nodes;
-    const uint32_t a0 = (uint32_t)(-na->child[ka] - 1);
-    const uint32_t b0 = (uint32_t)(-nb->child[kb] - 1);
-    const uint32_t a1 = a0 + (uint32_t)na->leaf_count[ka];
-    const uint32_t b1 = b0 + (uint32_t)nb->leaf_count[kb];
-    const float leaf_b[6] = { nb->min_x[kb], nb->min_y[kb], nb->min_z[kb],
-                              nb->max_x[kb], nb->max_y[kb], nb->max_z[kb] };
-    for (uint32_t i = a0; i < a1; ++i) {
-        const uint32_t ta = q->prim_indices[i];
-        const float *box_a = q->prim_boxes + (size_t)i * 6u;
-        if (!dqbvh_boxes_meet(box_a, leaf_b)) continue;
-        for (uint32_t j = a0 == b0 ? i + 1u : b0; j < b1; ++j) {
-            const uint32_t tb = q->prim_indices[j];
-            const float *box_b = q->prim_boxes + (size_t)j * 6u;
-            if (!dqbvh_boxes_meet(box_a, box_b)) continue;
-            if (dqbvh_shared_nodes(tris, ta, tb) == 2 &&
-                !dqbvh_folded_over(v->sb, ta, tb, n->pos_x, n->pos_y, n->pos_z) &&
-                !(v->swept && dqbvh_folded_over(v->sb, ta, tb, n->interp_x, n->interp_y,
-                                                n->interp_z))) continue;
-            v->fn(v->sb, ta, box_a, tb, box_b, v->user);
-        }
-    }
-}
 
 static inline uint32_t dqbvh_overlap_lane(const ivp_dqbvh_node_t *node,
                                           const ivp_dqbvh_node_t *of, int k)
@@ -512,8 +435,48 @@ static inline uint32_t dqbvh_overlap_lane(const ivp_dqbvh_node_t *node,
                                 of->min_z[k], of->max_z[k]);
 }
 
+static void dqbvh_flush_pairs(dqbvh_self_visit_t *v)
+{
+    if (v->count > 0u) v->fn(v->sb, v->pairs, v->count, v->user);
+    v->count = 0u;
+}
+
+/* Lanes ka and kb of the nodes na and nb are leaves. */
+static void dqbvh_visit_leaves(dqbvh_self_visit_t *v,
+                               const ivp_dqbvh_node_t *na, int ka,
+                               const ivp_dqbvh_node_t *nb, int kb)
+{
+    const ivp_dqbvh_t *q = &v->sb->qbvh;
+    const uint32_t a0 = (uint32_t)(-na->child[ka] - 1);
+    const uint32_t b0 = (uint32_t)(-nb->child[kb] - 1);
+    const uint32_t a1 = a0 + (uint32_t)na->leaf_count[ka];
+    const uint32_t b1 = b0 + (uint32_t)nb->leaf_count[kb];
+    const float leaf_b[IVP_SOFT_BOX_STRIDE] = {
+        nb->min_x[kb], nb->min_y[kb], nb->min_z[kb], 0.0f,
+        nb->max_x[kb], nb->max_y[kb], nb->max_z[kb], 0.0f
+    };
+    for (uint32_t i = a0; i < a1; ++i) {
+        const float *box_a = q->prim_boxes + (size_t)i * IVP_SOFT_BOX_STRIDE;
+        if (!ivp_soft_boxes_meet(box_a, leaf_b)) continue;
+        uint32_t j = a0 == b0 ? i + 1u : b0;
+        while (j < b1) {
+            /* Which of them meet is hard to predict: no branch on it. */
+            const uint32_t room = IVP_SOFT_PAIR_BATCH - v->count;
+            const uint32_t end = b1 - j < room ? b1 : j + room;
+            uint32_t n = v->count;
+            for (; j < end; ++j) {
+                v->pairs[n].a = q->prim_indices[i];
+                v->pairs[n].b = q->prim_indices[j];
+                n += ivp_soft_boxes_meet(box_a, q->prim_boxes + (size_t)j * IVP_SOFT_BOX_STRIDE);
+            }
+            v->count = n;
+            if (n == IVP_SOFT_PAIR_BATCH) dqbvh_flush_pairs(v);
+        }
+    }
+}
+
 /* Two different subtrees; pa/ka and pb/kb are their lanes in the parent nodes. */
-static void dqbvh_visit_cross(const dqbvh_self_visit_t *v,
+static void dqbvh_visit_cross(dqbvh_self_visit_t *v,
                               const ivp_dqbvh_node_t *pa, int ka,
                               const ivp_dqbvh_node_t *pb, int kb)
 {
@@ -555,7 +518,7 @@ static void dqbvh_visit_cross(const dqbvh_self_visit_t *v,
     }
 }
 
-static void dqbvh_visit_within(const dqbvh_self_visit_t *v, int32_t ni)
+static void dqbvh_visit_within(dqbvh_self_visit_t *v, int32_t ni)
 {
     const ivp_dqbvh_node_t *n = &v->sb->qbvh.nodes[ni];
     for (int i = 0; i < 4; ++i) {
@@ -576,16 +539,29 @@ static void dqbvh_visit_within(const dqbvh_self_visit_t *v, int32_t ni)
 }
 
 void ivp_dqbvh_visit_self_pairs(ivp_softbody_inst_t *sb, float margin, bool swept,
-                                ivp_soft_tri_pair_fn fn, void *user)
+                                ivp_soft_tri_pairs_fn fn, void *user)
 {
     const ivp_real_t *const from[3] = {
         sb->nodes.interp_x, sb->nodes.interp_y, sb->nodes.interp_z
     };
-    const dqbvh_self_visit_t v = { sb, swept, fn, user };
+    dqbvh_self_visit_t v;
+    v.sb = sb;
+    v.fn = fn;
+    v.user = user;
+    v.count = 0u;
     dqbvh_refit_impl(sb, margin, swept ? from : NULL);
     if (sb->qbvh.root_index >= 0 && sb->qbvh.node_count > 0u) {
         dqbvh_visit_within(&v, sb->qbvh.root_index);
+        dqbvh_flush_pairs(&v);
     }
+}
+
+void ivp_dqbvh_refit_node_boxes(ivp_softbody_inst_t *sb, float margin, bool swept)
+{
+    const ivp_real_t *const from[3] = {
+        sb->nodes.interp_x, sb->nodes.interp_y, sb->nodes.interp_z
+    };
+    dqbvh_refit_nodes(sb, margin, swept ? from : NULL);
 }
 
 /* ── AT-interpolated raycast against active triangles or rod capsules ───── */
