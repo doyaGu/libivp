@@ -21,7 +21,7 @@
 #include <string.h>
 
 #define SC_PUSH_PASSES   4   /* passes that push crossing features back */
-#define SC_MAX_PASSES   24   /* the remaining ones move them as one lump */
+#define SC_MAX_PASSES   60   /* the remaining ones move them as one lump; few need many */
 #define SC_REST_GAP     0.1  /* share of the thickness kept by later passes */
 /* Edges held a full thickness apart fight the weave of a crumpled sheet, which
  * then never comes to rest. The nodes keep the thickness. */
@@ -32,6 +32,7 @@
 #define SC_SLACK_MIN    0.1
 #define SC_SLACK_MAX    1.0
 #define SC_CLEAR_GAP    0.01 /* share of the thickness that rules a crossing out */
+#define SC_TOUCH_GAP    1.0e-3 /* and the one that counts as crossing */
 
 typedef struct sc_ctx {
     ivp_softbody_inst_t *a, *b; /* the bodies of the first and the second triangle of a
@@ -154,7 +155,8 @@ static double sc_node_tri_contact(const double x[4][3], sc_contact_t *ct)
 }
 
 /* Closest points of two edges, both inside the edges: contacts at an end are
- * left to the node tests. Returns a negative value otherwise. */
+ * left to the node tests. Returns a negative value otherwise, and no normal for edges
+ * that touch. */
 static double sc_edge_edge_contact(const double x[4][3], sc_contact_t *ct)
 {
     double e1[3], e2[3], r[3];
@@ -177,7 +179,10 @@ static double sc_edge_edge_contact(const double x[4][3], sc_contact_t *ct)
     double d[3];
     for (int k = 0; k < 3; ++k) d[k] = r[k] + e1[k] * u - e2[k] * w;
     const double len = sqrt(sc_dot(d, d));
-    if (len <= 1.0e-9) return -1.0;
+    if (len <= 1.0e-9) {
+        ct->n[0] = ct->n[1] = ct->n[2] = 0.0;
+        return 0.0;
+    }
     for (int k = 0; k < 3; ++k) ct->n[k] = d[k] / len;
     return len;
 }
@@ -531,10 +536,11 @@ static bool sc_stay_apart(const double x0[4][3], const double x1[4][3], bool edg
     return lo - hi > gap;
 }
 
-/* By how much to grow the boxes of the nodes */
+/* By how much to grow the boxes of the nodes. Passes that only look for crossings
+ * still have to find edges that touch. */
 static float sc_box_margin(const ivp_softbody_inst_t *sb, bool keep_apart)
 {
-    return keep_apart ? (float)sb->material.thickness : 0.0f;
+    return (float)((double)sb->material.thickness * (keep_apart ? 1.0 : SC_TOUCH_GAP / SC_EDGE_GAP));
 }
 
 /* Keeps nodes that were moved in their boxes. */
@@ -555,6 +561,29 @@ static void sc_grow_boxes(ivp_softbody_inst_t *const of[4], const uint32_t id[4]
             box[k + 4] = sc_max(box[k + 4], p[k] + margin);
         }
     }
+}
+
+/* Features that end up touching, such as layers that a floor presses into one plane,
+ * may be on either side of each other after rounding. Takes the normal of the contact
+ * `ct` that points to the side the first feature came from. */
+static bool sc_face_start(const double x0[4][3], const double x1[4][3], bool edges,
+                          const sc_contact_t *ct, sc_contact_t *out)
+{
+    const int base = edges ? 0 : 1;
+    double u[3], v[3], side = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        u[k] = x1[edges ? 1 : 2][k] - x1[base][k];
+        v[k] = x1[3][k] - x1[edges ? 2 : 1][k];
+    }
+    *out = *ct;
+    sc_cross(u, v, out->n);
+    const double nn = sc_dot(out->n, out->n);
+    if (nn <= 1.0e-12 * sc_dot(u, u) * sc_dot(v, v)) return false;
+    for (int i = 0; i < 4; ++i) side += out->c[i] * sc_dot(out->n, x0[i]);
+    if (side == 0.0) return false;
+    const double inv = (side > 0.0 ? 1.0 : -1.0) / sqrt(nn);
+    for (int k = 0; k < 3; ++k) out->n[k] *= inv;
+    return true;
 }
 
 typedef enum sc_result { SC_CLEAR, SC_MOVED, SC_CUT } sc_result_t;
@@ -693,7 +722,9 @@ static sc_result_t sc_solve_features(const sc_ctx_t *ctx, const sc_tri_pair_t *t
         if (!sc_stay_apart((const double (*)[3])x0, (const double (*)[3])x1, edges, dist, ct.n,
                            ctx->min_dist * SC_CLEAR_GAP)) {
             sc_contact_t cross;
-            if (sc_find_crossing((const double (*)[3])x0, (const double (*)[3])x1, edges, &cross)) {
+            if (sc_find_crossing((const double (*)[3])x0, (const double (*)[3])x1, edges, &cross) ||
+                (dist >= 0.0 && dist < ctx->min_dist * SC_TOUCH_GAP &&
+                 sc_face_start((const double (*)[3])x0, (const double (*)[3])x1, edges, &ct, &cross))) {
                 if (sc_cut_at_start(ctx, t->va, t->vb)) return SC_CUT;
                 if (!same && sc_leaves_inside(ctx, first, second, t, swap, id, edges, cross.n)) return SC_CLEAR;
                 if (ctx->lump) {
@@ -709,7 +740,7 @@ static sc_result_t sc_solve_features(const sc_ctx_t *ctx, const sc_tri_pair_t *t
         }
     }
     const double want = ctx->min_dist * (edges ? SC_EDGE_GAP : 1.0);
-    if (!ctx->keep_apart || dist < 0.0 || dist >= want) return SC_CLEAR;
+    if (!ctx->keep_apart || dist < 0.0 || (edges && dist == 0.0) || dist >= want) return SC_CLEAR;
     if (!same) {
         /* ivp_soft_push_nodes_out_of_tets does these. */
         if (!edges && second->mesh->kind == IVP_SOFTBODY_TET_VOLUME) return SC_CLEAR;

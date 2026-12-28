@@ -2770,6 +2770,37 @@ IVP_TEST(overlapping_soft_volumes_come_apart)
     ivp_soft_mesh_release(mesh);
 }
 
+/* Layers that something else presses into one plane end a substep exactly touching:
+ * the edges must go back to the side they came from. */
+IVP_TEST(edges_that_end_up_touching_are_moved_apart)
+{
+    ivp_environment_t *env = make_bare_env(0);
+    ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(1, 1, IVP_REAL(0.1), IVP_REAL(0.1), false);
+    ivp_softbody_inst_t *sb[2];
+    ivp_softbody_handle_t h[2];
+    for (int i = 0; i < 2; ++i) {
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.material.thickness = IVP_REAL(0.005);
+        d.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0625) * (ivp_real_t)i, IVP_REAL(0.03125) * (ivp_real_t)i,
+                                          IVP_REAL(0.0625) * (ivp_real_t)i);
+        IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
+    }
+    for (int i = 0; i < 2; ++i) {
+        sb[i] = &env->pl->soft_system->bodies[h[i].slot];
+        memcpy(sb[i]->nodes.sub_prev_x, sb[i]->nodes.pos_x, sb[i]->nodes.count * sizeof(ivp_real_t));
+        memcpy(sb[i]->nodes.sub_prev_y, sb[i]->nodes.pos_y, sb[i]->nodes.count * sizeof(ivp_real_t));
+        memcpy(sb[i]->nodes.sub_prev_z, sb[i]->nodes.pos_z, sb[i]->nodes.count * sizeof(ivp_real_t));
+        ivp_soft_collision_begin_substep(sb[i], false, true, 1);
+    }
+    for (uint32_t k = 0u; k < sb[1]->nodes.count; ++k) sb[1]->nodes.pos_z[k] = IVP_REAL(1.0e-9);
+    ivp_soft_solve_collisions(sb, 2, true);
+    IVP_ASSERT_TRUE(mean_z(sb[1]) - mean_z(sb[0]) > 1.0e-4);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+}
+
 /* The halves of a large folded sheet slam shut: far more triangles come close
  * than a fixed pair list held, and they cross a layer within one PSI. */
 IVP_TEST(folded_cloth_never_passes_through_itself)
@@ -3008,6 +3039,7 @@ int main(void)
     IVP_REGISTER(folded_cloth_gains_no_energy_from_self_collision);
     IVP_REGISTER(soft_bodies_never_pass_through_each_other);
     IVP_REGISTER(overlapping_soft_volumes_come_apart);
+    IVP_REGISTER(edges_that_end_up_touching_are_moved_apart);
     IVP_REGISTER(folded_cloth_never_passes_through_itself);
     IVP_REGISTER(crumpled_cloth_stays_untangled_and_comes_to_rest);
     IVP_REGISTER(neighbour_triangles_do_not_swing_through_each_other);
