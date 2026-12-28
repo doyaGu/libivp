@@ -3278,6 +3278,101 @@ IVP_TEST(cloth_gets_out_of_hollow_soft_volumes)
     }
 }
 
+/* So do rods that start in a cube, a U or a ring, calmly: through the whole body, with one
+ * end in it, and inside of it. */
+IVP_TEST(rods_that_start_inside_a_soft_volume_get_out)
+{
+    static const struct {
+        int segments;
+        double length, x, y, z, turn; /* of a segment; the middle; around z */
+    } rods[4] = {
+        { 12, 0.05, 0.01, 0.02, 0.01, 0.5 }, { 8, 0.05, 0.15, 0.03, 0.02, 0.2 },
+        { 3, 0.04, 0.01, 0.02, 0.01, 1.0 }, { 1, 0.5, -0.02, 0.03, 0.01, 0.7 }
+    };
+    for (int c = 0; c < 12; ++c) {
+        const int n = c < 4 ? 3 : 4;
+        uint8_t full[4 * 4 * 4];
+        for (int i = 0; i < n * n * n; ++i) {
+            const int x = i % n, y = i / n % n;
+            const bool slot = (x == 1 || x == 2) && (c < 8 ? y < 3 : y == 1 || y == 2);
+            full[i] = c >= 4 && slot ? 0u : 1u;
+        }
+        ivp_result_t res = IVP_OK;
+        ivp_soft_mesh_t *mesh[2] = {
+            ivp_soft_mesh_create_from_voxel_grid(full, n, n, n, IVP_REAL(0.08), false, &res),
+            make_rod_mesh((uint32_t)rods[c % 4].segments, (ivp_real_t)rods[c % 4].length, false)
+        };
+        IVP_ASSERT_NOT_NULL(mesh[0]);
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_softbody_inst_t *sb[2];
+        ivp_softbody_handle_t h[2];
+        for (int i = 0; i < 2; ++i) {
+            ivp_softbody_desc_t d;
+            ivp_softbody_desc_init(&d);
+            d.mesh = mesh[i];
+            d.material.thickness = IVP_REAL(0.008);
+            d.material.youngs_modulus = i ? IVP_REAL(1.0e6) : IVP_REAL(1.0e5);
+            if (i) {
+                const double turn = rods[c % 4].turn;
+                d.world_from_mesh.rot.rows[0] = ivp_vec3r((ivp_real_t)cos(turn), (ivp_real_t)-sin(turn), 0);
+                d.world_from_mesh.rot.rows[1] = ivp_vec3r((ivp_real_t)sin(turn), (ivp_real_t)cos(turn), 0);
+            }
+            IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
+        }
+        for (int i = 0; i < 2; ++i) sb[i] = &env->pl->soft_system->bodies[h[i].slot];
+        double mid[2][3] = { { 0.0 } };
+        for (int i = 0; i < 2; ++i) {
+            for (uint32_t v = 0u; v < sb[i]->nodes.count; ++v) {
+                mid[i][0] += (double)sb[i]->nodes.pos_x[v] / sb[i]->nodes.count;
+                mid[i][1] += (double)sb[i]->nodes.pos_y[v] / sb[i]->nodes.count;
+                mid[i][2] += (double)sb[i]->nodes.pos_z[v] / sb[i]->nodes.count;
+            }
+        }
+        /* In the hollow ones, through the arm at the side */
+        const double side = c >= 4 ? 0.12 : 0.0;
+        for (uint32_t v = 0u; v < sb[1]->nodes.count; ++v) {
+            sb[1]->nodes.pos_x[v] += (ivp_real_t)(mid[0][0] - mid[1][0] + rods[c % 4].x - side);
+            sb[1]->nodes.pos_y[v] += (ivp_real_t)(mid[0][1] - mid[1][1] + rods[c % 4].y);
+            sb[1]->nodes.pos_z[v] += (ivp_real_t)(mid[0][2] - mid[1][2] + rods[c % 4].z);
+        }
+        IVP_ASSERT_TRUE(c % 4 == 2 || count_cuts(sb[1], sb[0]) > 0);
+        double fastest = 0.0;
+        for (int k = 0; k < 100; ++k) {
+            ivp_environment_simulate_one_psi(env);
+            for (int i = 0; i < 2; ++i) {
+                for (uint32_t v = 0u; v < sb[i]->nodes.count; ++v) {
+                    const double x = sb[i]->nodes.vel_x[v], y = sb[i]->nodes.vel_y[v], z = sb[i]->nodes.vel_z[v];
+                    fastest = fmax(fastest, x * x + y * y + z * z);
+                }
+            }
+        }
+        IVP_ASSERT_EQ(count_cuts(sb[1], sb[0]), 0);
+        double lo[2][3], hi[2][3];
+        for (int i = 0; i < 2; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                lo[i][k] = 1.0e9;
+                hi[i][k] = -1.0e9;
+            }
+            for (uint32_t v = 0u; v < sb[i]->nodes.count; ++v) {
+                const double p[3] = { (double)sb[i]->nodes.pos_x[v], (double)sb[i]->nodes.pos_y[v],
+                                      (double)sb[i]->nodes.pos_z[v] };
+                for (int k = 0; k < 3; ++k) {
+                    lo[i][k] = fmin(lo[i][k], p[k]);
+                    hi[i][k] = fmax(hi[i][k], p[k]);
+                }
+            }
+        }
+        if (c == 2) { /* it started inside, where it cuts nothing */
+            bool apart = false;
+            for (int k = 0; k < 3; ++k) apart = apart || lo[1][k] > hi[0][k] || hi[1][k] < lo[0][k];
+            IVP_ASSERT_TRUE(apart);
+        }
+        IVP_ASSERT_TRUE(fastest < 8.0 * 8.0);
+        ivp_environment_destroy(env);
+        for (int i = 0; i < 2; ++i) ivp_soft_mesh_release(mesh[i]);
+    }
+}
+
 /* Layers that something else presses into one plane end a substep exactly touching:
  * the edges must go back to the side they came from. */
 IVP_TEST(edges_that_end_up_touching_are_moved_apart)
@@ -3555,6 +3650,7 @@ int main(void)
     IVP_REGISTER(overlapping_soft_volumes_come_apart);
     IVP_REGISTER(cloth_that_starts_inside_a_soft_volume_gets_out);
     IVP_REGISTER(cloth_gets_out_of_hollow_soft_volumes);
+    IVP_REGISTER(rods_that_start_inside_a_soft_volume_get_out);
     IVP_REGISTER(edges_that_end_up_touching_are_moved_apart);
     IVP_REGISTER(folded_cloth_never_passes_through_itself);
     IVP_REGISTER(crumpled_cloth_stays_untangled_and_comes_to_rest);

@@ -1679,10 +1679,10 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
         const float lam = best_pen / w_eff;
         moved = true;
 
-        /* A cloth that was much too close before the substep, as when it comes out of the
+        /* A cloth or a rod that was much too close before the substep, as when it comes out of the
          * body, does not gain speed: the previous positions move along. */
         float quiet = 0.0f;
-        if (sb_v->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL) {
+        if (sb_v->mesh->kind != IVP_SOFTBODY_TET_VOLUME) {
             float gap = 0.0f;
             for (int k = 0; k < 3; ++k) {
                 const uint32_t v = best_tri[k];

@@ -13,7 +13,7 @@
  *
  * Two bodies are treated like two parts of one cloth, whatever they are made of. A
  * tetrahedral body also has an inside: bodies that already overlap may leave it, and a
- * cloth is led out of it, all in one direction.
+ * cloth or rod is led out of it, all in one direction.
  * A rod takes part with its segments. Two rods are round: their center lines keep the
  * sum of the radii apart, and may not come much closer on their way either, since lines
  * that are parallel never cross. A rod meets itself in the same way, except where it is
@@ -54,7 +54,7 @@ typedef struct sc_ctx {
     ivp_softbody_inst_t *a, *b; /* the bodies of the first and the second triangle of a
                                  * pair; the same one for self-collision */
     int *overlap;        /* of two bodies at the start of the substep, -1 if not known yet */
-    const ivp_softbody_inst_t *led; /* the cloth of the two that is led out of the other body */
+    const ivp_softbody_inst_t *led; /* the cloth or rod that is led out of the other body */
     bool        led_through; /* it did not get out: nothing holds any of it back */
     double min_dist;
     double friction;
@@ -712,7 +712,7 @@ static bool sc_leaves_inside(const sc_ctx_t *ctx, const ivp_softbody_inst_t *fir
 }
 
 /* Would moving the features apart along n, from the second to the first one, put a part
- * of a cloth back that is led out of the other body? */
+ * of a cloth or rod back that is led out of the other body? */
 static bool sc_holds_back(const sc_ctx_t *ctx, const ivp_softbody_inst_t *first,
                           const uint32_t id[4], bool edges, const double n[3])
 {
@@ -1524,15 +1524,15 @@ static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool cross
     }
 }
 
-/* ── Cloth that is stuck in a tetrahedral body ── */
+/* ── Cloth and rods that are stuck in a tetrahedral body ── */
 
 /* Each node by itself would leave through the nearest face, some of them on one side
- * and some on the other, and the cloth would stay in between. All of what is inside
- * goes the same way instead: the one of the outward normals of the surface along which
- * the way out is the shortest. The nodes that move are marked in node_has_tri.
+ * and some on the other, and the cloth or rod would stay in between. All of what is
+ * inside goes the same way instead: the one of the outward normals of the surface along
+ * which the way out is the shortest. The nodes that move are marked in node_has_tri.
  *
- * In a hollow body the rest of the cloth can be stopped by another part of the body, or
- * the shortest way changes to and fro. If the cloth is still inside after the distance
+ * In a hollow body the rest of it can be stopped by another part of the body, or
+ * the shortest way changes to and fro. If it is still inside after the distance
  * that it had to go, it keeps to one way, and all of it passes through the body. */
 #define SC_WAYS         48
 #define SC_WAY_SPREAD   0.95 /* cosine between normals that count as the same */
@@ -1542,9 +1542,9 @@ static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool cross
 #define SC_LEAVE_STEP   0.1  /* share of the distance to keep, in a substep */
 
 typedef struct sc_way_out {
-    sc_ctx_t        ctx; /* the cloth is the first body */
+    sc_ctx_t        ctx; /* what is stuck is the first body */
     double          way[SC_WAYS][3];
-    double          inner[SC_WAYS]; /* where the cloth starts along it, */
+    double          inner[SC_WAYS]; /* where it starts along it, */
     double          outer[SC_WAYS]; /* and where the body ends */
     int             count;
     double          o[3];
@@ -1576,7 +1576,7 @@ static bool sc_add_cut(sc_way_out_t *w, const double p[3], const double q[3], co
     return true;
 }
 
-static void sc_mark_cut(ivp_softbody_inst_t *cloth, const ivp_soft_tri_pair_t *pairs,
+static void sc_mark_cut(ivp_softbody_inst_t *thin, const ivp_soft_tri_pair_t *pairs,
                         uint32_t count, void *user)
 {
     sc_way_out_t *const w = (sc_way_out_t *)user;
@@ -1585,7 +1585,7 @@ static void sc_mark_cut(ivp_softbody_inst_t *cloth, const ivp_soft_tri_pair_t *p
         const sc_tri_pair_t t = sc_pair_nodes(&w->ctx, &pairs[p], segment);
         double a[3][3], b[3][3];
         for (int i = 0; i < 3; ++i) {
-            sc_start(cloth, t.va[i], a[i]);
+            sc_start(thin, t.va[i], a[i]);
             sc_start(w->ctx.b, t.vb[i], b[i]);
             for (int k = 0; k < 3; ++k) {
                 a[i][k] -= w->o[k];
@@ -1598,7 +1598,7 @@ static void sc_mark_cut(ivp_softbody_inst_t *cloth, const ivp_soft_tri_pair_t *p
             cut |= sc_add_cut(w, a[i], a[j], (const double (*)[3])b);
             cut |= sc_add_cut(w, b[i], b[j], (const double (*)[3])a);
         }
-        for (int i = 0; cut && i < 3; ++i) cloth->node_has_tri[t.va[i]] = 1u;
+        for (int i = 0; cut && i < 3; ++i) thin->node_has_tri[t.va[i]] = 1u;
     }
 }
 
@@ -1681,35 +1681,39 @@ static void sc_move_along(ivp_softbody_inst_t *sb, const uint8_t *marks, const d
     sb->moved = true;
 }
 
-/* Leads what is inside a step out of the body. The boxes of both trees cover the start
- * of the substep. */
-static void sc_lead_out(const sc_ctx_t *ctx, ivp_softbody_inst_t *cloth, ivp_softbody_inst_t *body)
+/* Leads what is inside of a cloth or rod a step out of the body. The boxes of both trees
+ * cover the start of the substep. */
+static void sc_lead_out(const sc_ctx_t *ctx, ivp_softbody_inst_t *thin, ivp_softbody_inst_t *body)
 {
     sc_way_out_t w;
     w.ctx = *ctx;
-    w.ctx.a = cloth;
+    w.ctx.a = thin;
     w.ctx.b = body;
     w.count = 0;
     sc_start(body, 0u, w.o);
     sc_find_ways(&w);
-    uint8_t *const marks = cloth->node_has_tri;
-    memset(marks, 0, (size_t)cloth->nodes.count);
-    ivp_dqbvh_visit_body_pairs(cloth, body, sc_mark_cut, &w);
-    for (uint32_t v = 0u; v < cloth->nodes.count; ++v) {
-        if (!sc_node_starts_inside(cloth, v, body)) continue;
+    uint8_t *const marks = thin->node_has_tri;
+    memset(marks, 0, (size_t)thin->nodes.count);
+    if (thin->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+        ivp_dqbvh_visit_rod_pairs(thin, body, sc_mark_cut, &w);
+    } else {
+        ivp_dqbvh_visit_body_pairs(thin, body, sc_mark_cut, &w);
+    }
+    for (uint32_t v = 0u; v < thin->nodes.count; ++v) {
+        if (!sc_node_starts_inside(thin, v, body)) continue;
         double p[3];
-        sc_start(cloth, v, p);
+        sc_start(thin, v, p);
         for (int k = 0; k < 3; ++k) p[k] -= w.o[k];
         sc_add_inner_point(&w, p);
         marks[v] = 1u;
     }
     if (w.count == 0) return;
-    const bool again = cloth->led_from_before == body->slot + 1u;
+    const bool again = thin->led_from_before == body->slot + 1u;
     int best = 0;
     double shortest = 1.0e30;
     for (int i = 0; i < w.count; ++i) {
         double length = w.outer[i] - w.inner[i];
-        if (again && cloth->led_left < 0.0 && sc_dot(w.way[i], cloth->led_way) > SC_WAY_SAME) {
+        if (again && thin->led_left < 0.0 && sc_dot(w.way[i], thin->led_way) > SC_WAY_SAME) {
             length *= SC_WAY_KEPT;
         }
         if (length < shortest) {
@@ -1718,20 +1722,20 @@ static void sc_lead_out(const sc_ctx_t *ctx, ivp_softbody_inst_t *cloth, ivp_sof
         }
     }
     const double step = SC_LEAVE_STEP * ctx->min_dist;
-    cloth->led_left = again ? cloth->led_left - step : SC_WAY_TRIED * shortest;
+    thin->led_left = again ? thin->led_left - step : SC_WAY_TRIED * shortest;
     const double *const way = w.way[best];
-    cloth->led_from = body->slot + 1u;
-    memcpy(cloth->led_way, way, sizeof(cloth->led_way));
+    thin->led_from = body->slot + 1u;
+    memcpy(thin->led_way, way, sizeof(thin->led_way));
 
     double mc, mb;
-    const double uc = sc_mean_motion(cloth, marks, way, &mc);
+    const double uc = sc_mean_motion(thin, marks, way, &mc);
     const double ub = sc_mean_motion(body, NULL, way, &mb);
-    double share; /* of the cloth in what they move apart */
+    double share; /* of the thin one in what they move apart */
     if (mc > 0.0) share = mb > 0.0 ? mb / (mc + mb) : 1.0;
     else if (mb > 0.0) share = 0.0;
     else return;
     const double push = uc < ub ? ub - uc : 0.0; /* it does not go farther in */
-    if (share > 0.0) sc_move_along(cloth, marks, way, step * share, push * share);
+    if (share > 0.0) sc_move_along(thin, marks, way, step * share, push * share);
     if (share < 1.0) sc_move_along(body, NULL, way, -step * (1.0 - share), -push * (1.0 - share));
 }
 
@@ -1772,20 +1776,20 @@ static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, in
     ctx.overlap = &overlap;
     ctx.margin = 0.5f * (sc_box_margin(a, ctx.keep_apart) + sc_box_margin(b, ctx.keep_apart));
     ivp_softbody_inst_t *const both[2] = { a, b };
-    const int cloth = a->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL ? 0 : 1;
-    if (both[cloth]->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL &&
-        both[1 - cloth]->mesh->kind == IVP_SOFTBODY_TET_VOLUME) {
+    const int thin = a->mesh->kind != IVP_SOFTBODY_TET_VOLUME ? 0 : 1;
+    if (both[thin]->mesh->kind != IVP_SOFTBODY_TET_VOLUME &&
+        both[1 - thin]->mesh->kind == IVP_SOFTBODY_TET_VOLUME) {
         /* Out of one body after the other */
-        if (ctx.keep_apart && both[cloth]->led_from == 0u) {
+        if (ctx.keep_apart && both[thin]->led_from == 0u) {
             sc_update_boxes(both, false, true);
             if (sc_overlap_at_start(&ctx)) {
-                sc_lead_out(&ctx, both[cloth], both[1 - cloth]);
+                sc_lead_out(&ctx, both[thin], both[1 - thin]);
                 a->boxes_margin = b->boxes_margin = -1.0f;
             }
         }
-        if (both[cloth]->led_from == both[1 - cloth]->slot + 1u) {
-            ctx.led = both[cloth];
-            ctx.led_through = both[cloth]->led_left < 0.0;
+        if (both[thin]->led_from == both[1 - thin]->slot + 1u) {
+            ctx.led = both[thin];
+            ctx.led_through = both[thin]->led_left < 0.0;
         }
     }
     if (ctx.keep_apart) {

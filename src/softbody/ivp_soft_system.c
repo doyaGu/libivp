@@ -243,8 +243,8 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
         SLAB_RESERVE(tri_cap, uint32_t);      /* tri_owner_tet */
         SLAB_RESERVE(tri_cap, uint8_t);       /* tri_alive */
         SLAB_RESERVE(tri_cap, uint8_t);       /* tri_features */
-        SLAB_RESERVE(ncap, uint8_t);          /* node_has_tri */
     }
+    if (prim_cap > 0u) SLAB_RESERVE(ncap, uint8_t); /* node_has_tri */
     if (mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && mesh->tri_count > 0u) {
         SLAB_RESERVE(mesh->tri_count * 3u, float); /* tri_lambda_s */
         SLAB_RESERVE((size_t)tri_cap * IVP_SOFT_NEAR_PER_TRI, ivp_soft_tri_pair_t); /* near.pairs */
@@ -335,8 +335,8 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
         SLAB_TAKE(sb->tri_owner_tet, tri_cap, uint32_t);
         SLAB_TAKE(sb->tri_alive, tri_cap, uint8_t);
         SLAB_TAKE(sb->tri_features, tri_cap, uint8_t);
-        SLAB_TAKE(sb->node_has_tri, ncap, uint8_t);
     }
+    if (prim_cap > 0u) SLAB_TAKE(sb->node_has_tri, ncap, uint8_t);
     if (mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && mesh->tri_count > 0u) {
         SLAB_TAKE(sb->tri_lambda_s, mesh->tri_count * 3u, float);
         SLAB_TAKE(sb->near.pairs, (size_t)tri_cap * IVP_SOFT_NEAR_PER_TRI, ivp_soft_tri_pair_t);

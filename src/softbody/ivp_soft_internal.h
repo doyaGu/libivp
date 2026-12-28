@@ -433,7 +433,7 @@ typedef struct ivp_softbody_inst {
     bool                  moved, moved_before;
     float                 boxes_margin;
     float                 swept_box[8];
-    /* The slot + 1 of the tetrahedral body that this cloth is led out of in this
+    /* The slot + 1 of the tetrahedral body that this cloth or rod is led out of in this
      * substep and in the last one, or 0, and the direction. node_has_tri marks the nodes.
      * led_left is the distance after which it should be out. */
     uint32_t              led_from, led_from_before;
