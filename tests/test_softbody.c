@@ -2743,6 +2743,140 @@ IVP_TEST(soft_bodies_never_pass_through_each_other)
     for (int i = 0; i < KINDS; ++i) ivp_soft_mesh_release(meshes[i]);
 }
 
+/* Least distance between the center lines of two rods, from points along each segment */
+static double rod_gap(const ivp_softbody_inst_t *a, const ivp_softbody_inst_t *b)
+{
+    double least = 1.0e30;
+    for (uint32_t i = 0u; i < a->mesh->edge_count * 10u + 1u; ++i) {
+        const uint32_t p = i / 10u < a->mesh->edge_count ? i / 10u : a->mesh->edge_count - 1u;
+        const double s = i / 10.0 - p;
+        const double x[3] = {
+            (double)a->nodes.pos_x[p] * (1.0 - s) + (double)a->nodes.pos_x[p + 1u] * s,
+            (double)a->nodes.pos_y[p] * (1.0 - s) + (double)a->nodes.pos_y[p + 1u] * s,
+            (double)a->nodes.pos_z[p] * (1.0 - s) + (double)a->nodes.pos_z[p + 1u] * s
+        };
+        for (uint32_t j = 0u; j < b->mesh->edge_count; ++j) {
+            const double q[3] = { (double)b->nodes.pos_x[j], (double)b->nodes.pos_y[j],
+                                  (double)b->nodes.pos_z[j] };
+            const double e[3] = { (double)b->nodes.pos_x[j + 1u] - q[0], (double)b->nodes.pos_y[j + 1u] - q[1],
+                                  (double)b->nodes.pos_z[j + 1u] - q[2] };
+            double t = 0.0, d2 = 0.0;
+            for (int k = 0; k < 3; ++k) t += (x[k] - q[k]) * e[k];
+            t /= e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+            t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+            for (int k = 0; k < 3; ++k) d2 += (x[k] - q[k] - t * e[k]) * (x[k] - q[k] - t * e[k]);
+            least = fmin(least, sqrt(d2));
+        }
+    }
+    return least;
+}
+
+static double middle_z(const ivp_softbody_inst_t *rod)
+{
+    const uint32_t last = rod->nodes.count - 1u;
+    return 0.5 * ((double)rod->nodes.pos_z[last / 2u] + (double)rod->nodes.pos_z[(last + 1u) / 2u]);
+}
+
+/* Two rods fly at each other, side by side or crossed. They have to stop each other,
+ * unless they are in the same collision group. */
+IVP_TEST(rods_never_pass_through_each_other)
+{
+    for (int c = 0; c < 16; ++c) {
+        const bool crossed = (c & 1) != 0, fast = (c & 2) != 0, stiff = (c & 4) != 0, group = (c & 8) != 0;
+        const uint32_t segs = stiff ? 1u : 8u;
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_soft_mesh_t *mesh = make_rod_mesh(segs, IVP_REAL(0.4) / (ivp_real_t)segs, false);
+        ivp_softbody_inst_t *sb[2];
+        ivp_softbody_handle_t h[2];
+        for (int i = 0; i < 2; ++i) {
+            ivp_softbody_desc_t d;
+            ivp_softbody_desc_init(&d);
+            d.mesh = mesh;
+            d.material.thickness = IVP_REAL(0.01);
+            d.collision_group = group ? 7 : 0;
+            sb[i] = make_bare_soft(env, &d, &h[i]);
+            IVP_ASSERT_NOT_NULL(sb[i]);
+        }
+        for (int i = 0; i < 2; ++i) {
+            const double turn = crossed && i ? 1.2 : 0.0, side = i ? 1.0 : -1.0;
+            for (uint32_t k = 0u; k < sb[i]->nodes.count; ++k) {
+                const double x = (double)sb[i]->nodes.pos_x[k] - 0.2;
+                sb[i]->nodes.pos_x[k] = (ivp_real_t)(x * cos(turn));
+                sb[i]->nodes.pos_y[k] = (ivp_real_t)(x * sin(turn));
+                sb[i]->nodes.pos_z[k] = (ivp_real_t)(0.2 * side);
+                sb[i]->nodes.vel_z[k] = (float)(-side * (fast ? 20.0 : 5.0));
+            }
+        }
+        for (int i = 0; i < 30; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            if (group) continue;
+            IVP_ASSERT_TRUE(rod_gap(sb[0], sb[1]) > 0.01);
+            /* The middles have met. Later, crossed rods swing around each other. */
+            if (i == (fast ? 1 : 4)) IVP_ASSERT_TRUE(middle_z(sb[0]) < middle_z(sb[1]));
+        }
+        if (group) {
+            IVP_ASSERT_TRUE(mean_z(sb[0]) > 1.0);
+        } else {
+            IVP_ASSERT_TRUE(fabs(mean_z(sb[0])) < 0.6 && fabs(mean_z(sb[1])) < 0.6);
+        }
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
+/* Rods that fall onto each other stay on top of each other and come to rest, and rods
+ * that start in the same place come apart without gaining speed. */
+IVP_TEST(rods_rest_on_each_other)
+{
+    ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+    ivp_object_template_t ot;
+    ivp_object_template_init(&ot);
+    ivp_compact_surface_t *floor_surface =
+        ivp_build_box_surface(ivp_default_allocator(), 5.0f, 0.5f, 5.0f);
+    ivp_surman_polygon_t sm;
+    ivp_surman_polygon_init(&sm, floor_surface);
+    ot.type = IVP_OBJECT_POLYGON;
+    ot.mass = IVP_REAL(1000.0);
+    ot.physical_unmoveable = true;
+    ot.position = ivp_vec3r(0, IVP_REAL(0.5), 0);
+    IVP_ASSERT_NOT_NULL(ivp_environment_create_object(env, &ot, &sm.base));
+    ivp_soft_mesh_t *mesh = make_rod_mesh(8u, IVP_REAL(0.05), false);
+    ivp_softbody_inst_t *sb[3];
+    ivp_softbody_handle_t h[3];
+    for (int i = 0; i < 3; ++i) {
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.material.thickness = IVP_REAL(0.01);
+        d.world_from_mesh.pos = ivp_vec3r(0, IVP_REAL(-0.05) - IVP_REAL(0.08) * (ivp_real_t)i, 0);
+        sb[i] = make_bare_soft(env, &d, &h[i]);
+        IVP_ASSERT_NOT_NULL(sb[i]);
+    }
+    for (int i = 0; i < 400; ++i) ivp_environment_simulate_one_psi(env);
+    for (int i = 0; i < 3; ++i) {
+        IVP_ASSERT_TRUE(sb[i]->is_sleeping);
+        IVP_ASSERT_NEAR((double)sb[i]->nodes.pos_y[4], -0.01 - 0.02 * i, 0.002);
+        if (i) IVP_ASSERT_TRUE(rod_gap(sb[i - 1], sb[i]) > 0.019);
+    }
+    ivp_environment_destroy(env);
+    ivp_compact_surface_free(ivp_default_allocator(), floor_surface);
+
+    env = make_bare_env(0);
+    for (int i = 0; i < 2; ++i) {
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.material.thickness = IVP_REAL(0.01);
+        sb[i] = make_bare_soft(env, &d, &h[i]);
+        IVP_ASSERT_NOT_NULL(sb[i]);
+    }
+    for (int i = 0; i < 30; ++i) ivp_environment_simulate_one_psi(env);
+    const double gap = rod_gap(sb[0], sb[1]);
+    IVP_ASSERT_TRUE(gap > 0.0199 && gap < 0.03);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+}
+
 /* Bodies that start inside each other are not held there by their surfaces. */
 IVP_TEST(overlapping_soft_volumes_come_apart)
 {
@@ -3038,6 +3172,8 @@ int main(void)
     IVP_REGISTER(fine_meshes_keep_their_size_with_self_collision);
     IVP_REGISTER(folded_cloth_gains_no_energy_from_self_collision);
     IVP_REGISTER(soft_bodies_never_pass_through_each_other);
+    IVP_REGISTER(rods_never_pass_through_each_other);
+    IVP_REGISTER(rods_rest_on_each_other);
     IVP_REGISTER(overlapping_soft_volumes_come_apart);
     IVP_REGISTER(edges_that_end_up_touching_are_moved_apart);
     IVP_REGISTER(folded_cloth_never_passes_through_itself);

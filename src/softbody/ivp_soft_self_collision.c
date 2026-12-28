@@ -13,8 +13,10 @@
  *
  * Two bodies are treated like two parts of one cloth, whatever they are made of. A
  * tetrahedral body also has an inside: bodies that already overlap may leave it.
- * A rod takes part with its segments; two rods do not collide. All bodies of an island
- * share the passes, because undoing one crossing can cause another one elsewhere. */
+ * A rod takes part with its segments. Two rods are round: their center lines keep the
+ * sum of the radii apart, and may not come much closer on their way either, since lines
+ * that are parallel never cross. A rod does not collide with itself. All bodies of an
+ * island share the passes, because undoing one crossing can cause another one elsewhere. */
 #include "softbody/ivp_soft_internal.h"
 
 #include <math.h>
@@ -33,6 +35,13 @@
 #define SC_SLACK_MAX    1.0
 #define SC_CLEAR_GAP    0.01 /* share of the thickness that rules a crossing out */
 #define SC_TOUCH_GAP    1.0e-3 /* and the one that counts as crossing */
+/* How close the center lines of two rods may come on their way, as a share of the
+ * distance they keep at rest: in the first pass, and in later ones, which put them
+ * back a little farther */
+#define SC_ROD_GAP      0.75
+#define SC_ROD_LATE_GAP 0.25
+#define SC_ROD_REST_GAP 0.5
+#define SC_ROD_PASSES   3   /* that restore the distance; piles of rods need more than one */
 
 typedef struct sc_ctx {
     ivp_softbody_inst_t *a, *b; /* the bodies of the first and the second triangle of a
@@ -1192,7 +1201,6 @@ static bool sc_may_collide(const ivp_softbody_inst_t *a, const ivp_softbody_inst
 {
     if (a->collision_group != 0 && a->collision_group == b->collision_group) return false;
     if ((a->layer_mask & b->layer_mask) == 0u) return false;
-    if (a->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD && b->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) return false;
     return a->material.thickness + b->material.thickness > IVP_REAL(0.0);
 }
 
@@ -1217,6 +1225,189 @@ static void sc_update_swept_box(ivp_softbody_inst_t *sb)
     }
 }
 
+/* Nearest points of two segments, ends included, or the middle of where they run side
+ * by side. Returns the distance; no normal for segments that touch. */
+static double sc_segment_contact(const double x[4][3], sc_contact_t *ct)
+{
+    double e1[3], e2[3], r[3];
+    for (int k = 0; k < 3; ++k) {
+        e1[k] = x[1][k] - x[0][k];
+        e2[k] = x[3][k] - x[2][k];
+        r[k] = x[0][k] - x[2][k];
+    }
+    const double a = sc_dot(e1, e1), b = sc_dot(e1, e2), e = sc_dot(e2, e2);
+    const double c = sc_dot(e1, r), f = sc_dot(e2, r);
+    const double den = a * e - b * b;
+    double u = 0.0;
+    if (den > 1.0e-8 * a * e) {
+        u = sc_clamp01((b * f - c * e) / den);
+    } else if (a > 0.0) {
+        u = 0.5 * (sc_clamp01(-c / a) + sc_clamp01((b - c) / a));
+    }
+    const double w = e > 0.0 ? sc_clamp01((b * u + f) / e) : 0.0;
+    u = a > 0.0 ? sc_clamp01((b * w - c) / a) : 0.0;
+    ct->c[0] = 1.0 - u;
+    ct->c[1] = u;
+    ct->c[2] = w - 1.0;
+    ct->c[3] = -w;
+    double d[3];
+    for (int k = 0; k < 3; ++k) d[k] = r[k] + e1[k] * u - e2[k] * w;
+    const double len = sqrt(sc_dot(d, d));
+    for (int k = 0; k < 3; ++k) ct->n[k] = len > 1.0e-9 ? d[k] / len : 0.0;
+    return len > 1.0e-9 ? len : 0.0;
+}
+
+/* Do two segments come closer than `gap` on their straight paths? Never steps farther
+ * than they can approach. Segments that start closer may come half as close. */
+static bool sc_segments_meet(const double x0[4][3], const double x1[4][3], double gap, sc_contact_t *ct)
+{
+    double speed2 = 0.0;
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 2; j < 4; ++j) {
+            double v[3];
+            for (int k = 0; k < 3; ++k) v[k] = (x1[i][k] - x0[i][k]) - (x1[j][k] - x0[j][k]);
+            const double vv = sc_dot(v, v);
+            if (vv > speed2) speed2 = vv;
+        }
+    }
+    double dist = sc_segment_contact(x0, ct);
+    if (gap > 0.5 * dist) gap = 0.5 * dist;
+    const double speed = sqrt(speed2);
+    if (dist <= 0.0 || dist - speed > gap) return false;
+    double t = 0.0;
+    for (int it = 0; it < 64; ++it) {
+        t += (dist - gap) / speed;
+        if (t >= 1.0) return false;
+        double x[4][3];
+        for (int i = 0; i < 4; ++i) {
+            for (int k = 0; k < 3; ++k) x[i][k] = x0[i][k] + t * (x1[i][k] - x0[i][k]);
+        }
+        dist = sc_segment_contact((const double (*)[3])x, ct);
+        if (dist <= 1.05 * gap) break;
+    }
+    return dist > 0.0;
+}
+
+/* A direction to part segments that touch */
+static void sc_part_segments(const double x[4][3], double n[3])
+{
+    double e1[3], e2[3];
+    for (int k = 0; k < 3; ++k) {
+        e1[k] = x[1][k] - x[0][k];
+        e2[k] = x[3][k] - x[2][k];
+    }
+    sc_cross(e1, e2, n);
+    if (sc_dot(n, n) <= 1.0e-8 * sc_dot(e1, e1) * sc_dot(e2, e2)) {
+        const double y[3] = { 0.0, 1.0, 0.0 }, z[3] = { 0.0, 0.0, 1.0 };
+        sc_cross(e1, fabs(e1[1]) < fabs(e1[2]) ? y : z, n);
+    }
+    const double len = sqrt(sc_dot(n, n));
+    for (int k = 0; k < 3; ++k) n[k] = len > 0.0 ? n[k] / len : 0.0;
+}
+
+static void sc_solve_segments(const sc_ctx_t *ctx, const uint32_t *ea, const uint32_t *eb)
+{
+    ivp_softbody_inst_t *const of[4] = { ctx->a, ctx->a, ctx->b, ctx->b };
+    const uint32_t id[4] = { ea[0], ea[1], eb[0], eb[1] };
+    static const double all[4] = { 1.0, 1.0, 1.0, 1.0 };
+    double x0[4][3], x1[4][3], o[3];
+    sc_pos(ctx->a, id[0], o);
+    for (int i = 0; i < 4; ++i) {
+        sc_pos(of[i], id[i], x1[i]);
+        sc_start(of[i], id[i], x0[i]);
+        for (int k = 0; k < 3; ++k) {
+            x1[i][k] -= o[k];
+            x0[i][k] -= o[k];
+        }
+    }
+    sc_contact_t ct;
+    const double gap = ctx->min_dist * (ctx->keep_apart ? SC_ROD_GAP : SC_ROD_LATE_GAP);
+    if (sc_segments_meet((const double (*)[3])x0, (const double (*)[3])x1, gap, &ct)) {
+        if (ctx->lump) sc_move_as_lump(of, id);
+        else sc_push_apart(of, id, &ct, ctx->min_dist * (ctx->keep_apart ? 1.0 : SC_ROD_REST_GAP), ctx);
+        sc_grow_boxes(of, id, all, ctx);
+        return;
+    }
+    if (!ctx->keep_apart) return;
+    const double dist = sc_segment_contact((const double (*)[3])x1, &ct);
+    if (dist >= ctx->min_dist) return;
+    if (dist <= 0.0) sc_part_segments((const double (*)[3])x1, ct.n);
+    sc_push_apart(of, id, &ct, ctx->min_dist, ctx);
+    /* Segments that run side by side also touch at the ends. */
+    for (int i = 0; i < 4; ++i) {
+        const int s = i < 2 ? 2 : 0;
+        double p[3], q[3], r[3], e[3], d[3];
+        sc_pos(of[i], id[i], p);
+        sc_pos(of[s], id[s], q);
+        sc_pos(of[s], id[s + 1], r);
+        for (int k = 0; k < 3; ++k) {
+            e[k] = r[k] - q[k];
+            d[k] = p[k] - q[k];
+        }
+        const double ee = sc_dot(e, e);
+        const double t = ee > 0.0 ? sc_clamp01(sc_dot(d, e) / ee) : 0.0;
+        for (int k = 0; k < 3; ++k) d[k] -= t * e[k];
+        const double len = sqrt(sc_dot(d, d));
+        if (len <= 1.0e-9 || len >= ctx->min_dist) continue;
+        memset(&ct, 0, sizeof(ct));
+        ct.c[i] = 1.0;
+        ct.c[s] = t - 1.0;
+        ct.c[s + 1] = -t;
+        for (int k = 0; k < 3; ++k) ct.n[k] = d[k] / len;
+        sc_push_apart(of, id, &ct, ctx->min_dist, ctx);
+    }
+    sc_grow_boxes(of, id, all, ctx);
+}
+
+/* The box of a segment over the substep, `by` larger than those of its nodes */
+static void sc_segment_box(const ivp_softbody_inst_t *rod, const uint32_t *ends, float by, float *box)
+{
+    const float *p = rod->qbvh.node_boxes + (size_t)ends[0] * IVP_SOFT_BOX_STRIDE;
+    const float *q = rod->qbvh.node_boxes + (size_t)ends[1] * IVP_SOFT_BOX_STRIDE;
+    box[3] = box[7] = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+        box[k] = sc_min(p[k], q[k]) - by;
+        box[k + 4] = sc_max(p[k + 4], q[k + 4]) + by;
+    }
+}
+
+/* Goes through the second rod in blocks. A push that moves nodes out of the boxes of
+ * the block is seen by the next pass. */
+static void sc_collide_rods(const sc_ctx_t *ctx)
+{
+    enum { BLOCK = 16 };
+    /* Other pairs may have refitted the boxes with less margin. */
+    const float by = (float)(ctx->min_dist * (ctx->keep_apart ? 1.0 : SC_ROD_LATE_GAP));
+    const uint32_t *const ea = ctx->a->mesh->edge_indices, *const eb = ctx->b->mesh->edge_indices;
+    const uint32_t count_a = ctx->a->mesh->edge_count, count_b = ctx->b->mesh->edge_count;
+    for (uint32_t start = 0u; start < count_b; start += BLOCK) {
+        const uint32_t end = count_b - start < BLOCK ? count_b : start + BLOCK;
+        float boxes[BLOCK][IVP_SOFT_BOX_STRIDE], all[IVP_SOFT_BOX_STRIDE], box[IVP_SOFT_BOX_STRIDE];
+        uint32_t segments[BLOCK], count = 0u;
+        for (uint32_t j = start; j < end; ++j) {
+            if (!ctx->b->rod_edge_alive[j]) continue;
+            sc_segment_box(ctx->b, eb + (size_t)j * 2u, by, boxes[count]);
+            if (!ivp_soft_boxes_meet(boxes[count], ctx->a->swept_box)) continue;
+            if (count == 0u) memcpy(all, boxes[0], sizeof(all));
+            for (int k = 0; k < 3; ++k) {
+                all[k] = sc_min(all[k], boxes[count][k]);
+                all[k + 4] = sc_max(all[k + 4], boxes[count][k + 4]);
+            }
+            segments[count++] = j;
+        }
+        if (count == 0u) continue;
+        for (uint32_t i = 0u; i < count_a; ++i) {
+            if (!ctx->a->rod_edge_alive[i]) continue;
+            sc_segment_box(ctx->a, ea + (size_t)i * 2u, 0.0f, box);
+            if (!ivp_soft_boxes_meet(box, all)) continue;
+            for (uint32_t j = 0u; j < count; ++j) {
+                if (!ivp_soft_boxes_meet(box, boxes[j])) continue;
+                sc_solve_segments(ctx, ea + (size_t)i * 2u, eb + (size_t)segments[j] * 2u);
+            }
+        }
+    }
+}
+
 static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, int pass, bool crossings_only)
 {
     /* A rod goes first. */
@@ -1232,7 +1423,9 @@ static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, in
     ctx.min_dist = (double)(a->material.thickness + b->material.thickness);
     ctx.friction = (double)(a->material.surface.friction * b->material.surface.friction);
     ctx.no_crossing = true;
-    ctx.keep_apart = pass == 0 && !crossings_only;
+    /* Rods also where a floor pushed them together, or piles of them creep. */
+    const bool rods = b->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD; /* the first one is, too */
+    ctx.keep_apart = rods ? pass < SC_ROD_PASSES : pass == 0 && !crossings_only;
     ctx.lump = pass >= SC_PUSH_PASSES;
     if (ctx.keep_apart) {
         bool moved = false;
@@ -1256,7 +1449,9 @@ static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, in
         ivp_dqbvh_refit_substep(both[i], sc_box_margin(both[i], ctx.keep_apart));
         both[i]->boxes_fresh = true;
     }
-    if (a->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+    if (rods) {
+        sc_collide_rods(&ctx);
+    } else if (a->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
         ivp_dqbvh_visit_rod_pairs(a, b, sc_solve_found_body_pairs, &ctx);
     } else {
         ivp_dqbvh_visit_body_pairs(a, b, sc_solve_found_body_pairs, &ctx);
