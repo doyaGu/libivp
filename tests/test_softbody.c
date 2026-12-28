@@ -2646,6 +2646,130 @@ static int count_self_cuts(const ivp_softbody_inst_t *sb)
     return cuts;
 }
 
+/* Edges of the body a, or segments of a rod, that run through a triangle of b */
+static int count_cuts(const ivp_softbody_inst_t *a, const ivp_softbody_inst_t *b)
+{
+    const bool rod = a->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD;
+    const uint32_t edges = rod ? a->mesh->edge_count : a->active_tri_count * 3u;
+    int cuts = 0;
+    for (uint32_t t = 0u; t < b->active_tri_count; ++t) {
+        double tri[3][3];
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t v = b->tri_nodes[(size_t)t * 3u + (size_t)i];
+            tri[i][0] = (double)b->nodes.pos_x[v];
+            tri[i][1] = (double)b->nodes.pos_y[v];
+            tri[i][2] = (double)b->nodes.pos_z[v];
+        }
+        for (uint32_t e = 0u; e < edges; ++e) {
+            const uint32_t p = rod ? a->mesh->edge_indices[(size_t)e * 2u] : a->tri_nodes[e];
+            const uint32_t q = rod ? a->mesh->edge_indices[(size_t)e * 2u + 1u]
+                                   : a->tri_nodes[e / 3u * 3u + (e + 1u) % 3u];
+            const double x[3] = { (double)a->nodes.pos_x[p], (double)a->nodes.pos_y[p],
+                                  (double)a->nodes.pos_z[p] };
+            const double y[3] = { (double)a->nodes.pos_x[q], (double)a->nodes.pos_y[q],
+                                  (double)a->nodes.pos_z[q] };
+            cuts += segment_cuts_triangle(x, y, (const double (*)[3])tri);
+        }
+    }
+    return cuts;
+}
+
+static double mean_z(const ivp_softbody_inst_t *sb)
+{
+    double sum = 0.0;
+    for (uint32_t i = 0u; i < sb->nodes.count; ++i) sum += (double)sb->nodes.pos_z[i];
+    return sum / (double)sb->nodes.count;
+}
+
+/* Two bodies fly at each other fast enough to pass within one or two PSIs. They have
+ * to bounce, whatever they are made of. */
+IVP_TEST(soft_bodies_never_pass_through_each_other)
+{
+    enum { SHEET, CUBE, ROD, HUNG_SHEET, KINDS };
+    static const int k_kind[4][2] = { { SHEET, SHEET }, { SHEET, CUBE }, { CUBE, CUBE }, { HUNG_SHEET, ROD } };
+    static const float k_speed[2] = { 5.0f, 20.0f };
+    ivp_soft_mesh_t *meshes[KINDS] = {
+        make_cloth_grid_mesh(10, 10, IVP_REAL(0.05), IVP_REAL(0.05), false),
+        make_voxel_cube_mesh(3, 3, 3, IVP_REAL(0.08), false),
+        make_rod_mesh(1u, IVP_REAL(0.8), false), /* its ends miss the sheet */
+        make_cloth_grid_mesh(10, 10, IVP_REAL(0.05), IVP_REAL(0.05), true)
+    };
+    for (int c = 0; c < 8; ++c) {
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_softbody_handle_t h[2];
+        ivp_softbody_inst_t *sb[2];
+        for (int i = 0; i < 2; ++i) {
+            ivp_softbody_desc_t d;
+            ivp_softbody_desc_init(&d);
+            d.mesh = meshes[k_kind[c >> 1][i]];
+            d.material.thickness = IVP_REAL(0.01);
+            d.material.youngs_modulus = IVP_REAL(1.0e5);
+            IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
+        }
+        for (int i = 0; i < 2; ++i) {
+            /* Center it on the line of flight, turned about that line and tilted a little */
+            sb[i] = &env->pl->soft_system->bodies[h[i].slot];
+            const double turn = i ? 0.4 : 0.0, tilt = i ? 0.1 : 0.0, side = i ? 1.0 : -1.0;
+            const uint32_t n = sb[i]->nodes.count;
+            double mid[3] = { 0.0, 0.0, 0.0 };
+            for (uint32_t k = 0u; k < n; ++k) {
+                mid[0] += (double)sb[i]->nodes.pos_x[k] / n;
+                mid[1] += (double)sb[i]->nodes.pos_y[k] / n;
+                mid[2] += (double)sb[i]->nodes.pos_z[k] / n;
+            }
+            for (uint32_t k = 0u; k < n; ++k) {
+                const double x = (double)sb[i]->nodes.pos_x[k] - mid[0];
+                const double y = (double)sb[i]->nodes.pos_y[k] - mid[1];
+                const double z = (double)sb[i]->nodes.pos_z[k] - mid[2];
+                const double ty = x * sin(turn) + y * cos(turn);
+                sb[i]->nodes.pos_x[k] = (ivp_real_t)(x * cos(turn) - y * sin(turn));
+                sb[i]->nodes.pos_y[k] = (ivp_real_t)(ty * cos(tilt) - z * sin(tilt));
+                sb[i]->nodes.pos_z[k] = (ivp_real_t)(ty * sin(tilt) + z * cos(tilt) + 0.25 * side);
+                if (sb[i]->nodes.inv_mass[k] > 0.0f) sb[i]->nodes.vel_z[k] = -(float)side * k_speed[c & 1];
+            }
+        }
+        int cuts = 0;
+        for (int i = 0; i < 30; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            cuts += count_cuts(sb[0], sb[1]) + count_cuts(sb[1], sb[0]);
+            /* Did they pass between two PSIs? A light sheet wraps around the cube. */
+            if (i == 6 && c >> 1 != 1) {
+                IVP_ASSERT_TRUE(mean_z(sb[0]) < mean_z(sb[1]));
+            }
+        }
+        IVP_ASSERT_EQ(cuts, 0);
+        ivp_environment_destroy(env);
+    }
+    for (int i = 0; i < KINDS; ++i) ivp_soft_mesh_release(meshes[i]);
+}
+
+/* Bodies that start inside each other are not held there by their surfaces. */
+IVP_TEST(overlapping_soft_volumes_come_apart)
+{
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(3, 3, 3, IVP_REAL(0.08), false);
+    for (int c = 0; c < 3; ++c) {
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_softbody_inst_t *sb[2];
+        ivp_softbody_handle_t h[2];
+        for (int i = 0; i < 2; ++i) {
+            ivp_softbody_desc_t d;
+            ivp_softbody_desc_init(&d);
+            d.mesh = mesh;
+            d.material.thickness = IVP_REAL(0.01);
+            d.material.youngs_modulus = IVP_REAL(1.0e5);
+            if (i) d.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.22) - IVP_REAL(0.03) * (ivp_real_t)c,
+                                                     IVP_REAL(0.03), IVP_REAL(0.05));
+            IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
+        }
+        for (int i = 0; i < 2; ++i) sb[i] = &env->pl->soft_system->bodies[h[i].slot];
+        IVP_ASSERT_TRUE(count_cuts(sb[0], sb[1]) > 0);
+        for (int i = 0; i < 100; ++i) ivp_environment_simulate_one_psi(env);
+        IVP_ASSERT_EQ(count_cuts(sb[0], sb[1]) + count_cuts(sb[1], sb[0]), 0);
+        ivp_environment_destroy(env);
+    }
+    ivp_soft_mesh_release(mesh);
+}
+
 /* The halves of a large folded sheet slam shut: far more triangles come close
  * than a fixed pair list held, and they cross a layer within one PSI. */
 IVP_TEST(folded_cloth_never_passes_through_itself)
@@ -2760,10 +2884,10 @@ IVP_TEST(neighbour_triangles_do_not_swing_through_each_other)
         sb->nodes.pos_y[i] = sb->nodes.sub_prev_y[i] = (ivp_real_t)k_start[i][1];
         sb->nodes.pos_z[i] = sb->nodes.sub_prev_z[i] = (ivp_real_t)k_start[i][2];
     }
-    ivp_soft_self_collision_begin_substep(sb, true, 1);
+    ivp_soft_collision_begin_substep(sb, true, true, 1);
     sb->nodes.pos_x[1] = IVP_REAL(0.03);
     sb->nodes.pos_x[2] = IVP_REAL(-0.06);
-    ivp_soft_solve_self_collisions(sb, false);
+    ivp_soft_solve_collisions(&sb, 1, false);
     double tip[2][3];
     for (int i = 0; i < 2; ++i) {
         tip[i][0] = (double)(sb->nodes.pos_x[i + 1] - sb->nodes.pos_x[0]);
@@ -2882,6 +3006,8 @@ int main(void)
     IVP_REGISTER(soft_and_rigid_bodies_fall_asleep_together);
     IVP_REGISTER(fine_meshes_keep_their_size_with_self_collision);
     IVP_REGISTER(folded_cloth_gains_no_energy_from_self_collision);
+    IVP_REGISTER(soft_bodies_never_pass_through_each_other);
+    IVP_REGISTER(overlapping_soft_volumes_come_apart);
     IVP_REGISTER(folded_cloth_never_passes_through_itself);
     IVP_REGISTER(crumpled_cloth_stays_untangled_and_comes_to_rest);
     IVP_REGISTER(neighbour_triangles_do_not_swing_through_each_other);

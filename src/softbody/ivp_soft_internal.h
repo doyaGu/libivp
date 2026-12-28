@@ -425,6 +425,10 @@ typedef struct ivp_softbody_inst {
     uint8_t              *tri_features;  /* self-collision: bits 0-2 nodes, 3-5 edges
                                           * (k, k + 1) that this triangle tests */
     ivp_soft_near_pairs_t near;
+    /* While collisions are solved: was a node moved in this pass and in the last one,
+     * are the boxes of the tree those of this pass, and the space the body sweeps */
+    bool                  moved, moved_before, boxes_fresh;
+    float                 swept_box[8];
     uint8_t              *node_has_tri;  /* scratch for tri_features */
     float                *tri_lambda_s;    /* 3 * tri_count (cloth in-plane FEM lambdas) */
     uint32_t              active_tri_count;
@@ -634,6 +638,14 @@ typedef void (*ivp_soft_tri_pairs_fn)(ivp_softbody_inst_t *sb, const ivp_soft_tr
                                       uint32_t count, void *user);
 void     ivp_dqbvh_visit_self_pairs(ivp_softbody_inst_t *sb, float margin, bool swept,
                                     ivp_soft_tri_pairs_fn fn, void *user);
+/* The same between two bodies. Both must have been refitted (ivp_dqbvh_refit_substep). */
+void     ivp_dqbvh_visit_body_pairs(ivp_softbody_inst_t *sb_a, ivp_softbody_inst_t *sb_b,
+                                    ivp_soft_tri_pairs_fn fn, void *user);
+/* The first of each pair is a segment of the rod. */
+void     ivp_dqbvh_visit_rod_pairs(ivp_softbody_inst_t *rod, ivp_softbody_inst_t *sb,
+                                   ivp_soft_tri_pairs_fn fn, void *user);
+/* Boxes that cover the substep so far. Rods have no tree, only boxes of the nodes. */
+void     ivp_dqbvh_refit_substep(ivp_softbody_inst_t *sb, float margin);
 /* Only the boxes of the nodes, not the tree */
 void     ivp_dqbvh_refit_node_boxes(ivp_softbody_inst_t *sb, float margin, bool swept);
 bool     ivp_dqbvh_raycast_interp(const ivp_softbody_inst_t *sb,
@@ -643,9 +655,11 @@ bool     ivp_dqbvh_raycast_interp(const ivp_softbody_inst_t *sb,
                                   ivp_soft_ray_hit_t *out_hit);
 
 /* ivp_soft_self_collision.c */
-void ivp_soft_self_collision_begin_substep(ivp_softbody_inst_t *sb, bool first, int substeps_left);
-/* crossings_only: only undo what later solvers of the substep pushed through. */
-void ivp_soft_solve_self_collisions(ivp_softbody_inst_t *sb, bool crossings_only);
+/* `alone`: no other body in the island */
+void ivp_soft_collision_begin_substep(ivp_softbody_inst_t *sb, bool alone, bool first, int substeps_left);
+/* Collisions of the bodies of an island with themselves and each other.
+ * crossings_only: only undo what later solvers of the substep pushed through. */
+void ivp_soft_solve_collisions(ivp_softbody_inst_t *const *sbs, uint32_t count, bool crossings_only);
 
 /* ivp_soft_neohookean.c */
 void ivp_soft_solve_internal_substep(ivp_soft_system_t *sys,
@@ -653,8 +667,10 @@ void ivp_soft_solve_internal_substep(ivp_soft_system_t *sys,
                                      float h,
                                      bool allow_inner_parallel);
 void ivp_soft_apply_wind_forces(ivp_softbody_inst_t *sb, float h);
-void ivp_soft_solve_pair_collision(ivp_softbody_inst_t *sb_a,
-                                   ivp_softbody_inst_t *sb_b);
+/* Moves nodes of sb_v that are in or close to the tetrahedral body sb_t out of it.
+ * Returns whether any node was moved. */
+bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_inst_t *sb_t,
+                                     float min_dist, float mu_fric);
 void ivp_soft_evaluate_fracture(const ivp_soft_system_t *sys, ivp_softbody_inst_t *sb);
 void ivp_soft_rod_predict(ivp_softbody_inst_t *sb, float h);
 void ivp_soft_rod_update_velocity(ivp_softbody_inst_t *sb, float inv_h);

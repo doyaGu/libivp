@@ -1530,14 +1530,13 @@ static bool soft_tet_has_positive_vol(const ivp_softbody_inst_t *sb, uint32_t t)
     return det > 0.0;
 }
 
-/* ── Inter-softbody (Soft A vs Soft B) symmetric vertex-triangle XPBD ───── */
+/* ── Nodes of one body against the surface of a tetrahedral one ─────────── */
 
-static void soft_resolve_pair_node_vs_tris(ivp_softbody_inst_t *sb_v,
-                                           ivp_softbody_inst_t *sb_t,
-                                           float min_dist,
-                                           float mu_fric)
+bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_inst_t *sb_t,
+                                     float min_dist, float mu_fric)
 {
-    if (sb_t->active_tri_count == 0u || sb_v->nodes.count == 0u) return;
+    bool moved = false;
+    if (sb_t->active_tri_count == 0u || sb_v->nodes.count == 0u) return false;
 
     /* Compute live AABB of sb_t to prune non-overlapping nodes of sb_v */
     float tmin[3] = { 1.0e30f, 1.0e30f, 1.0e30f };
@@ -1554,10 +1553,9 @@ static void soft_resolve_pair_node_vs_tris(ivp_softbody_inst_t *sb_v,
         if (z > tmax[2]) tmax[2] = z;
     }
 
-    const bool is_tet_vol = (sb_t->mesh->kind == IVP_SOFTBODY_TET_VOLUME);
-    const bool check_owner_tet = (is_tet_vol && sb_t->tri_owner_tet != NULL);
+    const bool check_owner_tet = sb_t->tri_owner_tet != NULL;
     const float max_inside = min_dist * 2.5f;
-    const float pad = is_tet_vol ? max_inside : min_dist;
+    const float pad = max_inside;
     const float pad2 = pad * pad;
 
     for (uint32_t vq = 0u; vq < sb_v->nodes.count; ++vq) {
@@ -1571,11 +1569,6 @@ static void soft_resolve_pair_node_vs_tris(ivp_softbody_inst_t *sb_v,
         }
 
         const float wq = sb_v->nodes.inv_mass[vq];
-        const float prev_p[3] = {
-            (float)sb_v->nodes.sub_prev_x[vq],
-            (float)sb_v->nodes.sub_prev_y[vq],
-            (float)sb_v->nodes.sub_prev_z[vq]
-        };
 
         /* Find the single CLOSEST surface triangle on sb_t (minimum d2).
          * Picking the closest triangle rather than maximum penetration avoids
@@ -1585,14 +1578,10 @@ static void soft_resolve_pair_node_vs_tris(ivp_softbody_inst_t *sb_v,
         float best_signed_d = 0.0f;
         float best_dx[3] = { 0.0f, 0.0f, 0.0f };
         float best_fn[3] = { 0.0f, 1.0f, 0.0f };
-        float best_a[3] = { 0.0f, 0.0f, 0.0f };
         float best_bary[3] = { 1.0f, 0.0f, 0.0f };
         uint32_t best_tri[3] = { 0u, 0u, 0u };
 
         for (uint32_t ti = 0u; ti < sb_t->active_tri_count; ++ti) {
-            if (sb_t->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL && !sb_t->tri_alive[ti]) {
-                continue;
-            }
             if (check_owner_tet && !soft_tet_has_positive_vol(sb_t, sb_t->tri_owner_tet[ti])) {
                 continue;
             }
@@ -1650,7 +1639,6 @@ static void soft_resolve_pair_node_vs_tris(ivp_softbody_inst_t *sb_v,
                 best_signed_d = signed_d;
                 best_dx[0] = dx; best_dx[1] = dy; best_dx[2] = dz;
                 best_fn[0] = fnx; best_fn[1] = fny; best_fn[2] = fnz;
-                best_a[0] = ax; best_a[1] = ay; best_a[2] = az;
                 best_bary[0] = bary[0]; best_bary[1] = bary[1]; best_bary[2] = bary[2];
                 best_tri[0] = tv[0]; best_tri[1] = tv[1]; best_tri[2] = tv[2];
             }
@@ -1662,44 +1650,18 @@ static void soft_resolve_pair_node_vs_tris(ivp_softbody_inst_t *sb_v,
         float best_pen = 0.0f;
         float best_n[3] = { best_fn[0], best_fn[1], best_fn[2] };
 
-        if (is_tet_vol) {
-            if (best_signed_d < -1.0e-5f) {
-                /* Node penetrated behind its closest exterior face: push out along +fn */
-                if (dist < max_inside) {
-                    best_pen = min_dist + dist;
-                }
-            } else if (dist < min_dist) {
-                if (dist > 1.0e-6f) {
-                    best_n[0] = best_dx[0] / dist;
-                    best_n[1] = best_dx[1] / dist;
-                    best_n[2] = best_dx[2] / dist;
-                }
-                best_pen = min_dist - dist;
+        if (best_signed_d < -1.0e-5f) {
+            /* Node penetrated behind its closest exterior face: push out along +fn */
+            if (dist < max_inside) {
+                best_pen = min_dist + dist;
             }
-        } else {
-            /* Open 2D cloth sheet: preserve approach side from sub_prev */
-            if (dist >= min_dist) continue;
-            const float prev_sd = (prev_p[0] - best_a[0]) * best_fn[0] +
-                                  (prev_p[1] - best_a[1]) * best_fn[1] +
-                                  (prev_p[2] - best_a[2]) * best_fn[2];
-            const float side = prev_sd >= 0.0f ? 1.0f : -1.0f;
-            const float cur_sd = best_signed_d * side;
-            if (cur_sd < 0.0f) {
-                best_n[0] = best_fn[0] * side;
-                best_n[1] = best_fn[1] * side;
-                best_n[2] = best_fn[2] * side;
-                best_pen = min_dist - cur_sd;
-            } else if (dist > 1.0e-6f) {
+        } else if (dist < min_dist) {
+            if (dist > 1.0e-6f) {
                 best_n[0] = best_dx[0] / dist;
                 best_n[1] = best_dx[1] / dist;
                 best_n[2] = best_dx[2] / dist;
-                best_pen = min_dist - dist;
-            } else {
-                best_n[0] = best_fn[0] * side;
-                best_n[1] = best_fn[1] * side;
-                best_n[2] = best_fn[2] * side;
-                best_pen = min_dist;
             }
+            best_pen = min_dist - dist;
         }
 
         if (best_pen <= 0.0f) continue;
@@ -1712,6 +1674,7 @@ static void soft_resolve_pair_node_vs_tris(ivp_softbody_inst_t *sb_v,
                                  best_bary[2] * best_bary[2] * w2;
         if (w_eff <= 1.0e-12f) continue;
         const float lam = best_pen / w_eff;
+        moved = true;
 
         if (wq > 0.0f) {
             sb_v->nodes.pos_x[vq] = ivp_soft_canon_real(sb_v->nodes.pos_x[vq] + (ivp_real_t)(wq * lam * best_n[0]));
@@ -1732,21 +1695,7 @@ static void soft_resolve_pair_node_vs_tris(ivp_softbody_inst_t *sb_v,
         soft_apply_vertex_tri_coulomb(sb_v, vq, sb_t, best_tri, best_bary,
                                       best_n, best_pen, wq, ws, w_eff, mu_fric);
     }
-}
-
-void ivp_soft_solve_pair_collision(ivp_softbody_inst_t *sb_a,
-                                   ivp_softbody_inst_t *sb_b)
-{
-    if (!sb_a || !sb_b || sb_a == sb_b || !sb_a->alive || !sb_b->alive) return;
-    if (sb_a->collision_group != 0 && sb_a->collision_group == sb_b->collision_group) return;
-    if ((sb_a->layer_mask & sb_b->layer_mask) == 0u) return;
-
-    const float min_dist = (float)(sb_a->material.thickness + sb_b->material.thickness);
-    if (min_dist <= 0.0f) return;
-    const float mu_fric = (float)(sb_a->material.surface.friction * sb_b->material.surface.friction);
-
-    soft_resolve_pair_node_vs_tris(sb_a, sb_b, min_dist, mu_fric);
-    soft_resolve_pair_node_vs_tris(sb_b, sb_a, min_dist, mu_fric);
+    return moved;
 }
 
 /* ── Principal tensile stress evaluation & fracture ─────────────────────── */

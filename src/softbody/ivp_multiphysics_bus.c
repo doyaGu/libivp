@@ -2072,7 +2072,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
         /* 2. Predict softbody nodal positions + apply wind & gravity */
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
             ivp_softbody_inst_t *sb = sbs[bi];
-            ivp_soft_self_collision_begin_substep(sb, s == 0, substeps - s);
+            ivp_soft_collision_begin_substep(sb, sb_count == 1u, s == 0, substeps - s);
             ivp_soft_apply_wind_forces(sb, h);
             ivp_soft_rod_predict(sb, h);
             const uint32_t nc = sb->nodes.count;
@@ -2100,16 +2100,10 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
         }
 
         /* 4. Solve self-collisions & inter-softbody (Soft A vs Soft B) contacts */
-        for (uint32_t bi = 0u; bi < sb_count; ++bi) {
-            ivp_soft_solve_self_collisions(sbs[bi], false);
-        }
-        for (uint32_t bi = 0u; bi < sb_count; ++bi) {
-            for (uint32_t bj = bi + 1u; bj < sb_count; ++bj) {
-                ivp_soft_solve_pair_collision(sbs[bi], sbs[bj]);
-            }
-        }
+        ivp_soft_solve_collisions(sbs, sb_count, false);
 
         /* 5. Interleaved bidirectional rigid-soft anchors & rigid-soft narrowphase */
+        bool pushed = false;
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
             ivp_softbody_inst_t *sb = sbs[bi];
             mp_solve_anchors_for_softbody(sys, sb, proxies, proxy_count, h_d, inv_h_d, true);
@@ -2126,10 +2120,9 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
             }
             /* Re-project anchors once after collisions to prevent anchor detachment */
             mp_solve_anchors_for_softbody(sys, sb, proxies, proxy_count, h_d, inv_h_d, false);
-            if (sb_count > 1u || sb->overlap_count > 0u || sb->active_anchor_count > 0u) {
-                ivp_soft_solve_self_collisions(sb, true);
-            }
+            pushed |= sb->overlap_count > 0u || sb->active_anchor_count > 0u;
         }
+        if (pushed) ivp_soft_solve_collisions(sbs, sb_count, true);
 
         /* 6. Derive XPBD substep velocities (x - x_sub_prev) / h */
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
