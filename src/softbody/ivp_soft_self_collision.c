@@ -1331,52 +1331,26 @@ static void sc_solve_segments(const sc_ctx_t *ctx, const uint32_t *ea, const uin
     sc_grow_boxes(of, id, all, ctx);
 }
 
-/* The box of a segment over the substep, `by` larger than those of its nodes */
-static void sc_segment_box(const ivp_softbody_inst_t *rod, const uint32_t *ends, float by, float *box)
+/* The box of a segment, from those of its nodes */
+static void sc_segment_box(const ivp_softbody_inst_t *rod, const uint32_t *ends, float *box)
 {
     const float *p = rod->qbvh.node_boxes + (size_t)ends[0] * IVP_SOFT_BOX_STRIDE;
     const float *q = rod->qbvh.node_boxes + (size_t)ends[1] * IVP_SOFT_BOX_STRIDE;
     box[3] = box[7] = 0.0f;
     for (int k = 0; k < 3; ++k) {
-        box[k] = sc_min(p[k], q[k]) - by;
-        box[k + 4] = sc_max(p[k + 4], q[k + 4]) + by;
+        box[k] = sc_min(p[k], q[k]);
+        box[k + 4] = sc_max(p[k + 4], q[k + 4]);
     }
 }
 
-/* Goes through the second rod in blocks. A push that moves nodes out of the boxes of
- * the block is seen by the next pass. */
-static void sc_collide_rods(const sc_ctx_t *ctx)
+/* Of two rods */
+static void sc_solve_found_rod_pairs(ivp_softbody_inst_t *a, const ivp_soft_tri_pair_t *pairs,
+                                     uint32_t count, void *user)
 {
-    enum { BLOCK = 16 };
-    /* Other pairs may have refitted the boxes with less margin. */
-    const float by = (float)(ctx->min_dist * (ctx->keep_apart ? 1.0 : SC_ROD_LATE_GAP));
-    const uint32_t *const ea = ctx->a->mesh->edge_indices, *const eb = ctx->b->mesh->edge_indices;
-    const uint32_t count_a = ctx->a->mesh->edge_count, count_b = ctx->b->mesh->edge_count;
-    for (uint32_t start = 0u; start < count_b; start += BLOCK) {
-        const uint32_t end = count_b - start < BLOCK ? count_b : start + BLOCK;
-        float boxes[BLOCK][IVP_SOFT_BOX_STRIDE], all[IVP_SOFT_BOX_STRIDE], box[IVP_SOFT_BOX_STRIDE];
-        uint32_t segments[BLOCK], count = 0u;
-        for (uint32_t j = start; j < end; ++j) {
-            if (!ctx->b->rod_edge_alive[j]) continue;
-            sc_segment_box(ctx->b, eb + (size_t)j * 2u, by, boxes[count]);
-            if (!ivp_soft_boxes_meet(boxes[count], ctx->a->swept_box)) continue;
-            if (count == 0u) memcpy(all, boxes[0], sizeof(all));
-            for (int k = 0; k < 3; ++k) {
-                all[k] = sc_min(all[k], boxes[count][k]);
-                all[k + 4] = sc_max(all[k + 4], boxes[count][k + 4]);
-            }
-            segments[count++] = j;
-        }
-        if (count == 0u) continue;
-        for (uint32_t i = 0u; i < count_a; ++i) {
-            if (!ctx->a->rod_edge_alive[i]) continue;
-            sc_segment_box(ctx->a, ea + (size_t)i * 2u, 0.0f, box);
-            if (!ivp_soft_boxes_meet(box, all)) continue;
-            for (uint32_t j = 0u; j < count; ++j) {
-                if (!ivp_soft_boxes_meet(box, boxes[j])) continue;
-                sc_solve_segments(ctx, ea + (size_t)i * 2u, eb + (size_t)segments[j] * 2u);
-            }
-        }
+    const sc_ctx_t *const ctx = (const sc_ctx_t *)user;
+    const uint32_t *const ea = a->mesh->edge_indices, *const eb = ctx->b->mesh->edge_indices;
+    for (uint32_t p = 0u; p < count; ++p) {
+        sc_solve_segments(ctx, ea + (size_t)pairs[p].a * 2u, eb + (size_t)pairs[p].b * 2u);
     }
 }
 
@@ -1439,8 +1413,8 @@ static void sc_solve_own_segments(const sc_ctx_t *ctx, const ivp_soft_tri_pair_t
     for (uint32_t p = 0u; p < count; ++p) {
         const uint32_t *const ea = ends + (size_t)(pairs[p].a & ~SC_CLOSE_AT_REST) * 2u;
         const uint32_t *const eb = ends + (size_t)pairs[p].b * 2u;
-        sc_segment_box(ctx->a, ea, 0.0f, box_a);
-        sc_segment_box(ctx->a, eb, 0.0f, box_b);
+        sc_segment_box(ctx->a, ea, box_a);
+        sc_segment_box(ctx->a, eb, box_b);
         if (!ivp_soft_boxes_meet(box_a, box_b)) continue;
         if (pairs[p].a & SC_CLOSE_AT_REST) {
             sc_ctx_t own = *ctx;
@@ -1550,7 +1524,7 @@ static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, in
         }
         if (moved) {
             a->moved = b->moved = true;
-            a->boxes_fresh = b->boxes_fresh = false;
+            a->boxes_margin = b->boxes_margin = -1.0f;
         }
     }
     ctx.margin = 0.5f * (sc_box_margin(a, ctx.keep_apart) + sc_box_margin(b, ctx.keep_apart));
@@ -1558,12 +1532,16 @@ static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, in
     ctx.overlap = &overlap;
     ivp_softbody_inst_t *const both[2] = { a, b };
     for (int i = 0; i < 2; ++i) {
-        if (both[i]->boxes_fresh) continue;
-        ivp_dqbvh_refit_substep(both[i], sc_box_margin(both[i], ctx.keep_apart));
-        both[i]->boxes_fresh = true;
+        /* Another pair may have needed less. */
+        const float margin = rods && !ctx.keep_apart
+            ? (float)(SC_ROD_LATE_GAP * (double)both[i]->material.thickness)
+            : sc_box_margin(both[i], ctx.keep_apart);
+        if (both[i]->boxes_margin >= margin) continue;
+        ivp_dqbvh_refit_substep(both[i], margin);
+        both[i]->boxes_margin = margin;
     }
     if (rods) {
-        sc_collide_rods(&ctx);
+        ivp_dqbvh_visit_body_pairs(a, b, sc_solve_found_rod_pairs, &ctx);
     } else if (a->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
         ivp_dqbvh_visit_rod_pairs(a, b, sc_solve_found_body_pairs, &ctx);
     } else {
@@ -1588,7 +1566,7 @@ void ivp_soft_solve_collisions(ivp_softbody_inst_t *const *sbs, uint32_t count, 
         }
         if (count == 1u) continue;
         for (uint32_t i = 0u; i < count; ++i) {
-            sbs[i]->boxes_fresh = false;
+            sbs[i]->boxes_margin = -1.0f;
             if (sbs[i]->moved || sbs[i]->moved_before) sc_update_swept_box(sbs[i]);
         }
         for (uint32_t i = 0u; i < count; ++i) {

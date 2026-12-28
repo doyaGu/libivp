@@ -427,9 +427,11 @@ typedef struct ivp_softbody_inst {
     uint8_t              *tri_features;  /* self-collision: bits 0-2 nodes, 3-5 edges
                                           * (k, k + 1) that this triangle tests */
     ivp_soft_near_pairs_t near;
-    /* While collisions are solved: was a node moved in this pass and in the last one,
-     * are the boxes of the tree those of this pass, and the space the body sweeps */
-    bool                  moved, moved_before, boxes_fresh;
+    /* While collisions are solved: was a node moved in this pass and in the last one, by
+     * how much are the boxes of the tree grown (-1: they are from an earlier pass), and
+     * the space the body sweeps */
+    bool                  moved, moved_before;
+    float                 boxes_margin;
     float                 swept_box[8];
     uint8_t              *node_has_tri;  /* scratch for tri_features */
     float                *tri_lambda_s;    /* 3 * tri_count (cloth in-plane FEM lambdas) */
@@ -646,7 +648,7 @@ void     ivp_dqbvh_visit_body_pairs(ivp_softbody_inst_t *sb_a, ivp_softbody_inst
 /* The first of each pair is a segment of the rod. */
 void     ivp_dqbvh_visit_rod_pairs(ivp_softbody_inst_t *rod, ivp_softbody_inst_t *sb,
                                    ivp_soft_tri_pairs_fn fn, void *user);
-/* Boxes that cover the substep so far. Rods have no tree, only boxes of the nodes. */
+/* Boxes that cover the substep so far */
 void     ivp_dqbvh_refit_substep(ivp_softbody_inst_t *sb, float margin);
 /* Only the boxes of the nodes, not the tree */
 void     ivp_dqbvh_refit_node_boxes(ivp_softbody_inst_t *sb, float margin, bool swept);

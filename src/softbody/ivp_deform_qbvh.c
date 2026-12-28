@@ -637,8 +637,7 @@ void ivp_dqbvh_refit_substep(ivp_softbody_inst_t *sb, float margin)
     const ivp_real_t *const from[3] = {
         sb->nodes.interp_x, sb->nodes.interp_y, sb->nodes.interp_z
     };
-    if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) dqbvh_refit_nodes(sb, margin, from);
-    else dqbvh_refit_impl(sb, margin, from);
+    dqbvh_refit_impl(sb, margin, from);
 }
 
 void ivp_dqbvh_refit_node_boxes(ivp_softbody_inst_t *sb, float margin, bool swept)
