@@ -1532,6 +1532,52 @@ static bool soft_tet_has_positive_vol(const ivp_softbody_inst_t *sb, uint32_t t)
 
 /* ── Nodes of one body against the surface of a tetrahedral one ─────────── */
 
+static bool soft_node_is_in_tet(const double p[3], const ivp_softbody_inst_t *sb, uint32_t t)
+{
+    const uint32_t *tv = sb->tet_nodes + (size_t)t * 4u;
+    double x[4][3], lo[3], hi[3];
+    if (!sb->tet_alive[t]) return false;
+    for (int i = 0; i < 4; ++i) {
+        x[i][0] = (double)sb->nodes.pos_x[tv[i]] - p[0];
+        x[i][1] = (double)sb->nodes.pos_y[tv[i]] - p[1];
+        x[i][2] = (double)sb->nodes.pos_z[tv[i]] - p[2];
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = i == 0 || x[i][k] < lo[k] ? x[i][k] : lo[k];
+            hi[k] = i == 0 || x[i][k] > hi[k] ? x[i][k] : hi[k];
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        if (lo[k] > 0.0 || hi[k] < 0.0) return false;
+    }
+    /* The volumes that the node spans with the four faces have the same sign. */
+    static const uint8_t face[4][3] = { { 1, 2, 3 }, { 0, 3, 2 }, { 0, 1, 3 }, { 0, 2, 1 } };
+    double vol[4], sum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const double *a = x[face[i][0]], *b = x[face[i][1]], *c = x[face[i][2]];
+        vol[i] = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) +
+                 a[2] * (b[0] * c[1] - b[1] * c[0]);
+        sum += vol[i];
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (vol[i] * sum < -1.0e-6 * sum * sum) return false;
+    }
+    return true;
+}
+
+/* `guess`: the tetrahedron that it is most likely in */
+static bool soft_node_is_in_tets(const ivp_softbody_inst_t *sb_v, uint32_t v,
+                                 const ivp_softbody_inst_t *sb, uint32_t guess)
+{
+    const double p[3] = {
+        (double)sb_v->nodes.pos_x[v], (double)sb_v->nodes.pos_y[v], (double)sb_v->nodes.pos_z[v]
+    };
+    if (soft_node_is_in_tet(p, sb, guess)) return true;
+    for (uint32_t t = 0u; t < sb->mesh->tet_count; ++t) {
+        if (soft_node_is_in_tet(p, sb, t)) return true;
+    }
+    return false;
+}
+
 bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_inst_t *sb_t,
                                      float min_dist, float mu_fric, bool from_inside,
                                      const double *through)
@@ -1577,6 +1623,7 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
         bool found = false;
         float best_d2 = pad2;
         float best_signed_d = 0.0f;
+        uint32_t best_ti = 0u;
         float best_dx[3] = { 0.0f, 0.0f, 0.0f };
         float best_fn[3] = { 0.0f, 1.0f, 0.0f };
         float best_bary[3] = { 1.0f, 0.0f, 0.0f };
@@ -1631,12 +1678,14 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
 
             const float signed_d = dx * fnx + dy * fny + dz * fnz;
             const bool strictly_closer = (!found || d2 < best_d2 - 1.0e-7f);
-            /* On distance ties at shared edges/corners, prefer outside faces (signed_d >= 0) */
-            const bool better_tie = (found && fabsf(d2 - best_d2) <= 1.0e-7f &&
-                                     signed_d > best_signed_d);
+            /* On distance ties at shared edges/corners, prefer outside faces (signed_d >= 0).
+             * What is not closer is a tie here: comparing the difference again would leave a
+             * gap from rounding, where a node beside the body seems to be behind its top. */
+            const bool better_tie = signed_d > best_signed_d;
             if (strictly_closer || better_tie) {
                 found = true;
                 best_d2 = d2;
+                best_ti = ti;
                 best_signed_d = signed_d;
                 best_dx[0] = dx; best_dx[1] = dy; best_dx[2] = dz;
                 best_fn[0] = fnx; best_fn[1] = fny; best_fn[2] = fnz;
@@ -1652,8 +1701,10 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
         float best_n[3] = { best_fn[0], best_fn[1], best_fn[2] };
 
         if (best_signed_d < -1.0e-5f) {
-            /* Node penetrated behind its closest exterior face: push out along +fn */
-            if (from_inside && dist < max_inside) {
+            /* Node penetrated behind its closest exterior face: push out along +fn. In a body
+             * that is crushed so that tetrahedra are turned over, it can also be outside. */
+            if (from_inside && dist < max_inside &&
+                soft_node_is_in_tets(sb_v, vq, sb_t, check_owner_tet ? sb_t->tri_owner_tet[best_ti] : 0u)) {
                 best_pen = min_dist + dist;
             }
         } else if (dist < min_dist) {

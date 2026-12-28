@@ -3166,6 +3166,102 @@ IVP_TEST(overlapping_soft_volumes_come_apart)
     ivp_soft_mesh_release(mesh);
 }
 
+/* A node beside a cube, a little lower than its top, is as far from the top as from the side.
+ * Only the side tells that it is outside, however the distances are rounded. */
+IVP_TEST(nodes_beside_a_soft_volume_are_not_pushed_out_of_it)
+{
+    ivp_environment_t *env = make_bare_env(0);
+    ivp_soft_mesh_t *const cube = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.08), false);
+    ivp_soft_mesh_t *const rod = make_rod_mesh(1u, IVP_REAL(0.01), false);
+    ivp_softbody_handle_t h[2];
+    for (int i = 0; i < 2; ++i) {
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = i ? rod : cube;
+        d.material.thickness = IVP_REAL(0.008);
+        IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
+    }
+    ivp_softbody_inst_t *const body = &env->pl->soft_system->bodies[h[0].slot];
+    ivp_softbody_inst_t *const thin = &env->pl->soft_system->bodies[h[1].slot];
+    double hi[3] = { -1.0e9, -1.0e9, -1.0e9 }, mid = 0.0;
+    for (uint32_t v = 0u; v < body->nodes.count; ++v) {
+        hi[0] = fmax(hi[0], (double)body->nodes.pos_x[v]);
+        hi[1] = fmax(hi[1], (double)body->nodes.pos_y[v]);
+        mid += (double)body->nodes.pos_z[v] / body->nodes.count;
+    }
+    int pushed = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const double below = 3.0e-4 + 2.0e-9 * i; /* its square is about the tolerance */
+        for (uint32_t v = 0u; v < 2u; ++v) {
+            thin->nodes.pos_x[v] = (ivp_real_t)(hi[0] + 0.03 + 1.0e-7 * (i % 97));
+            thin->nodes.pos_y[v] = (ivp_real_t)(hi[1] - below);
+            thin->nodes.pos_z[v] = (ivp_real_t)(mid + 0.01 * v);
+        }
+        pushed += ivp_soft_push_nodes_out_of_tets(thin, body, 0.016f, 0.0f, true, NULL);
+    }
+    IVP_ASSERT_EQ(pushed, 0);
+
+    /* Closer to the side, every one of them is pushed away from it. */
+    int kept = 0;
+    ivp_real_t *const pos[3] = { body->nodes.pos_x, body->nodes.pos_y, body->nodes.pos_z };
+    ivp_real_t start[27][3];
+    IVP_ASSERT_EQ(body->nodes.count, 27u);
+    for (uint32_t v = 0u; v < 27u; ++v) {
+        for (int k = 0; k < 3; ++k) start[v][k] = pos[k][v];
+    }
+    for (int i = 0; i < 20000; ++i) {
+        for (uint32_t v = 0u; v < 2u; ++v) {
+            thin->nodes.pos_x[v] = (ivp_real_t)(hi[0] + 0.01 + 1.0e-7 * (i % 97));
+            thin->nodes.pos_y[v] = (ivp_real_t)(hi[1] - 3.0e-4 - 2.0e-9 * i);
+            thin->nodes.pos_z[v] = (ivp_real_t)(mid + 0.01 * v);
+        }
+        const double x = (double)thin->nodes.pos_x[0];
+        kept += ivp_soft_push_nodes_out_of_tets(thin, body, 0.016f, 0.0f, true, NULL) &&
+                (double)thin->nodes.pos_x[0] > x;
+        for (uint32_t v = 0u; v < 27u; ++v) {
+            for (int k = 0; k < 3; ++k) pos[k][v] = start[v][k];
+        }
+    }
+    IVP_ASSERT_EQ(kept, 20000);
+
+    /* Nor if tetrahedra are turned over, as when the middle of a side is pushed in deeply.
+     * Their faces do not count, and the ones next to them can have the node behind them. */
+    double lo[3] = { 1.0e9, 1.0e9, 1.0e9 };
+    for (uint32_t v = 0u; v < body->nodes.count; ++v) {
+        const double p[3] = { (double)body->nodes.pos_x[v], (double)body->nodes.pos_y[v],
+                              (double)body->nodes.pos_z[v] };
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = fmin(lo[k], p[k]);
+            hi[k] = fmax(hi[k], p[k]);
+        }
+    }
+    for (uint32_t v = 0u; v < body->nodes.count; ++v) {
+        if ((double)body->nodes.pos_x[v] > lo[0] + 0.01 ||
+            fabs((double)body->nodes.pos_y[v] - 0.5 * (lo[1] + hi[1])) > 0.01 ||
+            fabs((double)body->nodes.pos_z[v] - 0.5 * (lo[2] + hi[2])) > 0.01) continue;
+        body->nodes.pos_x[v] += IVP_REAL(0.12);
+        body->nodes.pos_y[v] += IVP_REAL(0.12);
+    }
+    hi[1] += 0.04; /* where the node is now */
+    for (int i = 0; i < 6 * 16 * 16; ++i) {
+        const int k = i / 512; /* outside the box around it, farther than the distance to keep */
+        double p[3];
+        p[k] = i / 256 % 2 ? hi[k] + 0.018 : lo[k] - 0.018;
+        p[(k + 1) % 3] = lo[(k + 1) % 3] + (hi[(k + 1) % 3] - lo[(k + 1) % 3]) * (i / 16 % 16) / 15.0;
+        p[(k + 2) % 3] = lo[(k + 2) % 3] + (hi[(k + 2) % 3] - lo[(k + 2) % 3]) * (i % 16) / 15.0;
+        for (uint32_t v = 0u; v < 2u; ++v) {
+            thin->nodes.pos_x[v] = (ivp_real_t)p[0];
+            thin->nodes.pos_y[v] = (ivp_real_t)p[1];
+            thin->nodes.pos_z[v] = (ivp_real_t)p[2];
+        }
+        pushed += ivp_soft_push_nodes_out_of_tets(thin, body, 0.016f, 0.0f, true, NULL);
+    }
+    IVP_ASSERT_EQ(pushed, 0);
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(cube);
+    ivp_soft_mesh_release(rod);
+}
+
 /* All of a cloth that starts in the middle of a body leaves it on the same side, and
  * calmly: a sheet through the whole body, one that sticks in its side, and one inside. */
 IVP_TEST(cloth_that_starts_inside_a_soft_volume_gets_out)
@@ -3727,6 +3823,7 @@ int main(void)
     IVP_REGISTER(ropes_pile_up_on_themselves);
     IVP_REGISTER(bent_rods_do_not_push_themselves_apart);
     IVP_REGISTER(overlapping_soft_volumes_come_apart);
+    IVP_REGISTER(nodes_beside_a_soft_volume_are_not_pushed_out_of_it);
     IVP_REGISTER(cloth_that_starts_inside_a_soft_volume_gets_out);
     IVP_REGISTER(cloth_gets_out_of_hollow_soft_volumes);
     IVP_REGISTER(rods_that_start_inside_a_soft_volume_get_out);
