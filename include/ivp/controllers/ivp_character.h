@@ -10,7 +10,8 @@
  *   - Auto-Step Up (step_height) and Downhill Snap-Down (step_down_height)
  *   - Moving and rotating rigid platform + deforming softbody reference-frame following
  *   - Two-way impulse coupling onto dynamic rigid bodies (seesaws, crates) and
- *     softbodies (rope bridges, cloth) in the same PSI step
+ *     softbodies (rope bridges, cloth) in the same PSI step; a rigid body also takes its share
+ *     of the momentum of a character that lands on it
  *   - Zero-mutation AT sub-PSI pose interpolation (const & CoW snapshot safe)
  *   - One-call Active Ragdoll handoff snapshot extraction
  *

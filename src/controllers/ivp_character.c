@@ -382,18 +382,13 @@ static void kcc_world_velocity(const ivp_char_numeric_t *n, double v[3])
         v[k] = n->vel_ws[k] + (n->is_grounded ? n->ground_velocity_ws[k] : 0.0);
 }
 
-/* The impulse along `dir` that brings the body to `speed` at the point; 0 if it
- * is that fast already, DBL_MAX if nothing moves it. */
-static double kcc_impulse_to_speed(const ivp_object_t *obj, const double pt_ws[3],
-                                   const double dir[3], double speed,
-                                   const ivp_char_rigid_access_t *rigid)
+/* How much an impulse along `dir` at the point changes the velocity there; 0 if
+ * nothing moves the body. */
+static double kcc_inv_mass_at(const ivp_object_t *obj, const double pt_ws[3],
+                              const double dir[3])
 {
     const ivp_core_t *core = obj ? obj->physical_core : NULL;
-    if (!core || core->physical_unmoveable || core->pinned) return DBL_MAX;
-    const double now = rigid ? rigid->speed_along(rigid->ctx, obj, pt_ws, dir)
-                             : ivp_char_core_speed_along(NULL, obj, pt_ws, dir);
-    if (now >= speed) return 0.0;
-
+    if (!core || core->physical_unmoveable || core->pinned) return 0.0;
     double r[3], rxd[3];
     for (int k = 0; k < 3; ++k) r[k] = pt_ws[k] - (double)core->m_world_f_core_last_psi.pos.k[k];
     kcc_cross(r, dir, rxd);
@@ -405,7 +400,26 @@ static double kcc_impulse_to_speed(const ivp_object_t *obj, const double pt_ws[3
         }
         inv_mass += a * a * (double)core->inv_rot_inertia.k[c];
     }
-    return inv_mass > 1.0e-12 ? (speed - now) / inv_mass : DBL_MAX;
+    return inv_mass;
+}
+
+static double kcc_body_speed_along(const ivp_object_t *obj, const double pt_ws[3],
+                                   const double dir[3], const ivp_char_rigid_access_t *rigid)
+{
+    return rigid ? rigid->speed_along(rigid->ctx, obj, pt_ws, dir)
+                 : ivp_char_core_speed_along(NULL, obj, pt_ws, dir);
+}
+
+/* The impulse along `dir` that brings the body to `speed` at the point; 0 if it
+ * is that fast already, DBL_MAX if nothing moves it. */
+static double kcc_impulse_to_speed(const ivp_object_t *obj, const double pt_ws[3],
+                                   const double dir[3], double speed,
+                                   const ivp_char_rigid_access_t *rigid)
+{
+    const double inv_mass = kcc_inv_mass_at(obj, pt_ws, dir);
+    if (!(inv_mass > 1.0e-12)) return DBL_MAX;
+    const double now = kcc_body_speed_along(obj, pt_ws, dir, rigid);
+    return now >= speed ? 0.0 : (speed - now) / inv_mass;
 }
 
 static void kcc_record_impact_if_stronger(ivp_char_numeric_t *n,
@@ -1370,6 +1384,8 @@ void ivp_char_step_substep(ivp_environment_t *env,
     n->vel_ws[0] = v_horiz[0] + v_up * u[0];
     n->vel_ws[1] = v_horiz[1] + v_up * u[1];
     n->vel_ws[2] = v_horiz[2] + v_up * u[2];
+    double arrival[3];
+    kcc_world_velocity(n, arrival);
 
     /* 4. Multi-iteration Capsule Shapecast Collide-and-Slide */
     double rem[3] = { n->vel_ws[0] * dt, n->vel_ws[1] * dt, n->vel_ws[2] * dt };
@@ -1711,17 +1727,24 @@ void ivp_char_step_substep(ivp_environment_t *env,
         /* Zero-gravity worlds apply zero downward phantom weight impulse! */
         const double weight_g = g_mag * n->gravity_scale;
         const bool has_weight = (weight_g > 1.0e-9);
-        const double weight_imp[3] = {
-            -u[0] * (n->mass * weight_g * dt),
-            -u[1] * (n->mass * weight_g * dt),
-            -u[2] * (n->mass * weight_g * dt)
-        };
 
         if (best_ground_hit.target == IVP_SPATIAL_HIT_RIGID && best_ground_hit.rigid_object) {
+            ivp_object_t *ground = best_ground_hit.rigid_object;
+            const bool arrived = landed || inst->support_obj != ground;
             kcc_capture_rigid_support(inst, &best_ground_hit, at_time);
-            if (n->enable_rigid_push && has_weight) {
-                kcc_apply_rigid_impulse(best_ground_hit.rigid_object, n->ground_point_ws,
-                                        weight_imp, rigid);
+            if (n->enable_rigid_push) {
+                double jmag = has_weight ? n->mass * weight_g * dt : 0.0;
+                const double inv_mass = kcc_inv_mass_at(ground, n->ground_point_ws, u);
+                if (arrived && inv_mass > 1.0e-12) {
+                    /* From here on both move together: the body takes its share of the
+                     * momentum that the character arrives with. */
+                    const double closing =
+                        kcc_body_speed_along(ground, n->ground_point_ws, u, rigid) -
+                        kcc_dot(arrival, u);
+                    jmag = fmax(jmag, closing / (1.0 / n->mass + inv_mass));
+                }
+                const double imp[3] = { -u[0] * jmag, -u[1] * jmag, -u[2] * jmag };
+                kcc_apply_rigid_impulse(ground, n->ground_point_ws, imp, rigid);
             }
         }
 #if IVP_ENABLE_SOFTBODY
@@ -1729,6 +1752,8 @@ void ivp_char_step_substep(ivp_environment_t *env,
             kcc_capture_soft_support(env, inst, best_ground_hit.soft_handle,
                                      best_ground_hit.element_index, n->ground_point_ws);
             if (n->enable_softbody_coupling && n->has_support_pose && has_weight) {
+                const double weight = n->mass * weight_g * dt;
+                const double weight_imp[3] = { -u[0] * weight, -u[1] * weight, -u[2] * weight };
                 ivp_soft_system_apply_element_impulse(env, n->support_softbody,
                                                       n->support_soft_element,
                                                       n->support_soft_bary, weight_imp);

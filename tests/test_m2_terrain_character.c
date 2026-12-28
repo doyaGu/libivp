@@ -1817,6 +1817,47 @@ IVP_TEST(kcc_riders_keep_their_place_on_a_moving_body)
     ivp_shape_release(cargo);
 }
 
+/* A character that lands on a floating plate moves on together with it: what it loses
+ * the plate gains. Off its center it also starts to turn. */
+IVP_TEST(kcc_landing_passes_momentum_to_the_ground)
+{
+    static const double k_mass[3] = { 20.0, 75.0, 600.0 };
+    ivp_shape_t *plate = make_box_shape(1, 0.25, 1);
+    for (int c = 0; c < 6; ++c) {
+        const double mass = k_mass[c >> 1], side = (c & 1) ? 0.6 : 0.0;
+        ivp_world_t *w = make_yup_world(8u);
+        const ivp_body_h_t body = add_box(w, plate, 1, 0, 20, 0, mass, false, 0.5);
+        const ivp_char_h_t ch = add_character(w, side, 21.5, 0);
+        const ivp_vec3r_t up = ivp_vec3r(0, 6, 0);
+        const ivp_vec3f_t none = ivp_vec3f(0, 0, 0);
+        IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, body, &up, &none), IVP_OK);
+        ivp_vec3r_t v = up;
+        ivp_vec3f_t spin = none;
+        double v_plate = 0.0, v_char = 0.0;
+        int i = 0;
+        for (; i < 60 && !rider_state(w, ch).is_grounded; ++i) {
+            v_plate = (double)v.k[1];
+            v_char = (double)rider_state(w, ch).linear_velocity_ws.k[1];
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            IVP_ASSERT_EQ(ivp_world_body_get_velocity(w, body, &v, &spin), IVP_OK);
+        }
+        IVP_ASSERT_TRUE(i > 1 && i < 60);
+        const double after = (double)rider_state(w, ch).linear_velocity_ws.k[1];
+        const double g = 9.81 / 60.0;
+        if (side == 0.0) {
+            const double common = (mass * v_plate + 75.0 * v_char) / (mass + 75.0) - g;
+            IVP_ASSERT_NEAR(v.k[1], common, 0.02);
+            IVP_ASSERT_NEAR(after, common, 0.02);
+        } else {
+            /* Counted at the point of contact the plate is lighter, so it slows down less. */
+            IVP_ASSERT_TRUE((double)v.k[1] < v_plate - g - 0.2);
+            IVP_ASSERT_TRUE(fabs((double)spin.k[2]) > 0.2);
+        }
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(plate);
+}
+
 /* A walking character shoves light crates along at its own pace. */
 IVP_TEST(pushed_crates_keep_walking_pace)
 {
@@ -3347,6 +3388,7 @@ int main(void)
     IVP_REGISTER(kcc_leaving_a_platform_keeps_its_velocity);
     IVP_REGISTER(kcc_light_ground_does_not_throw_its_rider);
     IVP_REGISTER(kcc_riders_keep_their_place_on_a_moving_body);
+    IVP_REGISTER(kcc_landing_passes_momentum_to_the_ground);
     IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
     IVP_REGISTER(pushed_crates_keep_walking_pace);
     IVP_REGISTER(idle_character_does_not_creep_down_a_walkable_slope);
