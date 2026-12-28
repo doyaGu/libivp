@@ -305,12 +305,14 @@ typedef struct ivp_soft_tri_pair {
 } ivp_soft_tri_pair_t;
 
 #define IVP_SOFT_NEAR_PER_TRI 24u
+#define IVP_SOFT_NEAR_PER_SEGMENT 16u
 
-/* Self-collision of cloth: the pairs of triangles that can meet while no two nodes
- * move more than `slack` towards each other. Kept for one PSI at most. */
+/* Self-collision of cloth and rods: the pairs of triangles or segments that can meet
+ * while no two nodes move more than `slack` towards each other. Kept for one PSI at
+ * most. */
 typedef struct ivp_soft_near_pairs {
-    ivp_soft_tri_pair_t *pairs;  /* slab: from the front, and from the end those with
-                                  * a common edge */
+    ivp_soft_tri_pair_t *pairs;  /* slab: from the front, and from the end triangles
+                                  * with a common edge */
     ivp_real_t          *at;     /* slab: x, y and z of all nodes at the time */
     uint32_t             cap;
     uint32_t             count;

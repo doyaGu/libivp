@@ -1131,9 +1131,9 @@ static double sc_drift(const ivp_softbody_inst_t *sb, const ivp_real_t *const fr
     return sqrt(sum);
 }
 
-/* Makes sure that sb->near holds all pairs that can touch in this substep. Returns
- * false if there are too many. */
-static bool sc_update_near_pairs(ivp_softbody_inst_t *sb)
+/* Makes sure that sb->near holds all pairs that can touch in this substep, which `keep`
+ * adds to it. Returns false if there are too many. */
+static bool sc_update_near_pairs(ivp_softbody_inst_t *sb, ivp_soft_tri_pairs_fn keep)
 {
     ivp_soft_near_pairs_t *near = &sb->near;
     const size_t nc = sb->nodes.count;
@@ -1153,7 +1153,7 @@ static bool sc_update_near_pairs(ivp_softbody_inst_t *sb)
     near->count = near->wing_count = 0u;
     near->valid = near->this_substep = true;
     for (int k = 0; k < 3; ++k) memcpy(near->at + (size_t)k * nc, pos[k], nc * sizeof(ivp_real_t));
-    ivp_dqbvh_visit_self_pairs(sb, margin, true, sc_keep_found_pairs, &margin);
+    ivp_dqbvh_visit_self_pairs(sb, margin, true, keep, &margin);
     return near->valid;
 }
 
@@ -1380,99 +1380,97 @@ static void sc_collide_rods(const sc_ctx_t *ctx)
     }
 }
 
-/* Where a segment lies along its rod. A mesh may hold several rods, one after the other. */
-typedef struct sc_rod_place {
-    uint32_t first; /* segment of the rod */
-    double   from, to;
-    double   loop;  /* length of a closed rod, 0 for an open one */
-} sc_rod_place_t;
-
-/* Moves on to segment e. To be called for all segments in order. */
-static void sc_rod_advance(const ivp_soft_mesh_t *mesh, uint32_t e, sc_rod_place_t *at)
+/* Do segments e and e + 1 follow each other? A mesh may hold several rods. */
+static inline bool sc_joined(const ivp_soft_mesh_t *mesh, uint32_t e)
 {
-    const uint32_t *const ends = mesh->edge_indices;
-    if (e > 0u && ends[(size_t)e * 2u - 1u] == ends[(size_t)e * 2u]) {
-        at->from = at->to;
-    } else {
-        uint32_t last = e;
-        double length = (double)mesh->edge_rest_len[e];
-        while (last + 1u < mesh->edge_count && ends[(size_t)last * 2u + 1u] == ends[(size_t)last * 2u + 2u]) {
-            length += (double)mesh->edge_rest_len[++last];
-        }
-        at->first = e;
-        at->from = 0.0;
-        at->loop = ends[(size_t)last * 2u + 1u] == ends[(size_t)e * 2u] ? length : 0.0;
-    }
-    at->to = at->from + (double)mesh->edge_rest_len[e];
+    const uint32_t *const ends = mesh->edge_indices + (size_t)e * 2u;
+    return e + 1u < mesh->edge_count && ends[1] == ends[2];
 }
 
-/* Is the rod between two segments, a before b, too short to turn back? */
-static bool sc_only_bent(const sc_rod_place_t *a, const sc_rod_place_t *b, double min_dist)
+/* Is the rod between the segments a < b too short to turn back? */
+static bool sc_only_bent(const ivp_soft_mesh_t *mesh, uint32_t a, uint32_t b, double min_dist)
 {
-    if (a->first != b->first) return false;
-    double between = b->from - a->to;
-    if (a->loop > 0.0) {
-        const double around = a->loop - (b->to - a->from);
-        if (around < between) between = around;
+    const double reach = SC_ROD_BEND * min_dist;
+    double way = 0.0;
+    for (uint32_t e = a; way < reach && sc_joined(mesh, e); way += (double)mesh->edge_rest_len[e]) {
+        if (++e == b) return true;
     }
-    return between < SC_ROD_BEND * min_dist;
+    /* The other way round a closed rod */
+    way = 0.0;
+    while (way < reach && sc_joined(mesh, b)) way += (double)mesh->edge_rest_len[++b];
+    while (way < reach && a > 0u && sc_joined(mesh, a - 1u)) way += (double)mesh->edge_rest_len[--a];
+    return way < reach && mesh->edge_indices[(size_t)b * 2u + 1u] == mesh->edge_indices[(size_t)a * 2u];
 }
 
-static void sc_solve_own_segments(const sc_ctx_t *ctx, const uint32_t *ea, const uint32_t *eb)
+/* Set in the first segment of a pair that is closer than the thickness at rest */
+#define SC_CLOSE_AT_REST (1u << 31)
+
+static double sc_rest_distance(const ivp_softbody_inst_t *sb, const uint32_t *ea, const uint32_t *eb)
 {
-    if (ea[0] == eb[0] || ea[0] == eb[1] || ea[1] == eb[0] || ea[1] == eb[1]) return;
     double rest[4][3];
     for (int i = 0; i < 2; ++i) {
-        sc_rest(ctx->a, ea[i], rest[i]);
-        sc_rest(ctx->a, eb[i], rest[i + 2]);
+        sc_rest(sb, ea[i], rest[i]);
+        sc_rest(sb, eb[i], rest[i + 2]);
     }
     sc_contact_t ct;
-    const double dist = SC_ROD_REST * sc_segment_contact((const double (*)[3])rest, &ct);
-    sc_ctx_t own = *ctx;
-    if (dist < own.min_dist) own.min_dist = dist;
-    if (own.min_dist > 0.0) sc_solve_segments(&own, ea, eb);
+    return SC_ROD_REST * sc_segment_contact((const double (*)[3])rest, &ct);
 }
 
-/* Like sc_collide_rods, for the segments of one body */
-static void sc_collide_rod_with_itself(const sc_ctx_t *ctx)
+/* Can the two segments of a pair touch? Marks the pair, too. */
+static bool sc_tag_segments(const ivp_softbody_inst_t *sb, ivp_soft_tri_pair_t *pair)
 {
-    enum { BLOCK = 16 };
-    const ivp_softbody_inst_t *const sb = ctx->a;
-    const ivp_soft_mesh_t *const mesh = sb->mesh;
-    const float by = (float)(ctx->min_dist * (ctx->keep_apart ? 1.0 : SC_ROD_LATE_GAP));
-    const uint32_t *const ends = mesh->edge_indices;
-    sc_rod_place_t at_b;
-    memset(&at_b, 0, sizeof(at_b));
-    for (uint32_t start = 0u; start < mesh->edge_count; start += BLOCK) {
-        const uint32_t end = mesh->edge_count - start < BLOCK ? mesh->edge_count : start + BLOCK;
-        float boxes[BLOCK][IVP_SOFT_BOX_STRIDE], all[IVP_SOFT_BOX_STRIDE], box[IVP_SOFT_BOX_STRIDE];
-        sc_rod_place_t places[BLOCK], at_a;
-        uint32_t segments[BLOCK], count = 0u;
-        memset(&at_a, 0, sizeof(at_a));
-        for (uint32_t j = start; j < end; ++j) {
-            sc_rod_advance(mesh, j, &at_b);
-            if (!sb->rod_edge_alive[j]) continue;
-            sc_segment_box(sb, ends + (size_t)j * 2u, by, boxes[count]);
-            if (count == 0u) memcpy(all, boxes[0], sizeof(all));
-            for (int k = 0; k < 3; ++k) {
-                all[k] = sc_min(all[k], boxes[count][k]);
-                all[k + 4] = sc_max(all[k + 4], boxes[count][k + 4]);
-            }
-            places[count] = at_b;
-            segments[count++] = j;
+    const double min_dist = 2.0 * (double)sb->material.thickness;
+    const uint32_t a = pair->a < pair->b ? pair->a : pair->b;
+    const uint32_t b = pair->a < pair->b ? pair->b : pair->a;
+    const uint32_t *const ea = sb->mesh->edge_indices + (size_t)a * 2u;
+    const uint32_t *const eb = sb->mesh->edge_indices + (size_t)b * 2u;
+    if (ea[0] == eb[0] || ea[0] == eb[1] || ea[1] == eb[0] || ea[1] == eb[1]) return false;
+    if (sc_only_bent(sb->mesh, a, b, min_dist)) return false;
+    const double rest = sc_rest_distance(sb, ea, eb);
+    pair->a = rest < min_dist ? a | SC_CLOSE_AT_REST : a;
+    pair->b = b;
+    return rest > 0.0;
+}
+
+static void sc_solve_own_segments(const sc_ctx_t *ctx, const ivp_soft_tri_pair_t *pairs, uint32_t count)
+{
+    const uint32_t *const ends = ctx->a->mesh->edge_indices;
+    float box_a[IVP_SOFT_BOX_STRIDE], box_b[IVP_SOFT_BOX_STRIDE];
+    for (uint32_t p = 0u; p < count; ++p) {
+        const uint32_t *const ea = ends + (size_t)(pairs[p].a & ~SC_CLOSE_AT_REST) * 2u;
+        const uint32_t *const eb = ends + (size_t)pairs[p].b * 2u;
+        sc_segment_box(ctx->a, ea, 0.0f, box_a);
+        sc_segment_box(ctx->a, eb, 0.0f, box_b);
+        if (!ivp_soft_boxes_meet(box_a, box_b)) continue;
+        if (pairs[p].a & SC_CLOSE_AT_REST) {
+            sc_ctx_t own = *ctx;
+            own.min_dist = sc_rest_distance(ctx->a, ea, eb);
+            sc_solve_segments(&own, ea, eb);
+        } else {
+            sc_solve_segments(ctx, ea, eb);
         }
-        if (count == 0u) continue;
-        for (uint32_t i = 0u; i < end; ++i) {
-            sc_rod_advance(mesh, i, &at_a);
-            if (!sb->rod_edge_alive[i]) continue;
-            sc_segment_box(sb, ends + (size_t)i * 2u, 0.0f, box);
-            if (!ivp_soft_boxes_meet(box, all)) continue;
-            for (uint32_t j = 0u; j < count; ++j) {
-                if (segments[j] <= i || !ivp_soft_boxes_meet(box, boxes[j])) continue;
-                if (sc_only_bent(&at_a, &places[j], ctx->min_dist)) continue;
-                sc_solve_own_segments(ctx, ends + (size_t)i * 2u, ends + (size_t)segments[j] * 2u);
-            }
-        }
+    }
+}
+
+static void sc_solve_found_segments(ivp_softbody_inst_t *sb, const ivp_soft_tri_pair_t *pairs,
+                                    uint32_t count, void *user)
+{
+    for (uint32_t p = 0u; p < count; ++p) {
+        ivp_soft_tri_pair_t pair = pairs[p];
+        if (sc_tag_segments(sb, &pair)) sc_solve_own_segments((const sc_ctx_t *)user, &pair, 1u);
+    }
+}
+
+static void sc_keep_found_segments(ivp_softbody_inst_t *sb, const ivp_soft_tri_pair_t *pairs,
+                                   uint32_t count, void *user)
+{
+    (void)user;
+    ivp_soft_near_pairs_t *near = &sb->near;
+    for (uint32_t p = 0u; p < count && near->valid; ++p) {
+        ivp_soft_tri_pair_t pair = pairs[p];
+        if (!sc_tag_segments(sb, &pair)) continue;
+        if (near->count < near->cap) near->pairs[near->count++] = pair;
+        else near->valid = false;
     }
 }
 
@@ -1490,9 +1488,13 @@ static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool cross
         ctx.no_crossing = true;
         ctx.keep_apart = pass < SC_ROD_PASSES;
         ctx.lump = pass >= SC_PUSH_PASSES;
-        ctx.margin = sc_box_margin(sb, ctx.keep_apart);
-        ivp_dqbvh_refit_node_boxes(sb, ctx.margin, true);
-        sc_collide_rod_with_itself(&ctx);
+        ctx.margin = (float)((double)sb->material.thickness * (ctx.keep_apart ? 1.0 : SC_ROD_LATE_GAP));
+        if (sc_update_near_pairs(sb, sc_keep_found_segments)) {
+            ivp_dqbvh_refit_node_boxes(sb, ctx.margin, true);
+            sc_solve_own_segments(&ctx, sb->near.pairs, sb->near.count);
+        } else {
+            ivp_dqbvh_visit_self_pairs(sb, ctx.margin, true, sc_solve_found_segments, &ctx);
+        }
         return;
     }
     if (sb->mesh->kind != IVP_SOFTBODY_CLOTH_SHELL) {
@@ -1509,7 +1511,7 @@ static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool cross
     ctx.no_crossing = true;
     ctx.lump = pass >= SC_PUSH_PASSES;
     ctx.margin = sc_box_margin(sb, ctx.keep_apart);
-    if (sc_update_near_pairs(sb)) {
+    if (sc_update_near_pairs(sb, sc_keep_found_pairs)) {
         const ivp_soft_near_pairs_t *near = &sb->near;
         ivp_dqbvh_refit_node_boxes(sb, ctx.margin, true);
         sc_solve_pairs(&ctx, near->pairs, near->count);

@@ -263,6 +263,8 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
         SLAB_RESERVE(edges * 3u, float);   /* rod_omega */
         SLAB_RESERVE(edges * 3u, float);   /* rod_lambda_ss */
         SLAB_RESERVE(edges, uint8_t);      /* rod_edge_alive */
+        SLAB_RESERVE((size_t)edges * IVP_SOFT_NEAR_PER_SEGMENT, ivp_soft_tri_pair_t); /* near.pairs */
+        SLAB_RESERVE((size_t)ncap * 3u, ivp_real_t); /* near.at */
     }
     if (rbends > 0u) {
         SLAB_RESERVE(rbends * 3u, float);  /* rod_lambda_bt */
@@ -354,6 +356,9 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
         SLAB_TAKE(sb->rod_omega, edges * 3u, float);
         SLAB_TAKE(sb->rod_lambda_ss, edges * 3u, float);
         SLAB_TAKE(sb->rod_edge_alive, edges, uint8_t);
+        SLAB_TAKE(sb->near.pairs, (size_t)edges * IVP_SOFT_NEAR_PER_SEGMENT, ivp_soft_tri_pair_t);
+        SLAB_TAKE(sb->near.at, (size_t)ncap * 3u, ivp_real_t);
+        sb->near.cap = edges * IVP_SOFT_NEAR_PER_SEGMENT;
     }
     if (rbends > 0u) {
         SLAB_TAKE(sb->rod_lambda_bt, rbends * 3u, float);
