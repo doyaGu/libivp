@@ -792,7 +792,9 @@ static void p_calc_friction_s_PK(ivp_contact_pt_t *cp, const ivp_vec3r_t *pp, co
         cp->cp_status = IVP_CPBS_NORMAL;
         double iqlen = i_len * i_len;
         double s = (double)lvf_dot(&vec1, &vec2) * iqlen;
-        if (s < 0.0 || s > 1.0) {
+        /* physics_RT.dll RVA 0x1F372 tests C0 alone: a NaN breaks the
+         * friction too */
+        if (!(s >= 0.0) || s > 1.0) {
             info->friction_is_broken = true;
         }
     }

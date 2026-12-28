@@ -605,7 +605,9 @@ static ivp_mrc_type_t p_minimize_BF(mms_t *m, ivp_cache_ball_t *c_B, const ivp_c
         lvf_set_p(&md->contact_plane, &contact_plane);
         D dist_plus_radius = lvp_dot(&p_Fos, &wHesse_vecF_os) - lvp_dot_f(&wHesse_vecF_os, &F_O_os);
         syn_update(c_F, F, IVP_ST_TRIANGLE);
-        if (dist_plus_radius < 0.0f) {
+        /* physics_RT.dll RVA 0x30E65 tests C0 alone: a NaN is behind the
+         * face too */
+        if (!(dist_plus_radius >= 0.0f)) {
             syn_update(c_F, F, IVP_ST_BACKSIDE);
             m->pos_opposite_BacksideOs = p_Fos;
             return IVP_MRC_BACKSIDE;
