@@ -934,6 +934,8 @@ if (IVP_BUILD_TESTS)
     target_include_directories(test_matrix_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     ivp_add_test(test_deferred_deletion tests/test_deferred_deletion.c)
     target_include_directories(test_deferred_deletion PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    ivp_add_test(test_retail_contact tests/test_retail_contact.c)
+    target_include_directories(test_retail_contact PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     # The stored solver outputs use native binary64, independent of the
     # engine's x87 backend. Exercise both the current and legacy row layouts.
     function(ivp_add_lcs_test target row_width)
@@ -1101,6 +1103,7 @@ if (IVP_BUILD_TESTS)
             test_active_value_ext test_collision_filter test_bvh_bottomup
             test_polygon_collision_debug test_fake_jetski
             test_great_matrix_port test_matrix_cache test_deferred_deletion
+            test_retail_contact
             test_p1_controllers test_controller_parity test_car_system
             test_controller_active test_controller_sets test_controller_factory
             test_content_pipeline

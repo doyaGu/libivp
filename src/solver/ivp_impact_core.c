@@ -935,7 +935,9 @@ static void isys_debug_check_all_dists_at_end(impact_system_t *is)
     }
 }
 
-static void isys_init_and_solve(ivp_fr_system_t *fs_system, ivp_fr_core_pair_t *start_pair, ivp_contact_pt_t *start_fr_dist)
+/* Deletes start_mindist when the system runs into its push limit. */
+static void isys_init_and_solve(ivp_mindist_t *start_mindist, ivp_fr_system_t *fs_system,
+                                ivp_fr_core_pair_t *start_pair, ivp_contact_pt_t *start_fr_dist)
 {
     if (!fs_system || !start_pair || !start_fr_dist || !start_pair->objs[0] || !start_pair->objs[1]) {
         IVP_ASSERT(fs_system && start_pair && start_fr_dist && start_pair->objs[0] && start_pair->objs[1]);
@@ -993,10 +995,19 @@ static void isys_init_and_solve(ivp_fr_system_t *fs_system, ivp_fr_core_pair_t *
     while (isys_test_loop_all_pairs(&is)) {
         impact_sys_counter++;
         is.sum_of_pushes++;
-        if (is.sum_of_pushes >= MAXIMUM_SYSTEM_PUSH_NUMBER) {
+        /* physics_RT.dll RVA 0x243FD-0x2442B: the system stops after push
+         * 5001 and deletes the mindist whose impact started it. */
+        if (is.sum_of_pushes > MAXIMUM_SYSTEM_PUSH_NUMBER) {
             IVP_IF(1) {
                 ivp_debug_printf("system_push_number exceeded\n");
             }
+            if (ivp_env_get_current_mindist(is.l_environment) == start_mindist) {
+                /* mindist_base_do_impact restores its caller's values and
+                 * must not delete the mindist again */
+                ivp_env_set_current_mindist(is.l_environment, NULL);
+                ivp_env_set_defer_delete_mindist(is.l_environment, false);
+            }
+            ivp_collision_delete(&start_mindist->coll);
             break;
         }
     }
@@ -1062,7 +1073,8 @@ void ivp_impact_lt_do_impact_of_two_objects(ivp_mindist_t *mindist, ivp_object_t
     ivp_impact_lt_do_impact_long_term(imp_solve, impacteers, rescue_val_addon, my_fr_dist);
     ivp_vec3f_t speed_for_callback = imp_solve->speed;
     if (core1->physical_unmoveable) lvf_mult(&speed_for_callback, -1.0f);
-    isys_init_and_solve(affected_friction_system, pair, my_fr_dist);
+    /* may delete mindist */
+    isys_init_and_solve(mindist, affected_friction_system, pair, my_fr_dist);
     imp_solve->speed = speed_for_callback;
     ivp_env_fire_post_collision(env, imp_solve, d_time_since_last);
 }
