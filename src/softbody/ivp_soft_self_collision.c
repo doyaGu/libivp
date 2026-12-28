@@ -15,8 +15,9 @@
  * tetrahedral body also has an inside: bodies that already overlap may leave it.
  * A rod takes part with its segments. Two rods are round: their center lines keep the
  * sum of the radii apart, and may not come much closer on their way either, since lines
- * that are parallel never cross. A rod does not collide with itself. All bodies of an
- * island share the passes, because undoing one crossing can cause another one elsewhere. */
+ * that are parallel never cross. A rod meets itself in the same way, except where it is
+ * only bent. All bodies of an island share the passes, because undoing one crossing can
+ * cause another one elsewhere. */
 #include "softbody/ivp_soft_internal.h"
 
 #include <math.h>
@@ -42,6 +43,11 @@
 #define SC_ROD_LATE_GAP 0.25
 #define SC_ROD_REST_GAP 0.5
 #define SC_ROD_PASSES   3   /* that restore the distance; piles of rods need more than one */
+/* A round rod cannot turn back within half a circle of its own thickness: parts of one
+ * rod that are nearer along it, as a share of the thickness, do not collide. */
+#define SC_ROD_BEND     1.5708
+#define SC_ROD_REST     0.9 /* share of the distance at rest that parts of a rod keep, if they
+                             * are closer than the thickness then */
 
 typedef struct sc_ctx {
     ivp_softbody_inst_t *a, *b; /* the bodies of the first and the second triangle of a
@@ -115,7 +121,7 @@ static inline void sc_rest(const ivp_softbody_inst_t *sb, uint32_t i, double p[3
 
 void ivp_soft_collision_begin_substep(ivp_softbody_inst_t *sb, bool alone, bool first, int substeps_left)
 {
-    if (alone && (!sb->self_collision || sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD)) return;
+    if (alone && !sb->self_collision) return;
     if (first) sb->near.valid = false;
     sb->near.this_substep = false;
     sb->near.substeps_left = substeps_left;
@@ -1163,40 +1169,6 @@ static bool sc_tet_is_inverted(const ivp_softbody_inst_t *sb, uint32_t t)
     return sc_det(e[0], e[1], e[2]) <= 0.0;
 }
 
-static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool crossings_only)
-{
-    if (!sb->self_collision || sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) return;
-    sc_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.a = ctx.b = sb;
-    ctx.min_dist = (double)sb->material.thickness * 2.0;
-    ctx.friction = (double)(sb->material.surface.friction * sb->material.surface.friction);
-    ctx.keep_apart = pass == 0 && !crossings_only;
-    if (ctx.min_dist <= 0.0) return;
-    if (sb->mesh->kind != IVP_SOFTBODY_CLOTH_SHELL) {
-        if (!ctx.keep_apart) return;
-        /* An inverted part has to pass through the rest of the body to unfold. */
-        for (uint32_t t = 0u; sb->tet_nodes && t < sb->mesh->tet_count; ++t) {
-            if (sb->tet_alive[t] && sc_tet_is_inverted(sb, t)) return;
-        }
-        ctx.margin = (float)sb->material.thickness;
-        ivp_dqbvh_visit_self_pairs(sb, ctx.margin, false, sc_solve_found_pairs, &ctx);
-        return;
-    }
-
-    ctx.no_crossing = true;
-    ctx.lump = pass >= SC_PUSH_PASSES;
-    ctx.margin = sc_box_margin(sb, ctx.keep_apart);
-    if (sc_update_near_pairs(sb)) {
-        const ivp_soft_near_pairs_t *near = &sb->near;
-        ivp_dqbvh_refit_node_boxes(sb, ctx.margin, true);
-        sc_solve_pairs(&ctx, near->pairs, near->count);
-        sc_solve_wings(&ctx, near->pairs + near->cap - near->wing_count, near->wing_count);
-    } else {
-        ivp_dqbvh_visit_self_pairs(sb, ctx.margin, true, sc_solve_found_pairs, &ctx);
-    }
-}
-
 static bool sc_may_collide(const ivp_softbody_inst_t *a, const ivp_softbody_inst_t *b)
 {
     if (a->collision_group != 0 && a->collision_group == b->collision_group) return false;
@@ -1405,6 +1377,145 @@ static void sc_collide_rods(const sc_ctx_t *ctx)
                 sc_solve_segments(ctx, ea + (size_t)i * 2u, eb + (size_t)segments[j] * 2u);
             }
         }
+    }
+}
+
+/* Where a segment lies along its rod. A mesh may hold several rods, one after the other. */
+typedef struct sc_rod_place {
+    uint32_t first; /* segment of the rod */
+    double   from, to;
+    double   loop;  /* length of a closed rod, 0 for an open one */
+} sc_rod_place_t;
+
+/* Moves on to segment e. To be called for all segments in order. */
+static void sc_rod_advance(const ivp_soft_mesh_t *mesh, uint32_t e, sc_rod_place_t *at)
+{
+    const uint32_t *const ends = mesh->edge_indices;
+    if (e > 0u && ends[(size_t)e * 2u - 1u] == ends[(size_t)e * 2u]) {
+        at->from = at->to;
+    } else {
+        uint32_t last = e;
+        double length = (double)mesh->edge_rest_len[e];
+        while (last + 1u < mesh->edge_count && ends[(size_t)last * 2u + 1u] == ends[(size_t)last * 2u + 2u]) {
+            length += (double)mesh->edge_rest_len[++last];
+        }
+        at->first = e;
+        at->from = 0.0;
+        at->loop = ends[(size_t)last * 2u + 1u] == ends[(size_t)e * 2u] ? length : 0.0;
+    }
+    at->to = at->from + (double)mesh->edge_rest_len[e];
+}
+
+/* Is the rod between two segments, a before b, too short to turn back? */
+static bool sc_only_bent(const sc_rod_place_t *a, const sc_rod_place_t *b, double min_dist)
+{
+    if (a->first != b->first) return false;
+    double between = b->from - a->to;
+    if (a->loop > 0.0) {
+        const double around = a->loop - (b->to - a->from);
+        if (around < between) between = around;
+    }
+    return between < SC_ROD_BEND * min_dist;
+}
+
+static void sc_solve_own_segments(const sc_ctx_t *ctx, const uint32_t *ea, const uint32_t *eb)
+{
+    if (ea[0] == eb[0] || ea[0] == eb[1] || ea[1] == eb[0] || ea[1] == eb[1]) return;
+    double rest[4][3];
+    for (int i = 0; i < 2; ++i) {
+        sc_rest(ctx->a, ea[i], rest[i]);
+        sc_rest(ctx->a, eb[i], rest[i + 2]);
+    }
+    sc_contact_t ct;
+    const double dist = SC_ROD_REST * sc_segment_contact((const double (*)[3])rest, &ct);
+    sc_ctx_t own = *ctx;
+    if (dist < own.min_dist) own.min_dist = dist;
+    if (own.min_dist > 0.0) sc_solve_segments(&own, ea, eb);
+}
+
+/* Like sc_collide_rods, for the segments of one body */
+static void sc_collide_rod_with_itself(const sc_ctx_t *ctx)
+{
+    enum { BLOCK = 16 };
+    const ivp_softbody_inst_t *const sb = ctx->a;
+    const ivp_soft_mesh_t *const mesh = sb->mesh;
+    const float by = (float)(ctx->min_dist * (ctx->keep_apart ? 1.0 : SC_ROD_LATE_GAP));
+    const uint32_t *const ends = mesh->edge_indices;
+    sc_rod_place_t at_b;
+    memset(&at_b, 0, sizeof(at_b));
+    for (uint32_t start = 0u; start < mesh->edge_count; start += BLOCK) {
+        const uint32_t end = mesh->edge_count - start < BLOCK ? mesh->edge_count : start + BLOCK;
+        float boxes[BLOCK][IVP_SOFT_BOX_STRIDE], all[IVP_SOFT_BOX_STRIDE], box[IVP_SOFT_BOX_STRIDE];
+        sc_rod_place_t places[BLOCK], at_a;
+        uint32_t segments[BLOCK], count = 0u;
+        memset(&at_a, 0, sizeof(at_a));
+        for (uint32_t j = start; j < end; ++j) {
+            sc_rod_advance(mesh, j, &at_b);
+            if (!sb->rod_edge_alive[j]) continue;
+            sc_segment_box(sb, ends + (size_t)j * 2u, by, boxes[count]);
+            if (count == 0u) memcpy(all, boxes[0], sizeof(all));
+            for (int k = 0; k < 3; ++k) {
+                all[k] = sc_min(all[k], boxes[count][k]);
+                all[k + 4] = sc_max(all[k + 4], boxes[count][k + 4]);
+            }
+            places[count] = at_b;
+            segments[count++] = j;
+        }
+        if (count == 0u) continue;
+        for (uint32_t i = 0u; i < end; ++i) {
+            sc_rod_advance(mesh, i, &at_a);
+            if (!sb->rod_edge_alive[i]) continue;
+            sc_segment_box(sb, ends + (size_t)i * 2u, 0.0f, box);
+            if (!ivp_soft_boxes_meet(box, all)) continue;
+            for (uint32_t j = 0u; j < count; ++j) {
+                if (segments[j] <= i || !ivp_soft_boxes_meet(box, boxes[j])) continue;
+                if (sc_only_bent(&at_a, &places[j], ctx->min_dist)) continue;
+                sc_solve_own_segments(ctx, ends + (size_t)i * 2u, ends + (size_t)segments[j] * 2u);
+            }
+        }
+    }
+}
+
+static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool crossings_only)
+{
+    if (!sb->self_collision) return;
+    sc_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.a = ctx.b = sb;
+    ctx.min_dist = (double)sb->material.thickness * 2.0;
+    ctx.friction = (double)(sb->material.surface.friction * sb->material.surface.friction);
+    ctx.keep_apart = pass == 0 && !crossings_only;
+    if (ctx.min_dist <= 0.0) return;
+    if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+        ctx.no_crossing = true;
+        ctx.keep_apart = pass < SC_ROD_PASSES;
+        ctx.lump = pass >= SC_PUSH_PASSES;
+        ctx.margin = sc_box_margin(sb, ctx.keep_apart);
+        ivp_dqbvh_refit_node_boxes(sb, ctx.margin, true);
+        sc_collide_rod_with_itself(&ctx);
+        return;
+    }
+    if (sb->mesh->kind != IVP_SOFTBODY_CLOTH_SHELL) {
+        if (!ctx.keep_apart) return;
+        /* An inverted part has to pass through the rest of the body to unfold. */
+        for (uint32_t t = 0u; sb->tet_nodes && t < sb->mesh->tet_count; ++t) {
+            if (sb->tet_alive[t] && sc_tet_is_inverted(sb, t)) return;
+        }
+        ctx.margin = (float)sb->material.thickness;
+        ivp_dqbvh_visit_self_pairs(sb, ctx.margin, false, sc_solve_found_pairs, &ctx);
+        return;
+    }
+
+    ctx.no_crossing = true;
+    ctx.lump = pass >= SC_PUSH_PASSES;
+    ctx.margin = sc_box_margin(sb, ctx.keep_apart);
+    if (sc_update_near_pairs(sb)) {
+        const ivp_soft_near_pairs_t *near = &sb->near;
+        ivp_dqbvh_refit_node_boxes(sb, ctx.margin, true);
+        sc_solve_pairs(&ctx, near->pairs, near->count);
+        sc_solve_wings(&ctx, near->pairs + near->cap - near->wing_count, near->wing_count);
+    } else {
+        ivp_dqbvh_visit_self_pairs(sb, ctx.margin, true, sc_solve_found_pairs, &ctx);
     }
 }
 

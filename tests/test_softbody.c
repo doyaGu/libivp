@@ -2877,6 +2877,202 @@ IVP_TEST(rods_rest_on_each_other)
     ivp_soft_mesh_release(mesh);
 }
 
+/* A rod through the given points, which are also its shape at rest */
+static ivp_soft_mesh_t *make_curved_rod_mesh(const ivp_real_t *points, uint32_t count)
+{
+    uint32_t edges[256];
+    if (count < 2u || count > 128u) return NULL;
+    for (uint32_t e = 0u; e + 1u < count; ++e) {
+        edges[e * 2u] = e;
+        edges[e * 2u + 1u] = e + 1u;
+    }
+    ivp_soft_mesh_desc_t desc;
+    ivp_soft_mesh_desc_init(&desc);
+    desc.kind = IVP_SOFTBODY_COSSERAT_ROD;
+    desc.node_count = count;
+    desc.rest_positions_os = points;
+    desc.edge_count = count - 1u;
+    desc.edge_indices = edges;
+    ivp_result_t res = IVP_OK;
+    return ivp_soft_mesh_create(&desc, &res);
+}
+
+/* Least distance between the center lines of segments with at least `skip` others
+ * between them */
+static double own_rod_gap(const ivp_softbody_inst_t *rod, uint32_t skip)
+{
+    double least = 1.0e30;
+    for (uint32_t i = 0u; i < rod->mesh->edge_count; ++i) {
+        for (uint32_t j = i + skip + 1u; j < rod->mesh->edge_count; ++j) {
+            const uint32_t id[4] = { i, i + 1u, j, j + 1u };
+            double x[4][3];
+            for (int k = 0; k < 4; ++k) {
+                x[k][0] = (double)rod->nodes.pos_x[id[k]];
+                x[k][1] = (double)rod->nodes.pos_y[id[k]];
+                x[k][2] = (double)rod->nodes.pos_z[id[k]];
+            }
+            for (int s = 0; s <= 10; ++s) {
+                double p[3], e[3], t = 0.0, ee = 0.0, d2 = 0.0;
+                for (int k = 0; k < 3; ++k) {
+                    p[k] = x[0][k] + 0.1 * s * (x[1][k] - x[0][k]) - x[2][k];
+                    e[k] = x[3][k] - x[2][k];
+                    t += p[k] * e[k];
+                    ee += e[k] * e[k];
+                }
+                t = t < 0.0 ? 0.0 : (t > ee ? 1.0 : t / ee);
+                for (int k = 0; k < 3; ++k) d2 += (p[k] - t * e[k]) * (p[k] - t * e[k]);
+                least = fmin(least, sqrt(d2));
+            }
+        }
+    }
+    return least;
+}
+
+/* The arms of a U swing together, side by side or crossing. */
+IVP_TEST(rod_never_passes_through_itself)
+{
+    for (int c = 0; c < 8; ++c) {
+        const bool fast = (c & 1) != 0, crossed = (c & 2) != 0, self = (c & 4) == 0;
+        ivp_real_t points[33 * 3];
+        for (int i = 0; i < 33; ++i) {
+            double x, y = 0.0, z;
+            if (i < 11 || i > 21) {
+                const int side = i < 11 ? 1 : -1;
+                x = 0.05 * (i < 11 ? 11 - i : i - 21);
+                y = crossed ? 0.4 * side * x : 0.0;
+                z = 0.15 * side;
+            } else {
+                const double angle = (i - 11) * 0.3141592653589793;
+                x = -0.15 * sin(angle);
+                z = 0.15 * cos(angle);
+            }
+            points[i * 3] = (ivp_real_t)x;
+            points[i * 3 + 1] = (ivp_real_t)y;
+            points[i * 3 + 2] = (ivp_real_t)z;
+        }
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_soft_mesh_t *mesh = make_curved_rod_mesh(points, 33u);
+        IVP_ASSERT_NOT_NULL(mesh);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.material.thickness = IVP_REAL(0.01);
+        d.self_collision = self;
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        for (uint32_t i = 0u; i < 33u; ++i) {
+            if (i < 11u) sb->nodes.vel_z[i] = fast ? -20.0f : -5.0f;
+            if (i > 21u) sb->nodes.vel_z[i] = fast ? 20.0f : 5.0f;
+        }
+        bool swapped = false;
+        for (int i = 0; i < 40; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            if (self) IVP_ASSERT_TRUE(own_rod_gap(sb, 1u) > 0.014);
+            /* Side by side, the ends of the arms stay in order. */
+            if (i < 8 && !crossed) swapped |= sb->nodes.pos_z[2] < sb->nodes.pos_z[30];
+        }
+        if (!crossed) IVP_ASSERT_TRUE(swapped == !self);
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
+/* A rope that falls on its end lies on itself in the end. */
+IVP_TEST(rope_piles_up_on_itself)
+{
+    ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+    ivp_object_template_t ot;
+    ivp_object_template_init(&ot);
+    ivp_compact_surface_t *floor_surface =
+        ivp_build_box_surface(ivp_default_allocator(), 5.0f, 0.5f, 5.0f);
+    ivp_surman_polygon_t sm;
+    ivp_surman_polygon_init(&sm, floor_surface);
+    ot.type = IVP_OBJECT_POLYGON;
+    ot.mass = IVP_REAL(1000.0);
+    ot.physical_unmoveable = true;
+    ot.position = ivp_vec3r(0, IVP_REAL(0.5), 0);
+    IVP_ASSERT_NOT_NULL(ivp_environment_create_object(env, &ot, &sm.base));
+    ivp_real_t points[41 * 3];
+    for (int i = 0; i < 41; ++i) {
+        points[i * 3] = (ivp_real_t)(0.01 * sin(i * 0.3));
+        points[i * 3 + 1] = (ivp_real_t)(-0.1 - 0.05 * i);
+        points[i * 3 + 2] = (ivp_real_t)(0.01 * cos(i * 0.23));
+    }
+    ivp_soft_mesh_t *mesh = make_curved_rod_mesh(points, 41u);
+    IVP_ASSERT_NOT_NULL(mesh);
+    ivp_softbody_desc_t d;
+    ivp_softbody_desc_init(&d);
+    d.mesh = mesh;
+    d.material.thickness = IVP_REAL(0.01);
+    d.material.youngs_modulus = IVP_REAL(1.0e5);
+    ivp_softbody_handle_t h;
+    ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+    IVP_ASSERT_NOT_NULL(sb);
+    for (int i = 0; i < 500 && !sb->is_sleeping; ++i) {
+        ivp_environment_simulate_one_psi(env);
+        IVP_ASSERT_TRUE(own_rod_gap(sb, 1u) > 0.014);
+    }
+    IVP_ASSERT_TRUE(sb->is_sleeping);
+    IVP_ASSERT_TRUE(own_rod_gap(sb, 1u) > 0.019);
+    ivp_environment_destroy(env);
+    ivp_compact_surface_free(ivp_default_allocator(), floor_surface);
+    ivp_soft_mesh_release(mesh);
+}
+
+/* Bending is not a contact, even with segments much shorter than the rod is thick, and
+ * neither are windings that touch or overlap at rest. */
+IVP_TEST(bent_rods_do_not_push_themselves_apart)
+{
+    double sum[2];
+    for (int self = 0; self < 2; ++self) {
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_soft_mesh_t *mesh = make_rod_mesh(80u, IVP_REAL(0.005), false);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.material.thickness = IVP_REAL(0.01);
+        d.self_collision = self != 0;
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i) sb->nodes.vel_y[i] = (float)sin(i * 0.075);
+        for (int i = 0; i < 60; ++i) ivp_environment_simulate_one_psi(env);
+        sum[self] = 0.0;
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+            sum[self] += i * ((double)sb->nodes.pos_x[i] + 2.0 * (double)sb->nodes.pos_y[i]);
+        }
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+    IVP_ASSERT_TRUE(sum[0] == sum[1]);
+
+    ivp_real_t points[100 * 3];
+    for (int i = 0; i < 100; ++i) {
+        points[i * 3] = (ivp_real_t)(0.1 * cos(i * 0.3141592653589793));
+        points[i * 3 + 1] = (ivp_real_t)(i * (i < 50 ? 0.0005 : 0.001));
+        points[i * 3 + 2] = (ivp_real_t)(0.1 * sin(i * 0.3141592653589793));
+    }
+    ivp_environment_t *env = make_bare_env(0);
+    ivp_soft_mesh_t *mesh = make_curved_rod_mesh(points, 100u);
+    IVP_ASSERT_NOT_NULL(mesh);
+    ivp_softbody_desc_t d;
+    ivp_softbody_desc_init(&d);
+    d.mesh = mesh;
+    d.material.thickness = IVP_REAL(0.01);
+    ivp_softbody_handle_t h;
+    ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+    IVP_ASSERT_NOT_NULL(sb);
+    for (int i = 0; i < 60; ++i) ivp_environment_simulate_one_psi(env);
+    for (uint32_t i = 0u; i < 100u; ++i) {
+        IVP_ASSERT_NEAR((double)sb->nodes.pos_x[i], (double)points[i * 3u], 1.0e-4);
+        IVP_ASSERT_NEAR((double)sb->nodes.pos_y[i], (double)points[i * 3u + 1u], 1.0e-4);
+        IVP_ASSERT_NEAR((double)sb->nodes.pos_z[i], (double)points[i * 3u + 2u], 1.0e-4);
+    }
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+}
+
 /* Bodies that start inside each other are not held there by their surfaces. */
 IVP_TEST(overlapping_soft_volumes_come_apart)
 {
@@ -3174,6 +3370,9 @@ int main(void)
     IVP_REGISTER(soft_bodies_never_pass_through_each_other);
     IVP_REGISTER(rods_never_pass_through_each_other);
     IVP_REGISTER(rods_rest_on_each_other);
+    IVP_REGISTER(rod_never_passes_through_itself);
+    IVP_REGISTER(rope_piles_up_on_itself);
+    IVP_REGISTER(bent_rods_do_not_push_themselves_apart);
     IVP_REGISTER(overlapping_soft_volumes_come_apart);
     IVP_REGISTER(edges_that_end_up_touching_are_moved_apart);
     IVP_REGISTER(folded_cloth_never_passes_through_itself);
