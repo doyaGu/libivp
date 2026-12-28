@@ -3373,6 +3373,76 @@ IVP_TEST(rods_that_start_inside_a_soft_volume_get_out)
     }
 }
 
+/* A rod that starts in a U on the floor and in the body next to it gets out as well: the
+ * shortest way can lead down into the floor, or into the other body. */
+IVP_TEST(rods_that_start_inside_two_soft_volumes_get_out)
+{
+    static const double at[4][2] = { /* the middle of the rod: height, and across */
+        { -0.05, 0.02 }, { -0.08, -0.03 }, { -0.12, 0.04 }, { -0.16, 0.0 }
+    };
+    ivp_compact_surface_t *floor_surface =
+        ivp_build_box_surface(ivp_default_allocator(), 5.0f, 0.5f, 5.0f);
+    uint8_t full[4 * 4 * 4];
+    for (int i = 0; i < 64; ++i) full[i] = (i % 4 == 1 || i % 4 == 2) && i / 4 % 4 < 3 ? 0u : 1u;
+    ivp_result_t res = IVP_OK;
+    ivp_soft_mesh_t *const u = ivp_soft_mesh_create_from_voxel_grid(full, 4, 4, 4, IVP_REAL(0.08), false, &res);
+    ivp_soft_mesh_t *const cube = make_voxel_cube_mesh(4, 4, 4, IVP_REAL(0.08), false);
+    ivp_soft_mesh_t *const rod = make_rod_mesh(12u, IVP_REAL(0.06), false);
+    IVP_ASSERT_NOT_NULL(u);
+    for (int c = 0; c < 8; ++c) {
+        ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+        ivp_object_template_t ot;
+        ivp_object_template_init(&ot);
+        ivp_surman_polygon_t sm;
+        ivp_surman_polygon_init(&sm, floor_surface);
+        ot.type = IVP_OBJECT_POLYGON;
+        ot.mass = IVP_REAL(1000.0);
+        ot.physical_unmoveable = true;
+        ot.position = ivp_vec3r(0, IVP_REAL(0.5), 0);
+        IVP_ASSERT_NOT_NULL(ivp_environment_create_object(env, &ot, &sm.base));
+        ivp_soft_mesh_t *const mesh[3] = { u, c < 4 ? cube : u, rod };
+        ivp_softbody_handle_t h[3];
+        for (int i = 0; i < 3; ++i) {
+            ivp_softbody_desc_t d;
+            ivp_softbody_desc_init(&d);
+            d.mesh = mesh[i];
+            d.material.thickness = IVP_REAL(0.008);
+            d.material.youngs_modulus = i < 2 ? IVP_REAL(1.0e5) : IVP_REAL(1.0e6);
+            IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
+        }
+        ivp_softbody_inst_t *sb[3];
+        for (int i = 0; i < 3; ++i) {
+            /* The two bodies stand side by side, the rod lies across both. */
+            const double want[3][3] = {
+                { -0.18, -0.17, 0.0 }, { 0.18, -0.17, 0.0 }, { 0.0, at[c % 4][0], at[c % 4][1] }
+            };
+            sb[i] = &env->pl->soft_system->bodies[h[i].slot];
+            double lo[3] = { 1.0e9, 1.0e9, 1.0e9 }, hi[3] = { -1.0e9, -1.0e9, -1.0e9 };
+            for (uint32_t v = 0u; v < sb[i]->nodes.count; ++v) {
+                const double p[3] = { (double)sb[i]->nodes.pos_x[v], (double)sb[i]->nodes.pos_y[v],
+                                      (double)sb[i]->nodes.pos_z[v] };
+                for (int k = 0; k < 3; ++k) {
+                    lo[k] = fmin(lo[k], p[k]);
+                    hi[k] = fmax(hi[k], p[k]);
+                }
+            }
+            for (uint32_t v = 0u; v < sb[i]->nodes.count; ++v) {
+                sb[i]->nodes.pos_x[v] += (ivp_real_t)(want[i][0] - 0.5 * (lo[0] + hi[0]));
+                sb[i]->nodes.pos_y[v] += (ivp_real_t)(want[i][1] - 0.5 * (lo[1] + hi[1]));
+                sb[i]->nodes.pos_z[v] += (ivp_real_t)(want[i][2] - 0.5 * (lo[2] + hi[2]));
+            }
+        }
+        IVP_ASSERT_TRUE(count_cuts(sb[2], sb[0]) > 0 && count_cuts(sb[2], sb[1]) > 0);
+        for (int k = 0; k < 200; ++k) ivp_environment_simulate_one_psi(env);
+        IVP_ASSERT_EQ(count_cuts(sb[2], sb[0]) + count_cuts(sb[2], sb[1]), 0);
+        ivp_environment_destroy(env);
+    }
+    ivp_compact_surface_free(ivp_default_allocator(), floor_surface);
+    ivp_soft_mesh_release(u);
+    ivp_soft_mesh_release(cube);
+    ivp_soft_mesh_release(rod);
+}
+
 /* Layers that something else presses into one plane end a substep exactly touching:
  * the edges must go back to the side they came from. */
 IVP_TEST(edges_that_end_up_touching_are_moved_apart)
@@ -3651,6 +3721,7 @@ int main(void)
     IVP_REGISTER(cloth_that_starts_inside_a_soft_volume_gets_out);
     IVP_REGISTER(cloth_gets_out_of_hollow_soft_volumes);
     IVP_REGISTER(rods_that_start_inside_a_soft_volume_get_out);
+    IVP_REGISTER(rods_that_start_inside_two_soft_volumes_get_out);
     IVP_REGISTER(edges_that_end_up_touching_are_moved_apart);
     IVP_REGISTER(folded_cloth_never_passes_through_itself);
     IVP_REGISTER(crumpled_cloth_stays_untangled_and_comes_to_rest);

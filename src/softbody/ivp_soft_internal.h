@@ -435,10 +435,12 @@ typedef struct ivp_softbody_inst {
     float                 swept_box[8];
     /* The slot + 1 of the tetrahedral body that this cloth or rod is led out of in this
      * substep and in the last one, or 0, and the direction. node_has_tri marks the nodes.
-     * led_left is the distance after which it should be out. */
+     * led_left is the distance after which it should be out, led_far what it was at first,
+     * and led_tries counts the directions in which something was in the way. */
     uint32_t              led_from, led_from_before;
     double                led_way[3];
-    double                led_left;
+    double                led_left, led_far;
+    uint32_t              led_tries;
     uint8_t              *node_has_tri;  /* scratch for tri_features and led_from */
     float                *tri_lambda_s;    /* 3 * tri_count (cloth in-plane FEM lambdas) */
     uint32_t              active_tri_count;

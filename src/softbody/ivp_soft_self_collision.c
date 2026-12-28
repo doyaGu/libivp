@@ -1533,7 +1533,9 @@ static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool cross
  *
  * In a hollow body the rest of it can be stopped by another part of the body, or
  * the shortest way changes to and fro. If it is still inside after the distance
- * that it had to go, it keeps to one way, and all of it passes through the body. */
+ * that it had to go, it keeps to one way, and all of it passes through the body. If that
+ * takes as long again, something else is in the way, such as the floor: the next shortest
+ * way is tried. Other bodies that it is stuck in are passed through, too. */
 #define SC_WAYS         48
 #define SC_WAY_SPREAD   0.95 /* cosine between normals that count as the same */
 #define SC_WAY_KEPT     0.5  /* times shorter, if it is the one of the last substep */
@@ -1681,6 +1683,35 @@ static void sc_move_along(ivp_softbody_inst_t *sb, const uint8_t *marks, const d
     sb->moved = true;
 }
 
+/* The shortest way, or after n tries in vain the one that n others are shorter than.
+ * `keep`: stay with the one of the last substep, but in the first try only once it passes
+ * through the body, and unless another one is much shorter. */
+static int sc_choose_way(const sc_way_out_t *w, const ivp_softbody_inst_t *thin, bool keep, double *length)
+{
+    const int rank = (int)(thin->led_tries % (uint32_t)w->count);
+    double len[SC_WAYS];
+    int best = 0;
+    for (int i = 0; i < w->count; ++i) len[i] = w->outer[i] - w->inner[i];
+    if (keep && rank > 0) {
+        for (int i = 1; i < w->count; ++i) {
+            if (sc_dot(w->way[i], thin->led_way) > sc_dot(w->way[best], thin->led_way)) best = i;
+        }
+        *length = len[best];
+        return best;
+    }
+    for (int i = 0; keep && thin->led_left < 0.0 && i < w->count; ++i) {
+        if (sc_dot(w->way[i], thin->led_way) > SC_WAY_SAME) len[i] *= SC_WAY_KEPT;
+    }
+    for (int r = 0;; ++r) {
+        for (int i = 0; i < w->count; ++i) {
+            if (len[i] < len[best]) best = i;
+        }
+        *length = len[best];
+        if (r == rank) return best;
+        len[best] = 1.0e30;
+    }
+}
+
 /* Leads what is inside of a cloth or rod a step out of the body. The boxes of both trees
  * cover the start of the substep. */
 static void sc_lead_out(const sc_ctx_t *ctx, ivp_softbody_inst_t *thin, ivp_softbody_inst_t *body)
@@ -1709,20 +1740,15 @@ static void sc_lead_out(const sc_ctx_t *ctx, ivp_softbody_inst_t *thin, ivp_soft
     }
     if (w.count == 0) return;
     const bool again = thin->led_from_before == body->slot + 1u;
-    int best = 0;
-    double shortest = 1.0e30;
-    for (int i = 0; i < w.count; ++i) {
-        double length = w.outer[i] - w.inner[i];
-        if (again && thin->led_left < 0.0 && sc_dot(w.way[i], thin->led_way) > SC_WAY_SAME) {
-            length *= SC_WAY_KEPT;
-        }
-        if (length < shortest) {
-            shortest = length;
-            best = i;
-        }
-    }
+    /* It passed through for long enough, but something else stops it. */
+    const bool blocked = again && thin->led_left < -thin->led_far;
+    if (!again) thin->led_tries = 0u;
+    else if (blocked) ++thin->led_tries;
+    double length;
+    const int best = sc_choose_way(&w, thin, again && !blocked, &length);
     const double step = SC_LEAVE_STEP * ctx->min_dist;
-    thin->led_left = again ? thin->led_left - step : SC_WAY_TRIED * shortest;
+    if (!again || blocked) thin->led_left = thin->led_far = SC_WAY_TRIED * length;
+    else thin->led_left -= step;
     const double *const way = w.way[best];
     thin->led_from = body->slot + 1u;
     memcpy(thin->led_way, way, sizeof(thin->led_way));
@@ -1787,9 +1813,15 @@ static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, in
                 a->boxes_margin = b->boxes_margin = -1.0f;
             }
         }
-        if (both[thin]->led_from == both[1 - thin]->slot + 1u) {
+        const bool through = both[thin]->led_from != 0u && both[thin]->led_left < 0.0;
+        bool led = both[thin]->led_from == both[1 - thin]->slot + 1u;
+        if (!led && through) { /* past the others that it is stuck in as well */
+            sc_update_boxes(both, false, ctx.keep_apart);
+            led = sc_overlap_at_start(&ctx);
+        }
+        if (led) {
             ctx.led = both[thin];
-            ctx.led_through = both[thin]->led_left < 0.0;
+            ctx.led_through = through;
         }
     }
     if (ctx.keep_apart) {
