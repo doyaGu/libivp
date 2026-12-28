@@ -2588,6 +2588,157 @@ IVP_TEST(folded_cloth_gains_no_energy_from_self_collision)
     }
 }
 
+static bool segment_cuts_triangle(const double p[3], const double q[3], const double t[3][3])
+{
+    double e1[3], e2[3], d[3], s[3];
+    for (int k = 0; k < 3; ++k) {
+        e1[k] = t[1][k] - t[0][k];
+        e2[k] = t[2][k] - t[0][k];
+        d[k] = q[k] - p[k];
+        s[k] = p[k] - t[0][k];
+    }
+    const double h[3] = { d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2],
+                          d[0] * e2[1] - d[1] * e2[0] };
+    const double det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+    if (fabs(det) < 1.0e-14) return false;
+    const double u = (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]) / det;
+    const double r[3] = { s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2],
+                          s[0] * e1[1] - s[1] * e1[0] };
+    const double v = (d[0] * r[0] + d[1] * r[1] + d[2] * r[2]) / det;
+    const double w = (e2[0] * r[0] + e2[1] * r[1] + e2[2] * r[2]) / det;
+    return u >= 0.0 && v >= 0.0 && u + v <= 1.0 && w >= 0.0 && w <= 1.0;
+}
+
+/* Edges of the sheet that run through one of its triangles */
+static int count_self_cuts(const ivp_softbody_inst_t *sb)
+{
+    int cuts = 0;
+    for (uint32_t t = 0u; t < sb->active_tri_count; ++t) {
+        const uint32_t *a = sb->tri_nodes + (size_t)t * 3u;
+        double tri[3][3], lo[3], hi[3];
+        for (int i = 0; i < 3; ++i) {
+            tri[i][0] = (double)sb->nodes.pos_x[a[i]];
+            tri[i][1] = (double)sb->nodes.pos_y[a[i]];
+            tri[i][2] = (double)sb->nodes.pos_z[a[i]];
+        }
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = fmin(tri[0][k], fmin(tri[1][k], tri[2][k]));
+            hi[k] = fmax(tri[0][k], fmax(tri[1][k], tri[2][k]));
+        }
+        for (uint32_t u = 0u; u < sb->active_tri_count; ++u) {
+            for (uint32_t e = 0u; e < 3u; ++e) {
+                const uint32_t p = sb->tri_nodes[(size_t)u * 3u + e];
+                const uint32_t q = sb->tri_nodes[(size_t)u * 3u + (e + 1u) % 3u];
+                if (p == a[0] || p == a[1] || p == a[2] ||
+                    q == a[0] || q == a[1] || q == a[2]) continue;
+                const double x[3] = { (double)sb->nodes.pos_x[p], (double)sb->nodes.pos_y[p],
+                                      (double)sb->nodes.pos_z[p] };
+                const double y[3] = { (double)sb->nodes.pos_x[q], (double)sb->nodes.pos_y[q],
+                                      (double)sb->nodes.pos_z[q] };
+                bool apart = false;
+                for (int k = 0; k < 3; ++k) {
+                    apart = apart || fmax(x[k], y[k]) < lo[k] || fmin(x[k], y[k]) > hi[k];
+                }
+                cuts += !apart && segment_cuts_triangle(x, y, (const double (*)[3])tri);
+            }
+        }
+    }
+    return cuts;
+}
+
+/* The halves of a large folded sheet slam shut: far more triangles come close
+ * than a fixed pair list held, and they cross a layer within one PSI. */
+IVP_TEST(folded_cloth_never_passes_through_itself)
+{
+    static const float k_speed[4] = { 0.5f, 3.0f, 8.0f, 20.0f };
+    const double r = 0.06, a = 1.5707963267948966 * r;
+    for (int c = 0; c < 8; ++c) {
+        const float v = k_speed[c & 3];
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(12, 12, IVP_REAL(0.05), IVP_REAL(0.05), false);
+        d.mesh = mesh;
+        d.material.thickness = c < 4 ? IVP_REAL(0.02) : IVP_REAL(0.005);
+        d.self_collision = true;
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+            const double x = (double)mesh->rest_pos_x[i];
+            const double over = fabs(x) - a;
+            sb->nodes.pos_x[i] = (ivp_real_t)(over > 0.0 ? -over : r * cos(x / r));
+            sb->nodes.pos_z[i] = (ivp_real_t)(over > 0.0 ? (x > 0.0 ? r : -r) : r * sin(x / r));
+            if (over > 0.0) sb->nodes.vel_z[i] = x > 0.0 ? -v : v;
+        }
+        int cuts = 0;
+        for (int i = 0; i < 40; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            if (i < 12 || i % 4 == 0) cuts += count_self_cuts(sb);
+        }
+        IVP_ASSERT_EQ(cuts, 0);
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
+/* A sheet dropped on its edge crumples into a pile. No layer may slip through
+ * another one, not even under a heavy ball, and the pile has to come to rest. */
+IVP_TEST(crumpled_cloth_stays_untangled_and_comes_to_rest)
+{
+    for (int ball = 0; ball < 2; ++ball) {
+        ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+        ivp_object_template_t ot;
+        ivp_object_template_init(&ot);
+        ivp_compact_surface_t *floor_surface =
+            ivp_build_box_surface(ivp_default_allocator(), 5.0f, 0.5f, 5.0f);
+        ivp_surman_polygon_t sm;
+        ivp_surman_polygon_init(&sm, floor_surface);
+        ot.type = IVP_OBJECT_POLYGON;
+        ot.mass = IVP_REAL(1000.0);
+        ot.physical_unmoveable = true;
+        ot.position = ivp_vec3r(0, IVP_REAL(0.5), 0);
+        IVP_ASSERT_NOT_NULL(ivp_environment_create_object(env, &ot, &sm.base));
+
+        const int n = ball ? 12 : 16;
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(n, n, IVP_REAL(0.05), IVP_REAL(0.05), false);
+        d.mesh = mesh;
+        d.material.thickness = IVP_REAL(0.015);
+        d.material.youngs_modulus = IVP_REAL(1.0e5);
+        d.self_collision = true;
+        d.world_from_mesh.pos = ivp_vec3r(0, (ivp_real_t)(-0.05 * n - 0.1), 0);
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+            sb->nodes.pos_z[i] += (ivp_real_t)(0.02 * sin((double)mesh->rest_pos_x[i] * 5.0) +
+                                               0.02 * sin((double)mesh->rest_pos_y[i] * 7.0));
+        }
+        int cuts = 0;
+        for (int i = 0; i < (ball ? 160 : 600) && !sb->is_sleeping; ++i) {
+            if (ball && i == 80) {
+                ivp_object_template_init(&ot);
+                ot.type = IVP_OBJECT_BALL;
+                ot.ball_radius = IVP_REAL(0.12);
+                ot.mass = IVP_REAL(50.0);
+                ot.position = ivp_vec3r(0, IVP_REAL(-0.7), 0);
+                ivp_object_t *obj = ivp_environment_create_object(env, &ot, NULL);
+                IVP_ASSERT_NOT_NULL(obj);
+                obj->physical_core->speed.k[1] = IVP_REAL(20.0);
+            }
+            ivp_environment_simulate_one_psi(env);
+            if (i % 5 == 0) cuts += count_self_cuts(sb);
+        }
+        IVP_ASSERT_EQ(cuts, 0);
+        if (!ball) IVP_ASSERT_TRUE(sb->is_sleeping);
+        ivp_environment_destroy(env);
+        ivp_compact_surface_free(ivp_default_allocator(), floor_surface);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
 IVP_TEST(rods_keep_their_spin_and_their_length)
 {
     /* Free rod turning about its middle */
@@ -2696,6 +2847,8 @@ int main(void)
     IVP_REGISTER(soft_and_rigid_bodies_fall_asleep_together);
     IVP_REGISTER(fine_meshes_keep_their_size_with_self_collision);
     IVP_REGISTER(folded_cloth_gains_no_energy_from_self_collision);
+    IVP_REGISTER(folded_cloth_never_passes_through_itself);
+    IVP_REGISTER(crumpled_cloth_stays_untangled_and_comes_to_rest);
     IVP_REGISTER(rods_keep_their_spin_and_their_length);
     IVP_REGISTER(tear_next_to_an_anchor_leaves_the_rest_attached);
     IVP_REGISTER(tet_volume_never_gains_energy);

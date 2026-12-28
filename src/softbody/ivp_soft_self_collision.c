@@ -1,0 +1,603 @@
+/* ivp_soft_self_collision.c -- Self-collision of cloth and tetrahedral bodies.
+ *
+ * Every substep walks the refitted QBVH over the volume swept since the start
+ * of the substep, so no pair list is kept and none can overflow. Tetrahedral
+ * bodies keep their nodes away from their surface triangles. Cloth also keeps
+ * its edges from touching and may not pass through itself within a substep: features
+ * whose straight paths cross are put back on the side they came from, and what
+ * still crosses after a few passes moves as one lump. */
+#include "softbody/ivp_soft_internal.h"
+
+#include <math.h>
+#include <string.h>
+
+#define SC_PUSH_PASSES   4   /* passes that push crossing features back */
+#define SC_MAX_PASSES   24   /* the remaining ones move them as one lump */
+#define SC_REST_GAP     0.1  /* share of the thickness kept by later passes */
+/* Edges held a full thickness apart fight the weave of a crumpled sheet, which
+ * then never comes to rest. The nodes keep the thickness. */
+#define SC_EDGE_GAP      0.25
+#define SC_FEATURE_TOL  1.0e-4
+
+typedef struct sc_ctx {
+    double min_dist;
+    double friction;
+    bool   cloth;
+    bool   keep_apart;   /* this pass also restores the thickness */
+    bool   lump;         /* this pass moves crossing features as one */
+    bool   touched;      /* a node was moved */
+    uint32_t crossings;
+} sc_ctx_t;
+
+/* Two features: a node (4 = 1 + 3) and a triangle, or two edges (2 + 2).
+ * c are the weights of the vector between the touching points. */
+typedef struct sc_contact {
+    double c[4];
+    double n[3];
+} sc_contact_t;
+
+static inline double sc_dot(const double a[3], const double b[3])
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static inline void sc_cross(const double a[3], const double b[3], double out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static inline double sc_det(const double a[3], const double b[3], const double c[3])
+{
+    double x[3];
+    sc_cross(a, b, x);
+    return sc_dot(x, c);
+}
+
+static inline double sc_clamp01(double v)
+{
+    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+}
+
+static inline void sc_pos(const ivp_softbody_inst_t *sb, uint32_t i, double p[3])
+{
+    p[0] = (double)sb->nodes.pos_x[i];
+    p[1] = (double)sb->nodes.pos_y[i];
+    p[2] = (double)sb->nodes.pos_z[i];
+}
+
+/* While the bus runs, the interpolation arrays hold the start of the substep. */
+static inline void sc_start(const ivp_softbody_inst_t *sb, uint32_t i, double p[3])
+{
+    p[0] = (double)sb->nodes.interp_x[i];
+    p[1] = (double)sb->nodes.interp_y[i];
+    p[2] = (double)sb->nodes.interp_z[i];
+}
+
+static inline void sc_rest(const ivp_softbody_inst_t *sb, uint32_t i, double p[3])
+{
+    const uint32_t o = sb->nodes.orig_node_id[i];
+    p[0] = (double)sb->mesh->rest_pos_x[o];
+    p[1] = (double)sb->mesh->rest_pos_y[o];
+    p[2] = (double)sb->mesh->rest_pos_z[o];
+}
+
+void ivp_soft_self_collision_begin_substep(ivp_softbody_inst_t *sb)
+{
+    if (!sb->self_collision || sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) return;
+    const size_t bytes = (size_t)sb->nodes.count * sizeof(ivp_real_t);
+    sb->cached_interp_valid = false;
+    memcpy(sb->nodes.interp_x, sb->nodes.pos_x, bytes);
+    memcpy(sb->nodes.interp_y, sb->nodes.pos_y, bytes);
+    memcpy(sb->nodes.interp_z, sb->nodes.pos_z, bytes);
+}
+
+/* Closest points of a node and a triangle. Returns the distance, or a negative
+ * value when the features have no usable direction between them. */
+static double sc_node_tri_contact(const double x[4][3], sc_contact_t *ct)
+{
+    const float zero[3] = { 0.0f, 0.0f, 0.0f };
+    float v[3][3], bary[3], close[3];
+    for (int k = 0; k < 3; ++k) {
+        v[0][k] = (float)(x[2][k] - x[1][k]);
+        v[1][k] = (float)(x[3][k] - x[1][k]);
+        v[2][k] = (float)(x[0][k] - x[1][k]);
+    }
+    ivp_soft_closest_pt_tri_f(v[2], zero, v[0], v[1], bary, close);
+    ct->c[0] = 1.0;
+    ct->c[1] = -(double)bary[0];
+    ct->c[2] = -(double)bary[1];
+    ct->c[3] = -(double)bary[2];
+    double d[3];
+    for (int k = 0; k < 3; ++k) {
+        d[k] = (double)(v[2][k] - close[k]);
+    }
+    double len = sqrt(sc_dot(d, d));
+    if (len > 1.0e-6) {
+        for (int k = 0; k < 3; ++k) ct->n[k] = d[k] / len;
+        return len;
+    }
+    double e1[3], e2[3];
+    for (int k = 0; k < 3; ++k) {
+        e1[k] = x[2][k] - x[1][k];
+        e2[k] = x[3][k] - x[1][k];
+    }
+    sc_cross(e1, e2, ct->n);
+    len = sqrt(sc_dot(ct->n, ct->n));
+    if (len < 1.0e-9) return -1.0;
+    for (int k = 0; k < 3; ++k) ct->n[k] /= len;
+    return 0.0;
+}
+
+/* Closest points of two edges, both inside the edges: contacts at an end are
+ * left to the node tests. Returns a negative value otherwise. */
+static double sc_edge_edge_contact(const double x[4][3], sc_contact_t *ct)
+{
+    double e1[3], e2[3], r[3];
+    for (int k = 0; k < 3; ++k) {
+        e1[k] = x[1][k] - x[0][k];
+        e2[k] = x[3][k] - x[2][k];
+        r[k] = x[0][k] - x[2][k];
+    }
+    const double a = sc_dot(e1, e1), b = sc_dot(e1, e2), e = sc_dot(e2, e2);
+    const double c = sc_dot(e1, r), f = sc_dot(e2, r);
+    const double den = a * e - b * b;
+    if (den <= 1.0e-6 * a * e) return -1.0;
+    const double u = (b * f - c * e) / den;
+    const double w = (a * f - b * c) / den;
+    if (u <= 0.0 || u >= 1.0 || w <= 0.0 || w >= 1.0) return -1.0;
+    ct->c[0] = 1.0 - u;
+    ct->c[1] = u;
+    ct->c[2] = w - 1.0;
+    ct->c[3] = -w;
+    double d[3];
+    for (int k = 0; k < 3; ++k) d[k] = r[k] + e1[k] * u - e2[k] * w;
+    const double len = sqrt(sc_dot(d, d));
+    if (len <= 1.0e-9) return -1.0;
+    for (int k = 0; k < 3; ++k) ct->n[k] = d[k] / len;
+    return len;
+}
+
+/* Neighbours in the mesh may lie closer than the thickness by design: holding
+ * them apart would blow the body up. */
+static double sc_limit_to_rest(const ivp_softbody_inst_t *sb, const uint32_t id[4],
+                               bool edges, double dist)
+{
+    double r[4][3];
+    sc_contact_t ct;
+    for (int i = 0; i < 4; ++i) sc_rest(sb, id[i], r[i]);
+    double rest = edges ? sc_edge_edge_contact(r, &ct) : sc_node_tri_contact(r, &ct);
+    if (rest < 0.0 && edges) {
+        /* The nearest point is an end of an edge. */
+        rest = dist;
+        for (int i = 0; i < 4; ++i) {
+            const int s = i < 2 ? 2 : 0;
+            double e[3], p[3];
+            for (int k = 0; k < 3; ++k) {
+                e[k] = r[s + 1][k] - r[s][k];
+                p[k] = r[i][k] - r[s][k];
+            }
+            const double ee = sc_dot(e, e);
+            const double t = ee > 0.0 ? sc_clamp01(sc_dot(p, e) / ee) : 0.0;
+            for (int k = 0; k < 3; ++k) p[k] -= t * e[k];
+            const double d = sqrt(sc_dot(p, p));
+            if (d < rest) rest = d;
+        }
+    }
+    if (rest < 0.0) rest = 0.0;
+    return rest < dist ? rest : dist;
+}
+
+/* Moves the two features `target` apart along the contact normal and lets
+ * friction take the sliding of this substep. */
+static void sc_push_apart(ivp_softbody_inst_t *sb, const uint32_t id[4],
+                          const sc_contact_t *ct, double target, sc_ctx_t *ctx)
+{
+    double w[4], w_eff = 0.0, gap = 0.0, gap_prev = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        double p[3], o[3], q[3];
+        w[i] = (double)sb->nodes.inv_mass[id[i]];
+        w_eff += w[i] * ct->c[i] * ct->c[i];
+        /* Relative to one node, for the float build */
+        sc_pos(sb, id[0], o);
+        sc_pos(sb, id[i], p);
+        q[0] = (double)sb->nodes.sub_prev_x[id[i]] - o[0];
+        q[1] = (double)sb->nodes.sub_prev_y[id[i]] - o[1];
+        q[2] = (double)sb->nodes.sub_prev_z[id[i]] - o[2];
+        for (int k = 0; k < 3; ++k) p[k] -= o[k];
+        gap += ct->c[i] * sc_dot(ct->n, p);
+        gap_prev += ct->c[i] * sc_dot(ct->n, q);
+    }
+    const double pen = target - gap;
+    if (pen <= 0.0 || w_eff <= 1.0e-12) return;
+
+    /* What overlapped before the substep is moved apart without gaining speed:
+     * the previous positions move along. */
+    double old_share = (target - gap_prev) / pen;
+    if (old_share < 0.0) old_share = 0.0;
+    if (old_share > 1.0) old_share = 1.0;
+    double slip[3] = { 0.0, 0.0, 0.0 };
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t v = id[i];
+        if (w[i] > 0.0) {
+            const double s = w[i] * ct->c[i] * pen / w_eff;
+            const double p = s * old_share;
+            sb->nodes.pos_x[v] = ivp_soft_canon_real(sb->nodes.pos_x[v] + (ivp_real_t)(s * ct->n[0]));
+            sb->nodes.pos_y[v] = ivp_soft_canon_real(sb->nodes.pos_y[v] + (ivp_real_t)(s * ct->n[1]));
+            sb->nodes.pos_z[v] = ivp_soft_canon_real(sb->nodes.pos_z[v] + (ivp_real_t)(s * ct->n[2]));
+            sb->nodes.sub_prev_x[v] = ivp_soft_canon_real(sb->nodes.sub_prev_x[v] + (ivp_real_t)(p * ct->n[0]));
+            sb->nodes.sub_prev_y[v] = ivp_soft_canon_real(sb->nodes.sub_prev_y[v] + (ivp_real_t)(p * ct->n[1]));
+            sb->nodes.sub_prev_z[v] = ivp_soft_canon_real(sb->nodes.sub_prev_z[v] + (ivp_real_t)(p * ct->n[2]));
+        }
+        slip[0] += ct->c[i] * (double)(sb->nodes.pos_x[v] - sb->nodes.sub_prev_x[v]);
+        slip[1] += ct->c[i] * (double)(sb->nodes.pos_y[v] - sb->nodes.sub_prev_y[v]);
+        slip[2] += ct->c[i] * (double)(sb->nodes.pos_z[v] - sb->nodes.sub_prev_z[v]);
+    }
+    ctx->touched = true;
+    if (ctx->friction <= 0.0) return;
+
+    const double along = sc_dot(slip, ct->n);
+    for (int k = 0; k < 3; ++k) slip[k] -= along * ct->n[k];
+    const double len = sqrt(sc_dot(slip, slip));
+    if (len <= 1.0e-7) return;
+    const double max_slip = ctx->friction * pen;
+    const double share = (len <= max_slip ? 1.0 : max_slip / len) / w_eff;
+    for (int i = 0; i < 4; ++i) {
+        if (w[i] <= 0.0) continue;
+        const uint32_t v = id[i];
+        const double s = w[i] * ct->c[i] * share;
+        sb->nodes.pos_x[v] = ivp_soft_canon_real(sb->nodes.pos_x[v] - (ivp_real_t)(s * slip[0]));
+        sb->nodes.pos_y[v] = ivp_soft_canon_real(sb->nodes.pos_y[v] - (ivp_real_t)(s * slip[1]));
+        sb->nodes.pos_z[v] = ivp_soft_canon_real(sb->nodes.pos_z[v] - (ivp_real_t)(s * slip[2]));
+    }
+}
+
+/* Gives the four nodes their common motion since the start of the substep:
+ * what moves as one cannot cross. */
+static void sc_move_as_lump(ivp_softbody_inst_t *sb, const uint32_t id[4], sc_ctx_t *ctx)
+{
+    double sum[3] = { 0.0, 0.0, 0.0 }, mass = 0.0;
+    bool held = false;
+    for (int i = 0; i < 4; ++i) {
+        if (sb->nodes.inv_mass[id[i]] <= 0.0f) held = true;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const double w = (double)sb->nodes.inv_mass[id[i]];
+        double p[3], s[3];
+        if (held && w > 0.0) continue;
+        const double m = held ? 1.0 : 1.0 / w;
+        sc_pos(sb, id[i], p);
+        sc_start(sb, id[i], s);
+        for (int k = 0; k < 3; ++k) sum[k] += m * (p[k] - s[k]);
+        mass += m;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t v = id[i];
+        if (sb->nodes.inv_mass[v] <= 0.0f) continue;
+        sb->nodes.pos_x[v] = ivp_soft_canon_real(sb->nodes.interp_x[v] + (ivp_real_t)(sum[0] / mass));
+        sb->nodes.pos_y[v] = ivp_soft_canon_real(sb->nodes.interp_y[v] + (ivp_real_t)(sum[1] / mass));
+        sb->nodes.pos_z[v] = ivp_soft_canon_real(sb->nodes.interp_z[v] + (ivp_real_t)(sum[2] / mass));
+    }
+    ctx->touched = true;
+}
+
+static double sc_cubic(const double k[4], double t)
+{
+    return ((k[3] * t + k[2]) * t + k[1]) * t + k[0];
+}
+
+/* Tests whether the features meet at time t, when their nodes are coplanar. */
+static bool sc_meet_at(const double e[3][3], const double d[3][3], double t,
+                       bool edges, const double rel[4][3], sc_contact_t *ct)
+{
+    double v[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int k = 0; k < 3; ++k) v[i][k] = e[i][k] + t * d[i][k];
+    }
+    sc_cross(v[0], v[1], ct->n);
+    const double nn = sc_dot(ct->n, ct->n);
+    const double a = sc_dot(v[0], v[0]), b = sc_dot(v[0], v[1]), c = sc_dot(v[1], v[1]);
+    if (nn <= 1.0e-12 * a * c) return false;
+    const double p = sc_dot(v[2], v[0]), q = sc_dot(v[2], v[1]);
+    double s = (p * c - q * b) / nn; /* v2 = s v0 + r v1 */
+    double r = (q * a - p * b) / nn;
+    if (edges) {
+        r = -r;
+        if (s < -SC_FEATURE_TOL || s > 1.0 + SC_FEATURE_TOL ||
+            r < -SC_FEATURE_TOL || r > 1.0 + SC_FEATURE_TOL) return false;
+        s = sc_clamp01(s);
+        r = sc_clamp01(r);
+        ct->c[0] = 1.0 - s;
+        ct->c[1] = s;
+        ct->c[2] = r - 1.0;
+        ct->c[3] = -r;
+    } else {
+        if (s < -SC_FEATURE_TOL || r < -SC_FEATURE_TOL || s + r > 1.0 + SC_FEATURE_TOL) return false;
+        s = sc_clamp01(s);
+        r = sc_clamp01(r);
+        if (s + r > 1.0) r = 1.0 - s;
+        ct->c[0] = 1.0;
+        ct->c[1] = s + r - 1.0;
+        ct->c[2] = -s;
+        ct->c[3] = -r;
+    }
+    double closing = 0.0;
+    for (int i = 0; i < 4; ++i) closing += ct->c[i] * sc_dot(ct->n, rel[i]);
+    if (closing == 0.0) return false;
+    const double inv = (closing < 0.0 ? 1.0 : -1.0) / sqrt(nn);
+    for (int k = 0; k < 3; ++k) ct->n[k] *= inv;
+    return true;
+}
+
+/* First time in (0, 1] at which the straight paths of the features cross */
+static bool sc_find_crossing(const double x0[4][3], const double x1[4][3],
+                             bool edges, sc_contact_t *ct)
+{
+    /* Node 0 against triangle 1 2 3: base 1. Edge 0 1 against edge 2 3: base 0. */
+    const int base = edges ? 0 : 1;
+    const int tip[3] = { edges ? 1 : 2, 3, edges ? 2 : 0 };
+    const int from[3] = { base, edges ? 2 : 1, base };
+    double e[3][3], d[3][3], rel[4][3];
+    for (int i = 0; i < 4; ++i) {
+        for (int k = 0; k < 3; ++k) rel[i][k] = x1[i][k] - x0[i][k];
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            e[i][k] = x0[tip[i]][k] - x0[from[i]][k];
+            d[i][k] = rel[tip[i]][k] - rel[from[i]][k];
+        }
+    }
+    const double k3 = sc_det(d[0], d[1], d[2]);
+    const double k2 = sc_det(d[0], d[1], e[2]) + sc_det(d[0], e[1], d[2]) + sc_det(e[0], d[1], d[2]);
+    const double k1 = sc_det(d[0], e[1], e[2]) + sc_det(e[0], d[1], e[2]) + sc_det(e[0], e[1], d[2]);
+    const double k0 = sc_det(e[0], e[1], e[2]);
+    const double b1 = k0 + k1 / 3.0;
+    const double b2 = k0 + (2.0 * k1 + k2) / 3.0;
+    const double b3 = k0 + k1 + k2 + k3;
+    if ((k0 > 0.0 && b1 > 0.0 && b2 > 0.0 && b3 > 0.0) ||
+        (k0 < 0.0 && b1 < 0.0 && b2 < 0.0 && b3 < 0.0)) return false;
+
+    /* Between the extrema the volume is monotonic. */
+    const double k[4] = { k0, k1, k2, k3 };
+    double knot[4] = { 0.0, 1.0, 1.0, 1.0 };
+    int knots = 1;
+    const double disc = k2 * k2 - 3.0 * k3 * k1;
+    if (disc > 0.0) {
+        const double q = -(k2 + (k2 >= 0.0 ? sqrt(disc) : -sqrt(disc)));
+        double r1 = k3 != 0.0 ? q / (3.0 * k3) : 2.0;
+        double r2 = q != 0.0 ? k1 / q : 2.0;
+        if (r1 > r2) { const double s = r1; r1 = r2; r2 = s; }
+        if (r1 > 0.0 && r1 < 1.0) knot[knots++] = r1;
+        if (r2 > 0.0 && r2 < 1.0) knot[knots++] = r2;
+    }
+    knot[knots++] = 1.0;
+
+    double lo = 0.0, f_lo = k0;
+    for (int i = 1; i < knots; ++i) {
+        const double hi = knot[i];
+        const double f_hi = sc_cubic(k, hi);
+        if ((f_lo < 0.0 && f_hi >= 0.0) || (f_lo > 0.0 && f_hi <= 0.0)) {
+            double a = lo, b = hi;
+            for (int it = 0; it < 48 && b - a > 1.0e-13; ++it) {
+                const double m = 0.5 * (a + b);
+                if ((sc_cubic(k, m) > 0.0) == (f_lo > 0.0)) a = m; else b = m;
+            }
+            if (sc_meet_at((const double (*)[3])e, (const double (*)[3])d, b, edges,
+                           (const double (*)[3])rel, ct)) return true;
+        }
+        lo = hi;
+        f_lo = f_hi;
+    }
+    return false;
+}
+
+static bool sc_segment_hits_tri(const double p[3], const double q[3], const double t[3][3])
+{
+    double e1[3], e2[3], d[3], s[3], h[3], r[3];
+    for (int k = 0; k < 3; ++k) {
+        e1[k] = t[1][k] - t[0][k];
+        e2[k] = t[2][k] - t[0][k];
+        d[k] = q[k] - p[k];
+        s[k] = p[k] - t[0][k];
+    }
+    sc_cross(d, e2, h);
+    const double det = sc_dot(e1, h);
+    if (det == 0.0) return false;
+    const double u = sc_dot(s, h) / det;
+    sc_cross(s, e1, r);
+    const double v = sc_dot(d, r) / det;
+    const double w = sc_dot(e2, r) / det;
+    return u >= 0.0 && v >= 0.0 && u + v <= 1.0 && w >= 0.0 && w <= 1.0;
+}
+
+static bool sc_has_node(const uint32_t *t, uint32_t v)
+{
+    return t[0] == v || t[1] == v || t[2] == v;
+}
+
+/* Triangles that already cut each other must be free to come apart. A node
+ * that they share is no cut. */
+static bool sc_cut_at_start(const ivp_softbody_inst_t *sb, const uint32_t *va, const uint32_t *vb)
+{
+    double a[3][3], b[3][3];
+    for (int i = 0; i < 3; ++i) {
+        sc_start(sb, va[i], a[i]);
+        sc_start(sb, vb[i], b[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const int j = (i + 1) % 3;
+        if (!sc_has_node(vb, va[i]) && !sc_has_node(vb, va[j]) &&
+            sc_segment_hits_tri(a[i], a[j], (const double (*)[3])b)) return true;
+        if (!sc_has_node(va, vb[i]) && !sc_has_node(va, vb[j]) &&
+            sc_segment_hits_tri(b[i], b[j], (const double (*)[3])a)) return true;
+    }
+    return false;
+}
+
+static bool sc_same_origin(const ivp_softbody_inst_t *sb, uint32_t a, uint32_t b)
+{
+    return sb->nodes.orig_node_id[a] == sb->nodes.orig_node_id[b];
+}
+
+typedef enum sc_result { SC_CLEAR, SC_MOVED, SC_CUT } sc_result_t;
+
+/* `va` and `vb` are the nodes of the triangles the features belong to. */
+static sc_result_t sc_solve_features(ivp_softbody_inst_t *sb, const uint32_t id[4], bool edges,
+                                     const uint32_t *va, const uint32_t *vb, sc_ctx_t *ctx)
+{
+    double x0[4][3], x1[4][3], o[3];
+    float w = 0.0f;
+    sc_pos(sb, id[0], o);
+    for (int i = 0; i < 4; ++i) {
+        w += sb->nodes.inv_mass[id[i]];
+        sc_pos(sb, id[i], x1[i]);
+        sc_start(sb, id[i], x0[i]);
+        for (int k = 0; k < 3; ++k) {
+            x1[i][k] -= o[k];
+            x0[i][k] -= o[k];
+        }
+    }
+    if (w <= 0.0f) return SC_CLEAR;
+
+    sc_contact_t ct;
+    if (ctx->cloth) {
+        /* The two halves of a torn node start at the same point. */
+        const int split = edges ? 2 : 1;
+        for (int i = 0; i < split; ++i) {
+            for (int j = split; j < 4; ++j) {
+                if (sc_same_origin(sb, id[i], id[j])) return SC_CLEAR;
+            }
+        }
+        if (sc_find_crossing((const double (*)[3])x0, (const double (*)[3])x1, edges, &ct)) {
+            if (sc_cut_at_start(sb, va, vb)) return SC_CUT;
+            ctx->crossings++;
+            if (ctx->lump) {
+                sc_move_as_lump(sb, id, ctx);
+            } else {
+                const double target = ctx->min_dist * (ctx->keep_apart ? 1.0 : SC_REST_GAP);
+                sc_push_apart(sb, id, &ct, sc_limit_to_rest(sb, id, edges, target), ctx);
+            }
+            return SC_MOVED;
+        }
+    }
+    if (!ctx->keep_apart) return SC_CLEAR;
+    const double dist = edges ? sc_edge_edge_contact((const double (*)[3])x1, &ct)
+                              : sc_node_tri_contact((const double (*)[3])x1, &ct);
+    const double want = ctx->min_dist * (edges ? SC_EDGE_GAP : 1.0);
+    if (dist < 0.0 || dist >= want) return SC_CLEAR;
+    const double target = sc_limit_to_rest(sb, id, edges, want);
+    if (dist >= target) return SC_CLEAR;
+    sc_push_apart(sb, id, &ct, target, ctx);
+    return SC_MOVED;
+}
+
+static inline void sc_edge_box(const float a[6], const float b[6], float out[6])
+{
+    for (int k = 0; k < 3; ++k) {
+        out[k] = a[k] < b[k] ? a[k] : b[k];
+        out[k + 3] = a[k + 3] > b[k + 3] ? a[k + 3] : b[k + 3];
+    }
+}
+
+static inline unsigned sc_boxes_meet(const float a[6], const float b[6])
+{
+    return (unsigned)((a[0] <= b[3]) & (b[0] <= a[3]) & (a[1] <= b[4]) & (b[1] <= a[4]) &
+                      (a[2] <= b[5]) & (b[2] <= a[5]));
+}
+
+/* Boxes are not renewed when nodes move. The last pass moves nothing, so none
+ * of its boxes are out of date. */
+static void sc_solve_tri_pair(ivp_softbody_inst_t *sb, uint32_t ta, const float box_a[6],
+                              uint32_t tb, const float box_b[6], void *user)
+{
+    static const int next[3] = { 1, 2, 0 };
+    sc_ctx_t *ctx = (sc_ctx_t *)user;
+    const uint32_t *va = sb->tri_nodes + (size_t)ta * 3u;
+    const uint32_t *vb = sb->tri_nodes + (size_t)tb * 3u;
+    const float *na[3], *nb[3];
+    /* Bits as in tri_features: nodes and edges that reach the other triangle.
+     * Most do not, and which ones is hard to predict: no early outs here. */
+    unsigned fa = 0u, fb = 0u;
+    for (int k = 0; k < 3; ++k) {
+        na[k] = sb->qbvh.node_boxes + (size_t)va[k] * 6u;
+        nb[k] = sb->qbvh.node_boxes + (size_t)vb[k] * 6u;
+        fa |= sc_boxes_meet(na[k], box_b) << k;
+        fb |= sc_boxes_meet(nb[k], box_a) << k;
+    }
+    fa &= sb->tri_features[ta];
+    fb &= sb->tri_features[tb];
+    for (int k = 0; k < 3 && (fa | fb); ++k) {
+        if ((fa & (1u << k)) && !sc_has_node(vb, va[k])) {
+            const uint32_t id[4] = { va[k], vb[0], vb[1], vb[2] };
+            if (sc_solve_features(sb, id, false, va, vb, ctx) == SC_CUT) return;
+        }
+        if ((fb & (1u << k)) && !sc_has_node(va, vb[k])) {
+            const uint32_t id[4] = { vb[k], va[0], va[1], va[2] };
+            if (sc_solve_features(sb, id, false, va, vb, ctx) == SC_CUT) return;
+        }
+    }
+    if (!ctx->cloth) return;
+
+    float ea[3][6], eb[3][6];
+    fa = fb = 0u;
+    for (int k = 0; k < 3; ++k) {
+        sc_edge_box(na[k], na[next[k]], ea[k]);
+        sc_edge_box(nb[k], nb[next[k]], eb[k]);
+        fa |= sc_boxes_meet(ea[k], box_b) << (k + 3);
+        fb |= sc_boxes_meet(eb[k], box_a) << (k + 3);
+    }
+    fa &= sb->tri_features[ta];
+    fb &= sb->tri_features[tb];
+    if (!fa || !fb) return;
+    for (int i = 0; i < 3; ++i) {
+        if (!(fa & (8u << i))) continue;
+        for (int j = 0; j < 3; ++j) {
+            const uint32_t id[4] = { va[i], va[next[i]], vb[j], vb[next[j]] };
+            if (!(fb & (8u << j)) || !sc_boxes_meet(ea[i], eb[j]) || id[0] == id[2] ||
+                id[0] == id[3] || id[1] == id[2] || id[1] == id[3]) continue;
+            if (sc_solve_features(sb, id, true, va, vb, ctx) == SC_CUT) return;
+        }
+    }
+}
+
+static bool sc_tet_is_inverted(const ivp_softbody_inst_t *sb, uint32_t t)
+{
+    const uint32_t *tv = sb->tet_nodes + (size_t)t * 4u;
+    double o[3], e[3][3];
+    sc_pos(sb, tv[0], o);
+    for (int i = 0; i < 3; ++i) {
+        sc_pos(sb, tv[i + 1], e[i]);
+        for (int k = 0; k < 3; ++k) e[i][k] -= o[k];
+    }
+    return sc_det(e[0], e[1], e[2]) <= 0.0;
+}
+
+void ivp_soft_solve_self_collisions(ivp_softbody_inst_t *sb, bool crossings_only)
+{
+    if (!sb->self_collision || sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) return;
+    sc_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.min_dist = (double)sb->material.thickness * 2.0;
+    ctx.friction = (double)(sb->material.surface.friction * sb->material.surface.friction);
+    ctx.cloth = sb->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL;
+    if (ctx.min_dist <= 0.0) return;
+    if (!ctx.cloth) {
+        if (crossings_only) return;
+        /* An inverted part has to pass through the rest of the body to unfold. */
+        for (uint32_t t = 0u; sb->tet_nodes && t < sb->mesh->tet_count; ++t) {
+            if (sb->tet_alive[t] && sc_tet_is_inverted(sb, t)) return;
+        }
+    }
+
+    for (int pass = 0; pass < SC_MAX_PASSES; ++pass) {
+        ctx.keep_apart = pass == 0 && !crossings_only;
+        ctx.lump = pass >= SC_PUSH_PASSES;
+        ctx.touched = false;
+        ctx.crossings = 0u;
+        const float margin = ctx.keep_apart ? (float)sb->material.thickness : 0.0f;
+        ivp_dqbvh_visit_self_pairs(sb, margin, ctx.cloth, sc_solve_tri_pair, &ctx);
+        /* Moving nodes can make others cross: look again until nothing moves. */
+        if (!ctx.cloth || !ctx.touched) return;
+    }
+}

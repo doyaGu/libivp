@@ -2053,23 +2053,6 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
     const float gy = (float)grav_d[1];
     const float gz = (float)grav_d[2];
 
-    /* Collect self-collision candidate pairs once per PSI using QBVH normal cones */
-    ivp_soft_self_pair_t self_pairs[IVP_SOFT_MAX_SELF_PAIRS];
-    uint32_t total_self_pairs = 0u;
-    for (uint32_t i = 0u; i < sb_count; ++i) {
-        sbs[i]->self_pair_start = total_self_pairs;
-        sbs[i]->self_pair_count = 0u;
-        if (sbs[i]->self_collision && total_self_pairs < IVP_SOFT_MAX_SELF_PAIRS) {
-            uint32_t rem = IVP_SOFT_MAX_SELF_PAIRS - total_self_pairs;
-            if (rem > 512u) rem = 512u;
-            uint32_t cnt = ivp_dqbvh_collect_self_pairs(
-                sbs[i], (float)sbs[i]->material.thickness * 2.0f,
-                self_pairs + total_self_pairs, rem);
-            sbs[i]->self_pair_count = cnt;
-            total_self_pairs += cnt;
-        }
-    }
-
     for (int s = 0; s < substeps; ++s) {
         /* 1. Advance shadow rigid proxies one substep h */
         if (set) mp_set_begin_substep(set, inv_h_d);
@@ -2089,6 +2072,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
         /* 2. Predict softbody nodal positions + apply wind & gravity */
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
             ivp_softbody_inst_t *sb = sbs[bi];
+            ivp_soft_self_collision_begin_substep(sb);
             ivp_soft_apply_wind_forces(sb, h);
             ivp_soft_rod_predict(sb, h);
             const uint32_t nc = sb->nodes.count;
@@ -2117,11 +2101,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
 
         /* 4. Solve self-collisions & inter-softbody (Soft A vs Soft B) contacts */
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
-            if (sbs[bi]->self_pair_count > 0u) {
-                ivp_soft_solve_self_collisions(sbs[bi],
-                                               self_pairs + sbs[bi]->self_pair_start,
-                                               sbs[bi]->self_pair_count, h);
-            }
+            ivp_soft_solve_self_collisions(sbs[bi], false);
         }
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
             for (uint32_t bj = bi + 1u; bj < sb_count; ++bj) {
@@ -2146,6 +2126,9 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
             }
             /* Re-project anchors once after collisions to prevent anchor detachment */
             mp_solve_anchors_for_softbody(sys, sb, proxies, proxy_count, h_d, inv_h_d, false);
+            if (sb_count > 1u || sb->overlap_count > 0u || sb->active_anchor_count > 0u) {
+                ivp_soft_solve_self_collisions(sb, true);
+            }
         }
 
         /* 6. Derive XPBD substep velocities (x - x_sub_prev) / h */
@@ -2187,8 +2170,6 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
     for (uint32_t bi = 0u; bi < sb_count; ++bi) {
         ivp_soft_evaluate_fracture(sys, sbs[bi]);
         sbs[bi]->cached_interp_valid = false;
-        sbs[bi]->self_pair_start = 0u;
-        sbs[bi]->self_pair_count = 0u;
     }
 }
 

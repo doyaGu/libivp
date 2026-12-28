@@ -27,7 +27,6 @@
 #define IVP_SOFT_MAX_SUBSTEPS           16
 #define IVP_SOFT_DEFAULT_SUBSTEPS       6
 #define IVP_SOFT_LOCAL_EVENTS_CAP       32u
-#define IVP_SOFT_MAX_SELF_PAIRS         2048u
 #define IVP_SOFT_SLAB_ALIGN             32u
 
 /* Shared canonical tetrahedron face vertex winding (face f is opposite vertex f;
@@ -293,13 +292,6 @@ typedef struct ivp_dqbvh_node {
     float   max_y[4];
     float   min_z[4];
     float   max_z[4];
-    /* Surface normal cone per child lane: unit axis + cos(half_angle).
-     * cos_half > 0.0f means all normals in subtree lie within one hemisphere
-     * (Provot-Volino self-collision culling). */
-    float   cone_nx[4];
-    float   cone_ny[4];
-    float   cone_nz[4];
-    float   cone_cos[4];
     int32_t child[4];      /* >= 0: internal node index; < 0 (!= INT32_MIN): -(prim_start + 1) */
     int32_t leaf_count[4]; /* > 0 when child[k] < 0 */
     int32_t parent;
@@ -310,6 +302,8 @@ typedef struct ivp_dqbvh_node {
 typedef struct ivp_dqbvh {
     ivp_dqbvh_node_t *nodes;         /* points into softbody numeric slab */
     uint32_t         *prim_indices;  /* points into softbody numeric slab */
+    float            *prim_boxes;    /* min and max of each entry of prim_indices */
+    float            *node_boxes;    /* min and max of each node at the last refit */
     uint32_t          node_count;
     uint32_t          node_cap;
     uint32_t          prim_count;
@@ -318,11 +312,6 @@ typedef struct ivp_dqbvh {
     float             root_min[3];
     float             root_max[3];
 } ivp_dqbvh_t;
-
-typedef struct ivp_soft_self_pair {
-    uint32_t tri_a;
-    uint32_t tri_b;
-} ivp_soft_self_pair_t;
 
 /* ── Pure-numeric SoA nodal storage (lives inside slab_raw) ─────────────── */
 
@@ -338,7 +327,7 @@ typedef struct ivp_soft_nodes_soa {
     ivp_real_t *sub_prev_x;
     ivp_real_t *sub_prev_y;
     ivp_real_t *sub_prev_z;
-    ivp_real_t *interp_x;
+    ivp_real_t *interp_x;   /* start of the substep while the bus runs */
     ivp_real_t *interp_y;
     ivp_real_t *interp_z;
     float      *vel_x;
@@ -410,6 +399,9 @@ typedef struct ivp_softbody_inst {
     uint32_t             *tri_nodes;       /* 3 * tri_cap (cloth or surface+fracture tris) */
     uint32_t             *tri_owner_tet;   /* tri_cap (for tet volumes) */
     uint8_t              *tri_alive;       /* tri_cap (for cloth tearing) */
+    uint8_t              *tri_features;  /* self-collision: bits 0-2 nodes, 3-5 edges
+                                          * (k, k + 1) that this triangle tests */
+    uint8_t              *node_has_tri;  /* scratch for tri_features */
     float                *tri_lambda_s;    /* 3 * tri_count (cloth in-plane FEM lambdas) */
     uint32_t              active_tri_count;
     uint32_t              tri_cap;
@@ -459,8 +451,6 @@ typedef struct ivp_softbody_inst {
 
     /* Per-PSI arena-allocated scratch slices (populated in pre_psi on main thread,
      * owned exclusively by this softbody's disjoint island during parallel solve). */
-    uint32_t              self_pair_start;   /* transient, within a PSI */
-    uint32_t              self_pair_count;
     uint64_t              sleep_support_key; /* what it fell asleep on */
     bool                  sleep_support_valid;
     ivp_object_t        **overlap_objs;
@@ -595,15 +585,25 @@ uint32_t ivp_dqbvh_calc_max_nodes(uint32_t prim_cap);
 void     ivp_dqbvh_build(ivp_softbody_inst_t *sb);
 void     ivp_dqbvh_refit(ivp_softbody_inst_t *sb, float fat_margin);
 void     ivp_dqbvh_refit_swept(ivp_softbody_inst_t *sb, float fat_margin);
-uint32_t ivp_dqbvh_collect_self_pairs(const ivp_softbody_inst_t *sb,
-                                      float margin,
-                                      ivp_soft_self_pair_t *out_pairs,
-                                      uint32_t max_pairs);
+/* Called for each pair of triangles whose boxes come within 2 * margin of each
+ * other. Refits the tree first; `swept` boxes also cover the start of the
+ * substep (nodes.interp_*). Boxes are min and max; fn may move nodes, which
+ * leaves the boxes behind. */
+typedef void (*ivp_soft_tri_pair_fn)(ivp_softbody_inst_t *sb,
+                                     uint32_t tri_a, const float box_a[6],
+                                     uint32_t tri_b, const float box_b[6], void *user);
+void     ivp_dqbvh_visit_self_pairs(ivp_softbody_inst_t *sb, float margin, bool swept,
+                                    ivp_soft_tri_pair_fn fn, void *user);
 bool     ivp_dqbvh_raycast_interp(const ivp_softbody_inst_t *sb,
                                   const ivp_vec3r_t *start_ws,
                                   const ivp_vec3r_t *dir_unit_ws,
                                   ivp_real_t max_length,
                                   ivp_soft_ray_hit_t *out_hit);
+
+/* ivp_soft_self_collision.c */
+void ivp_soft_self_collision_begin_substep(ivp_softbody_inst_t *sb);
+/* crossings_only: only undo what later solvers of the substep pushed through. */
+void ivp_soft_solve_self_collisions(ivp_softbody_inst_t *sb, bool crossings_only);
 
 /* ivp_soft_neohookean.c */
 void ivp_soft_solve_internal_substep(ivp_soft_system_t *sys,
@@ -611,10 +611,6 @@ void ivp_soft_solve_internal_substep(ivp_soft_system_t *sys,
                                      float h,
                                      bool allow_inner_parallel);
 void ivp_soft_apply_wind_forces(ivp_softbody_inst_t *sb, float h);
-void ivp_soft_solve_self_collisions(ivp_softbody_inst_t *sb,
-                                    const ivp_soft_self_pair_t *pairs,
-                                    uint32_t pair_count,
-                                    float h);
 void ivp_soft_solve_pair_collision(ivp_softbody_inst_t *sb_a,
                                    ivp_softbody_inst_t *sb_b);
 void ivp_soft_evaluate_fracture(const ivp_soft_system_t *sys, ivp_softbody_inst_t *sb);

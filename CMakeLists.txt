@@ -394,6 +394,7 @@ if (IVP_ENABLE_SOFTBODY)
             src/softbody/ivp_soft_mesh.c
             src/softbody/ivp_deform_qbvh.c
             src/softbody/ivp_soft_neohookean.c
+            src/softbody/ivp_soft_self_collision.c
             src/softbody/ivp_multiphysics_bus.c
             src/softbody/ivp_soft_system.c
     )
