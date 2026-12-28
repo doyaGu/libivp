@@ -1898,6 +1898,63 @@ IVP_TEST(kcc_stairs_keep_the_walking_pace)
     ivp_shape_release(floor);
 }
 
+/* Low steps, which the round bottom of the capsule rolls over, do not slow the walk
+ * down, turn it aside or lift the character off. Ramps still do slow it down. */
+IVP_TEST(kcc_low_steps_keep_the_walking_pace)
+{
+    static const double k_step[4][2] = { { 0.05, 0.15 }, { 0.08, 0.3 }, { 0.1, 0.3 }, { 0.1, 0.5 } };
+    enum { STEPS = 14 };
+    ivp_shape_t *floor = make_box_shape(60, 0.25, 60);
+    for (int c = 0; c < 16; ++c) {
+        const double rise = k_step[c % 4][0], depth = k_step[c % 4][1];
+        const double pace = (c / 4) % 2 ? 3.0 : 1.0, angle = c / 8 ? 0.6 : 0.0;
+        ivp_shape_t *step = make_box_shape(20, rise * 0.5, 20);
+        ivp_world_t *w = make_yup_world(8u);
+        add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+        for (int i = 0; i < STEPS; ++i) {
+            add_box(w, step, 2u + (uint64_t)i, 21.0 + depth * i, rise * (0.5 + i), 0, 1, true, 0.5);
+        }
+        const ivp_char_h_t ch = add_character(w, 0, 0.92, 0);
+        for (int i = 0; i < 10; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        const double x0 = (double)rider_state(w, ch).position_ws.k[0];
+        walk(w, ch, pace * cos(angle), pace * sin(angle), 0.0);
+        const int psis = (int)((1.0 + depth * STEPS) / (pace * cos(angle)) * 60.0);
+        for (int i = 0; i < psis; ++i) {
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            IVP_ASSERT_TRUE(rider_state(w, ch).is_grounded);
+        }
+        const ivp_world_char_state_t st = rider_state(w, ch);
+        const double time = psis / 60.0;
+        IVP_ASSERT_NEAR((double)st.position_ws.k[0] - x0, pace * cos(angle) * time, 0.02 * pace * time);
+        IVP_ASSERT_NEAR((double)st.position_ws.k[2], pace * sin(angle) * time, 0.02 * pace * time);
+        IVP_ASSERT_TRUE((double)st.position_ws.k[1] > rise * STEPS + 0.85);
+        ivp_world_destroy(w);
+        ivp_shape_release(step);
+    }
+
+    const double tilt = 26.0 * 3.14159265358979 / 180.0;
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.shape = floor;
+    bd.mass = 1;
+    bd.unmovable = true;
+    bd.start_in_simulation = false;
+    bd.orientation.z = (ivp_real_t)sin(0.5 * tilt);
+    bd.orientation.w = (ivp_real_t)cos(0.5 * tilt);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(ivp_world_create_body(w, &bd, NULL)));
+    const ivp_char_h_t ch = add_character(w, 0, 0.6 / cos(tilt) + 0.58, 0);
+    for (int i = 0; i < 10; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    const double x0 = (double)rider_state(w, ch).position_ws.k[0];
+    walk(w, ch, 3, 0, 0.0);
+    for (int i = 0; i < 60; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    const ivp_world_char_state_t st = rider_state(w, ch);
+    IVP_ASSERT_TRUE(st.is_grounded);
+    IVP_ASSERT_NEAR((double)st.position_ws.k[0] - x0, 3.0 * cos(tilt) * cos(tilt), 0.06);
+    ivp_world_destroy(w);
+    ivp_shape_release(floor);
+}
+
 /* A walking character shoves light crates along at its own pace. */
 IVP_TEST(pushed_crates_keep_walking_pace)
 {
@@ -3430,6 +3487,7 @@ int main(void)
     IVP_REGISTER(kcc_riders_keep_their_place_on_a_moving_body);
     IVP_REGISTER(kcc_landing_passes_momentum_to_the_ground);
     IVP_REGISTER(kcc_stairs_keep_the_walking_pace);
+    IVP_REGISTER(kcc_low_steps_keep_the_walking_pace);
     IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
     IVP_REGISTER(pushed_crates_keep_walking_pace);
     IVP_REGISTER(idle_character_does_not_creep_down_a_walkable_slope);

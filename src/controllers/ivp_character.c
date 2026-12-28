@@ -40,6 +40,7 @@
 #define KCC_MAX_DEPEN_HITS    32u
 #define KCC_CONTACT_EPSILON   1.0e-5
 #define KCC_MAX_RIDE_PASSES   4
+#define KCC_EDGE_PROBE        0.01
 #define KCC_PI                3.14159265358979323846
 
 /* ── Small deterministic double vector helpers ──────────────────────────── */
@@ -1114,6 +1115,35 @@ static double kcc_make_up_for_step(ivp_char_numeric_t *n, const double walk_dir[
     return walk;
 }
 
+/* Does the capsule roll over an edge with flatter ground behind it, such as the lip of
+ * a low step? On a ramp the ground just ahead is as steep as the contact. */
+static bool kcc_is_low_edge(const ivp_environment_t *env,
+                            const ivp_char_numeric_t *n,
+                            ivp_time_t at_time,
+                            const ivp_spatial_filter_t *filter,
+                            const double normal[3],
+                            const double point[3])
+{
+    const double *u = n->up_dir_ws;
+    const double cos_slope = kcc_dot(normal, u);
+    double ahead[3];
+    for (int k = 0; k < 3; ++k) ahead[k] = cos_slope * u[k] - normal[k];
+    if (!kcc_norm(ahead)) return false;
+    ivp_vec3r_t from, down;
+    for (int k = 0; k < 3; ++k) {
+        from.k[k] = (ivp_real_t)(point[k] + KCC_EDGE_PROBE * (ahead[k] + 2.0 * u[k]));
+        down.k[k] = (ivp_real_t)-u[k];
+    }
+    ivp_shapecast_hit_t hit;
+    if (!ivp_environment_raycast_at(env, at_time, &from, &down, (ivp_real_t)(4.0 * KCC_EDGE_PROBE),
+                                    filter, &hit)) {
+        return false;
+    }
+    const double face[3] = { (double)hit.hit_normal_ws.k[0], (double)hit.hit_normal_ws.k[1],
+                             (double)hit.hit_normal_ws.k[2] };
+    return kcc_dot(face, u) > 0.5 * (1.0 + cos_slope);
+}
+
 static bool kcc_try_step_up(const ivp_environment_t *env,
                             const ivp_char_numeric_t *n,
                             ivp_time_t at_time,
@@ -1625,6 +1655,15 @@ void ivp_char_step_substep(ivp_environment_t *env,
             }
         }
 
+        /* The lip of a low step lifts a walking character without slowing it down. */
+        const bool over_edge = is_walkable && was_grounded && !jumped &&
+                               kcc_dot(rem, hn) < 0.0 && cos_slope < 0.9999 &&
+                               kcc_is_low_edge(env, n, at_time, &filter, hn, hpt);
+        if (over_edge) {
+            const double rise = -kcc_dot(rem, hn) / cos_slope;
+            for (int k = 0; k < 3; ++k) rem[k] += rise * u[k];
+        }
+
         /* Clip rem and vel_ws against contact plane */
         const double rem_dot = kcc_dot(rem, slide_n);
         if (rem_dot < 0.0) {
@@ -1640,7 +1679,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
         }
         const double pre_vel_up = kcc_dot(n->vel_ws, u);
         const double vel_dot = kcc_dot(n->vel_ws, slide_n);
-        if (vel_dot < 0.0) {
+        if (vel_dot < 0.0 && !over_edge) {
             n->vel_ws[0] -= vel_dot * slide_n[0];
             n->vel_ws[1] -= vel_dot * slide_n[1];
             n->vel_ws[2] -= vel_dot * slide_n[2];
