@@ -385,7 +385,10 @@ IVP_TEST(anomaly_wedged_body_collision_cap_no_overflow) {
 
     /* Wedge a 0.52m-diameter ball into a 0.35m static wall slot and verify
      *    max_collisions_per_psi cleanly pauses the body for the PSI instead of
-     *    spinning through millions of impacts. */
+     *    spinning through millions of impacts.  An impact system stops after
+     *    push 5001 and deletes the mindist that started it, so each side has
+     *    several walls in the same place: with one, the ball is free after two
+     *    systems, long before the mainline limit. */
     ivp_environment_config_t cfg;
     ivp_environment_config_init(&cfg);
     cfg.delta_psi_time = IVP_REAL(1.0) / IVP_REAL(60.0);
@@ -400,9 +403,8 @@ IVP_TEST(anomaly_wedged_body_collision_cap_no_overflow) {
 
     ivp_compact_surface_t *wall_surf = ivp_build_box_surface(NULL, 1.0f, 1.0f, 0.5f);
     IVP_ASSERT_TRUE(wall_surf != NULL);
-    ivp_surman_polygon_t wall_sm0, wall_sm1;
-    ivp_surman_polygon_init(&wall_sm0, wall_surf);
-    ivp_surman_polygon_init(&wall_sm1, wall_surf);
+    enum { WALLS_PER_SIDE = 8 };
+    ivp_surman_polygon_t wall_sm[2 * WALLS_PER_SIDE];
 
     ivp_object_template_t wt;
     ivp_object_template_init(&wt);
@@ -410,10 +412,12 @@ IVP_TEST(anomaly_wedged_body_collision_cap_no_overflow) {
     wt.mass = IVP_REAL(1e6);
     wt.physical_unmoveable = true;
     wt.start_in_simulation = false;
-    ivp_vec3r_set(&wt.position, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(-0.675));
-    IVP_ASSERT_TRUE(ivp_environment_create_object(env, &wt, &wall_sm0.base) != NULL);
-    ivp_vec3r_set(&wt.position, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.675));
-    IVP_ASSERT_TRUE(ivp_environment_create_object(env, &wt, &wall_sm1.base) != NULL);
+    for (int i = 0; i < 2 * WALLS_PER_SIDE; ++i) {
+        ivp_surman_polygon_init(&wall_sm[i], wall_surf);
+        ivp_vec3r_set(&wt.position, IVP_REAL(0.0), IVP_REAL(0.0),
+                      i % 2 ? IVP_REAL(0.675) : IVP_REAL(-0.675));
+        IVP_ASSERT_TRUE(ivp_environment_create_object(env, &wt, &wall_sm[i].base) != NULL);
+    }
 
     ivp_object_template_t bt;
     ivp_object_template_init(&bt);
