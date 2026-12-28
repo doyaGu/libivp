@@ -3374,7 +3374,8 @@ IVP_TEST(rods_that_start_inside_a_soft_volume_get_out)
 }
 
 /* A rod that starts in a U on the floor and in the body next to it gets out as well: the
- * shortest way can lead down into the floor, or into the other body. */
+ * shortest way can lead down into the floor, or into the other body. The body that it is not
+ * led out of yet does not bend it, which would throw it out. */
 IVP_TEST(rods_that_start_inside_two_soft_volumes_get_out)
 {
     static const double at[4][2] = { /* the middle of the rod: height, and across */
@@ -3433,8 +3434,16 @@ IVP_TEST(rods_that_start_inside_two_soft_volumes_get_out)
             }
         }
         IVP_ASSERT_TRUE(count_cuts(sb[2], sb[0]) > 0 && count_cuts(sb[2], sb[1]) > 0);
-        for (int k = 0; k < 200; ++k) ivp_environment_simulate_one_psi(env);
+        double fastest = 0.0; /* of the rod */
+        for (int k = 0; k < 200; ++k) {
+            ivp_environment_simulate_one_psi(env);
+            for (uint32_t v = 0u; v < sb[2]->nodes.count; ++v) {
+                const double x = sb[2]->nodes.vel_x[v], y = sb[2]->nodes.vel_y[v], z = sb[2]->nodes.vel_z[v];
+                fastest = fmax(fastest, sqrt(x * x + y * y + z * z));
+            }
+        }
         IVP_ASSERT_EQ(count_cuts(sb[2], sb[0]) + count_cuts(sb[2], sb[1]), 0);
+        IVP_ASSERT_TRUE(fastest < 3.5);
         ivp_environment_destroy(env);
     }
     ivp_compact_surface_free(ivp_default_allocator(), floor_surface);

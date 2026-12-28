@@ -1535,7 +1535,7 @@ static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool cross
  * the shortest way changes to and fro. If it is still inside after the distance
  * that it had to go, it keeps to one way, and all of it passes through the body. If that
  * takes as long again, something else is in the way, such as the floor: the next shortest
- * way is tried. Other bodies that it is stuck in are passed through, too. */
+ * way is tried. Other bodies that it is stuck in let it pass all the while. */
 #define SC_WAYS         48
 #define SC_WAY_SPREAD   0.95 /* cosine between normals that count as the same */
 #define SC_WAY_KEPT     0.5  /* times shorter, if it is the one of the last substep */
@@ -1813,15 +1813,15 @@ static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, in
                 a->boxes_margin = b->boxes_margin = -1.0f;
             }
         }
-        const bool through = both[thin]->led_from != 0u && both[thin]->led_left < 0.0;
-        bool led = both[thin]->led_from == both[1 - thin]->slot + 1u;
-        if (!led && through) { /* past the others that it is stuck in as well */
-            sc_update_boxes(both, false, ctx.keep_apart);
-            led = sc_overlap_at_start(&ctx);
-        }
-        if (led) {
+        if (both[thin]->led_from == both[1 - thin]->slot + 1u) {
             ctx.led = both[thin];
-            ctx.led_through = through;
+            ctx.led_through = both[thin]->led_left < 0.0;
+        } else if (both[thin]->led_from != 0u) {
+            /* The others that it is stuck in let it pass. They would bend it, and it would
+             * whip out of them. */
+            sc_update_boxes(both, false, ctx.keep_apart);
+            ctx.led_through = sc_overlap_at_start(&ctx);
+            ctx.led = ctx.led_through ? both[thin] : NULL;
         }
     }
     if (ctx.keep_apart) {
