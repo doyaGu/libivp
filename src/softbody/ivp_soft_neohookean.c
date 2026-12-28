@@ -1533,7 +1533,7 @@ static bool soft_tet_has_positive_vol(const ivp_softbody_inst_t *sb, uint32_t t)
 /* ── Nodes of one body against the surface of a tetrahedral one ─────────── */
 
 bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_inst_t *sb_t,
-                                     float min_dist, float mu_fric)
+                                     float min_dist, float mu_fric, bool from_inside)
 {
     bool moved = false;
     if (sb_t->active_tri_count == 0u || sb_v->nodes.count == 0u) return false;
@@ -1652,7 +1652,7 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
 
         if (best_signed_d < -1.0e-5f) {
             /* Node penetrated behind its closest exterior face: push out along +fn */
-            if (dist < max_inside) {
+            if (from_inside && dist < max_inside) {
                 best_pen = min_dist + dist;
             }
         } else if (dist < min_dist) {
@@ -1676,10 +1676,29 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
         const float lam = best_pen / w_eff;
         moved = true;
 
+        /* A cloth that was much too close before the substep, as when it comes out of the
+         * body, does not gain speed: the previous positions move along. */
+        float quiet = 0.0f;
+        if (sb_v->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL) {
+            float gap = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t v = best_tri[k];
+                gap += best_bary[k] *
+                       ((float)(sb_v->nodes.sub_prev_x[vq] - sb_t->nodes.sub_prev_x[v]) * best_n[0] +
+                        (float)(sb_v->nodes.sub_prev_y[vq] - sb_t->nodes.sub_prev_y[v]) * best_n[1] +
+                        (float)(sb_v->nodes.sub_prev_z[vq] - sb_t->nodes.sub_prev_z[v]) * best_n[2]);
+            }
+            if (gap < 0.5f * min_dist) quiet = (min_dist - gap) / best_pen;
+            if (quiet > 1.0f) quiet = 1.0f;
+        }
+
         if (wq > 0.0f) {
             sb_v->nodes.pos_x[vq] = ivp_soft_canon_real(sb_v->nodes.pos_x[vq] + (ivp_real_t)(wq * lam * best_n[0]));
             sb_v->nodes.pos_y[vq] = ivp_soft_canon_real(sb_v->nodes.pos_y[vq] + (ivp_real_t)(wq * lam * best_n[1]));
             sb_v->nodes.pos_z[vq] = ivp_soft_canon_real(sb_v->nodes.pos_z[vq] + (ivp_real_t)(wq * lam * best_n[2]));
+            sb_v->nodes.sub_prev_x[vq] = ivp_soft_canon_real(sb_v->nodes.sub_prev_x[vq] + (ivp_real_t)(quiet * wq * lam * best_n[0]));
+            sb_v->nodes.sub_prev_y[vq] = ivp_soft_canon_real(sb_v->nodes.sub_prev_y[vq] + (ivp_real_t)(quiet * wq * lam * best_n[1]));
+            sb_v->nodes.sub_prev_z[vq] = ivp_soft_canon_real(sb_v->nodes.sub_prev_z[vq] + (ivp_real_t)(quiet * wq * lam * best_n[2]));
         }
         const float ws[3] = { w0, w1, w2 };
         for (int k = 0; k < 3; ++k) {
@@ -1689,6 +1708,9 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
             sb_t->nodes.pos_x[vk] = ivp_soft_canon_real(sb_t->nodes.pos_x[vk] - (ivp_real_t)(s * best_n[0]));
             sb_t->nodes.pos_y[vk] = ivp_soft_canon_real(sb_t->nodes.pos_y[vk] - (ivp_real_t)(s * best_n[1]));
             sb_t->nodes.pos_z[vk] = ivp_soft_canon_real(sb_t->nodes.pos_z[vk] - (ivp_real_t)(s * best_n[2]));
+            sb_t->nodes.sub_prev_x[vk] = ivp_soft_canon_real(sb_t->nodes.sub_prev_x[vk] - (ivp_real_t)(quiet * s * best_n[0]));
+            sb_t->nodes.sub_prev_y[vk] = ivp_soft_canon_real(sb_t->nodes.sub_prev_y[vk] - (ivp_real_t)(quiet * s * best_n[1]));
+            sb_t->nodes.sub_prev_z[vk] = ivp_soft_canon_real(sb_t->nodes.sub_prev_z[vk] - (ivp_real_t)(quiet * s * best_n[2]));
         }
 
         /* Coulomb tangential friction between Soft A and Soft B */

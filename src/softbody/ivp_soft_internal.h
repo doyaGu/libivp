@@ -433,7 +433,11 @@ typedef struct ivp_softbody_inst {
     bool                  moved, moved_before;
     float                 boxes_margin;
     float                 swept_box[8];
-    uint8_t              *node_has_tri;  /* scratch for tri_features */
+    /* The slot + 1 of the tetrahedral body that this cloth is led out of in this
+     * substep, or 0, and the direction. node_has_tri marks the nodes. */
+    uint32_t              led_from;
+    double                led_way[3];
+    uint8_t              *node_has_tri;  /* scratch for tri_features and led_from */
     float                *tri_lambda_s;    /* 3 * tri_count (cloth in-plane FEM lambdas) */
     uint32_t              active_tri_count;
     uint32_t              tri_cap;
@@ -671,10 +675,10 @@ void ivp_soft_solve_internal_substep(ivp_soft_system_t *sys,
                                      float h,
                                      bool allow_inner_parallel);
 void ivp_soft_apply_wind_forces(ivp_softbody_inst_t *sb, float h);
-/* Moves nodes of sb_v that are in or close to the tetrahedral body sb_t out of it.
- * Returns whether any node was moved. */
+/* Moves nodes of sb_v that are in (with from_inside) or close to the tetrahedral body
+ * sb_t out of it. Returns whether any node was moved. */
 bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_inst_t *sb_t,
-                                     float min_dist, float mu_fric);
+                                     float min_dist, float mu_fric, bool from_inside);
 void ivp_soft_evaluate_fracture(const ivp_soft_system_t *sys, ivp_softbody_inst_t *sb);
 void ivp_soft_rod_predict(ivp_softbody_inst_t *sb, float h);
 void ivp_soft_rod_update_velocity(ivp_softbody_inst_t *sb, float inv_h);

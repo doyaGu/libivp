@@ -12,7 +12,8 @@
  * ever left out.
  *
  * Two bodies are treated like two parts of one cloth, whatever they are made of. A
- * tetrahedral body also has an inside: bodies that already overlap may leave it.
+ * tetrahedral body also has an inside: bodies that already overlap may leave it, and a
+ * cloth is led out of it, all in one direction.
  * A rod takes part with its segments. Two rods are round: their center lines keep the
  * sum of the radii apart, and may not come much closer on their way either, since lines
  * that are parallel never cross. A rod meets itself in the same way, except where it is
@@ -53,6 +54,7 @@ typedef struct sc_ctx {
     ivp_softbody_inst_t *a, *b; /* the bodies of the first and the second triangle of a
                                  * pair; the same one for self-collision */
     int *overlap;        /* of two bodies at the start of the substep, -1 if not known yet */
+    const ivp_softbody_inst_t *led; /* the cloth of the two that is led out of the other body */
     double min_dist;
     double friction;
     bool   no_crossing;  /* features may not pass through each other */
@@ -121,6 +123,7 @@ static inline void sc_rest(const ivp_softbody_inst_t *sb, uint32_t i, double p[3
 
 void ivp_soft_collision_begin_substep(ivp_softbody_inst_t *sb, bool alone, bool first, int substeps_left)
 {
+    sb->led_from = 0u;
     if (alone && !sb->self_collision) return;
     if (first) sb->near.valid = false;
     sb->near.this_substep = false;
@@ -643,9 +646,9 @@ static void sc_find_cut(ivp_softbody_inst_t *sb, const ivp_soft_tri_pair_t *pair
     }
 }
 
-/* Was the body `in` inside the closed surface of `sb` at the start? They do not cut
- * each other: any node tells. */
-static bool sc_starts_inside(const ivp_softbody_inst_t *in, const ivp_softbody_inst_t *sb)
+/* Was the node of `in` inside the closed surface of `sb` at the start? */
+static bool sc_node_starts_inside(const ivp_softbody_inst_t *in, uint32_t node,
+                                  const ivp_softbody_inst_t *sb)
 {
     if (sb->mesh->kind != IVP_SOFTBODY_TET_VOLUME) return false;
     /* To a point beyond the body, in a direction that hardly hits an edge */
@@ -657,7 +660,10 @@ static bool sc_starts_inside(const ivp_softbody_inst_t *in, const ivp_softbody_i
     const double zero[3] = { 0.0, 0.0, 0.0 };
     double o[3];
     bool inside = false;
-    sc_start(in, 0u, o);
+    sc_start(in, node, o);
+    for (int k = 0; k < 3; ++k) {
+        if (o[k] < (double)sb->swept_box[k] || o[k] > (double)sb->swept_box[k + 4]) return false;
+    }
     for (uint32_t i = 0u; i < sb->active_tri_count; ++i) {
         double x[3][3];
         for (int j = 0; j < 3; ++j) {
@@ -680,7 +686,9 @@ static bool sc_overlap_at_start(const sc_ctx_t *ctx)
     } else {
         ivp_dqbvh_visit_body_pairs(ctx->a, ctx->b, sc_find_cut, &c);
     }
-    if (*ctx->overlap == 0 && (sc_starts_inside(ctx->a, ctx->b) || sc_starts_inside(ctx->b, ctx->a))) {
+    /* If they do not cut each other, any node tells. */
+    if (*ctx->overlap == 0 && (sc_node_starts_inside(ctx->a, 0u, ctx->b) ||
+                               sc_node_starts_inside(ctx->b, 0u, ctx->a))) {
         *ctx->overlap = 1;
     }
     return *ctx->overlap > 0;
@@ -689,8 +697,8 @@ static bool sc_overlap_at_start(const sc_ctx_t *ctx)
 /* Are the features of bodies that overlap about to come apart? n points from the
  * second feature to the first one. */
 static bool sc_leaves_inside(const sc_ctx_t *ctx, const ivp_softbody_inst_t *first,
-                             const ivp_softbody_inst_t *second, const sc_tri_pair_t *t, bool swap, const uint32_t id[4], bool edges,
-                             const double n[3])
+                             const ivp_softbody_inst_t *second, const sc_tri_pair_t *t, bool swap,
+                             const uint32_t id[4], bool edges, const double n[3])
 {
     const double back[3] = { -n[0], -n[1], -n[2] };
     /* Two volumes are pushed apart by their nodes: their surfaces must not hold them. */
@@ -699,6 +707,22 @@ static bool sc_leaves_inside(const sc_ctx_t *ctx, const ivp_softbody_inst_t *fir
     }
     return (sc_is_inside(second, swap ? t->ta : t->tb, id[edges ? 2 : 1], n) ||
             sc_is_inside(first, swap ? t->tb : t->ta, id[0], back)) && sc_overlap_at_start(ctx);
+}
+
+/* Would moving the features apart along n, from the second to the first one, put a part
+ * of a cloth back that is led out of the other body? */
+static bool sc_holds_back(const sc_ctx_t *ctx, const ivp_softbody_inst_t *first,
+                          const uint32_t id[4], bool edges, const double n[3])
+{
+    const ivp_softbody_inst_t *const led = ctx->led;
+    if (!led) return false;
+    const int split = edges ? 2 : 1, from = led == first ? 0 : split, to = led == first ? split : 4;
+    const double along = sc_dot(n, led->led_way);
+    if (led == first ? along >= 0.0 : along <= 0.0) return false;
+    for (int i = from; i < to; ++i) {
+        if (led->node_has_tri[id[i]]) return true;
+    }
+    return false;
 }
 
 /* Two features of a pair of triangles. `swap`: the first one belongs to the second
@@ -741,7 +765,8 @@ static sc_result_t sc_solve_features(const sc_ctx_t *ctx, const sc_tri_pair_t *t
                 (dist >= 0.0 && dist < ctx->min_dist * SC_TOUCH_GAP &&
                  sc_face_start((const double (*)[3])x0, (const double (*)[3])x1, edges, &ct, &cross))) {
                 if (sc_cut_at_start(ctx, t->va, t->vb)) return SC_CUT;
-                if (!same && sc_leaves_inside(ctx, first, second, t, swap, id, edges, cross.n)) return SC_CLEAR;
+                if (!same && (sc_holds_back(ctx, first, id, edges, cross.n) ||
+                              sc_leaves_inside(ctx, first, second, t, swap, id, edges, cross.n))) return SC_CLEAR;
                 if (ctx->lump) {
                     sc_move_as_lump(of, id);
                 } else {
@@ -759,6 +784,7 @@ static sc_result_t sc_solve_features(const sc_ctx_t *ctx, const sc_tri_pair_t *t
     if (!same) {
         /* ivp_soft_push_nodes_out_of_tets does these. */
         if (!edges && second->mesh->kind == IVP_SOFTBODY_TET_VOLUME) return SC_CLEAR;
+        if (sc_holds_back(ctx, first, id, edges, ct.n)) return SC_CLEAR;
         if (sc_leaves_inside(ctx, first, second, t, swap, id, edges, ct.n)) return SC_CLEAR;
     }
     const double target = same ? sc_limit_to_rest(first, id, edges, want) : want;
@@ -1495,6 +1521,214 @@ static void sc_collide_with_itself(ivp_softbody_inst_t *sb, int pass, bool cross
     }
 }
 
+/* ── Cloth that is stuck in a tetrahedral body ── */
+
+/* Each node by itself would leave through the nearest face, some of them on one side
+ * and some on the other, and the cloth would stay in between. All of what is inside
+ * goes the same way instead: the one of the outward normals of the surface along which
+ * the way out is the shortest. The nodes that move are marked in node_has_tri. */
+#define SC_WAYS         48
+#define SC_WAY_SPREAD   0.95 /* cosine between normals that count as the same */
+#define SC_LEAVE_STEP   0.1  /* share of the distance to keep, in a substep */
+
+typedef struct sc_way_out {
+    sc_ctx_t        ctx; /* the cloth is the first body */
+    double          way[SC_WAYS][3];
+    double          inner[SC_WAYS]; /* where the cloth starts along it, */
+    double          outer[SC_WAYS]; /* and where the body ends */
+    int             count;
+    double          o[3];
+} sc_way_out_t;
+
+static void sc_add_inner_point(sc_way_out_t *w, const double p[3])
+{
+    for (int i = 0; i < w->count; ++i) {
+        const double at = sc_dot(w->way[i], p);
+        if (at < w->inner[i]) w->inner[i] = at;
+    }
+}
+
+/* The point where the segment pq goes through the triangle, if it does */
+static bool sc_add_cut(sc_way_out_t *w, const double p[3], const double q[3], const double t[3][3])
+{
+    if (!sc_segment_hits_tri(p, q, t)) return false;
+    double e1[3], e2[3], n[3], d[3], r[3];
+    for (int k = 0; k < 3; ++k) {
+        e1[k] = t[1][k] - t[0][k];
+        e2[k] = t[2][k] - t[0][k];
+        d[k] = q[k] - p[k];
+        r[k] = t[0][k] - p[k];
+    }
+    sc_cross(e1, e2, n);
+    const double at = sc_dot(n, r) / sc_dot(n, d);
+    for (int k = 0; k < 3; ++k) r[k] = p[k] + at * d[k];
+    sc_add_inner_point(w, r);
+    return true;
+}
+
+static void sc_mark_cut(ivp_softbody_inst_t *cloth, const ivp_soft_tri_pair_t *pairs,
+                        uint32_t count, void *user)
+{
+    sc_way_out_t *const w = (sc_way_out_t *)user;
+    for (uint32_t p = 0u; p < count; ++p) {
+        uint32_t segment[3];
+        const sc_tri_pair_t t = sc_pair_nodes(&w->ctx, &pairs[p], segment);
+        double a[3][3], b[3][3];
+        for (int i = 0; i < 3; ++i) {
+            sc_start(cloth, t.va[i], a[i]);
+            sc_start(w->ctx.b, t.vb[i], b[i]);
+            for (int k = 0; k < 3; ++k) {
+                a[i][k] -= w->o[k];
+                b[i][k] -= w->o[k];
+            }
+        }
+        bool cut = false;
+        for (int i = 0; i < 3; ++i) {
+            const int j = (i + 1) % 3;
+            cut |= sc_add_cut(w, a[i], a[j], (const double (*)[3])b);
+            cut |= sc_add_cut(w, b[i], b[j], (const double (*)[3])a);
+        }
+        for (int i = 0; cut && i < 3; ++i) cloth->node_has_tri[t.va[i]] = 1u;
+    }
+}
+
+/* Outward normals of the surface that differ, and how far the body reaches along them */
+static void sc_find_ways(sc_way_out_t *w)
+{
+    const ivp_softbody_inst_t *const sb = w->ctx.b;
+    for (uint32_t i = 0u; i < sb->active_tri_count && w->count < SC_WAYS; ++i) {
+        const uint32_t *const t = sb->tri_nodes + (size_t)i * 3u;
+        double x[3][3], n[3];
+        for (int j = 0; j < 3; ++j) sc_start(sb, t[j], x[j]);
+        for (int k = 0; k < 3; ++k) {
+            x[1][k] -= x[0][k];
+            x[2][k] -= x[0][k];
+        }
+        sc_cross(x[2], x[1], n);
+        const double len = sqrt(sc_dot(n, n));
+        if (len <= 0.0) continue;
+        for (int k = 0; k < 3; ++k) n[k] /= len;
+        int same = 0;
+        while (same < w->count && sc_dot(n, w->way[same]) < SC_WAY_SPREAD) ++same;
+        if (same < w->count) continue;
+        memcpy(w->way[w->count], n, sizeof(n));
+        w->inner[w->count] = 1.0e30;
+        w->outer[w->count++] = -1.0e30;
+    }
+    for (uint32_t v = 0u; v < sb->nodes.count; ++v) {
+        double p[3];
+        sc_start(sb, v, p);
+        for (int k = 0; k < 3; ++k) p[k] -= w->o[k];
+        for (int i = 0; i < w->count; ++i) {
+            const double at = sc_dot(w->way[i], p);
+            if (at > w->outer[i]) w->outer[i] = at;
+        }
+    }
+}
+
+/* The motion of the nodes in this substep along the way, and their mass, which is
+ * negative if one of them is held */
+static double sc_mean_motion(const ivp_softbody_inst_t *sb, const uint8_t *marks,
+                             const double way[3], double *mass)
+{
+    double sum = 0.0, m = 0.0, held = 0.0;
+    int held_count = 0;
+    for (uint32_t v = 0u; v < sb->nodes.count; ++v) {
+        if (marks && !marks[v]) continue;
+        const double d[3] = {
+            (double)(sb->nodes.pos_x[v] - sb->nodes.sub_prev_x[v]),
+            (double)(sb->nodes.pos_y[v] - sb->nodes.sub_prev_y[v]),
+            (double)(sb->nodes.pos_z[v] - sb->nodes.sub_prev_z[v])
+        };
+        const double w = (double)sb->nodes.inv_mass[v], along = sc_dot(d, way);
+        if (w > 0.0) {
+            sum += along / w;
+            m += 1.0 / w;
+        } else {
+            held += along;
+            ++held_count;
+        }
+    }
+    *mass = held_count ? -1.0 : m;
+    return held_count ? held / held_count : m > 0.0 ? sum / m : 0.0;
+}
+
+/* Moves the nodes by `step` along the way without a change of speed, and by `push` with */
+static void sc_move_along(ivp_softbody_inst_t *sb, const uint8_t *marks, const double way[3],
+                          double step, double push)
+{
+    for (uint32_t v = 0u; v < sb->nodes.count; ++v) {
+        if ((marks && !marks[v]) || sb->nodes.inv_mass[v] <= 0.0f) continue;
+        ivp_real_t *const pos[3] = { sb->nodes.pos_x + v, sb->nodes.pos_y + v, sb->nodes.pos_z + v };
+        ivp_real_t *const prev[3] = {
+            sb->nodes.sub_prev_x + v, sb->nodes.sub_prev_y + v, sb->nodes.sub_prev_z + v
+        };
+        for (int k = 0; k < 3; ++k) {
+            *pos[k] = ivp_soft_canon_real(*pos[k] + (ivp_real_t)((step + push) * way[k]));
+            *prev[k] = ivp_soft_canon_real(*prev[k] + (ivp_real_t)(step * way[k]));
+        }
+    }
+    sb->moved = true;
+}
+
+/* Leads what is inside a step out of the body. The boxes of both trees cover the start
+ * of the substep. */
+static void sc_lead_out(const sc_ctx_t *ctx, ivp_softbody_inst_t *cloth, ivp_softbody_inst_t *body)
+{
+    sc_way_out_t w;
+    w.ctx = *ctx;
+    w.ctx.a = cloth;
+    w.ctx.b = body;
+    w.count = 0;
+    sc_start(body, 0u, w.o);
+    sc_find_ways(&w);
+    uint8_t *const marks = cloth->node_has_tri;
+    memset(marks, 0, (size_t)cloth->nodes.count);
+    ivp_dqbvh_visit_body_pairs(cloth, body, sc_mark_cut, &w);
+    for (uint32_t v = 0u; v < cloth->nodes.count; ++v) {
+        if (!sc_node_starts_inside(cloth, v, body)) continue;
+        double p[3];
+        sc_start(cloth, v, p);
+        for (int k = 0; k < 3; ++k) p[k] -= w.o[k];
+        sc_add_inner_point(&w, p);
+        marks[v] = 1u;
+    }
+    int best = 0;
+    for (int i = 1; i < w.count; ++i) {
+        if (w.outer[i] - w.inner[i] < w.outer[best] - w.inner[best]) best = i;
+    }
+    if (w.count == 0) return;
+    const double *const way = w.way[best];
+    cloth->led_from = body->slot + 1u;
+    memcpy(cloth->led_way, way, sizeof(cloth->led_way));
+
+    double mc, mb;
+    const double uc = sc_mean_motion(cloth, marks, way, &mc);
+    const double ub = sc_mean_motion(body, NULL, way, &mb);
+    double share; /* of the cloth in what they move apart */
+    if (mc > 0.0) share = mb > 0.0 ? mb / (mc + mb) : 1.0;
+    else if (mb > 0.0) share = 0.0;
+    else return;
+    const double step = SC_LEAVE_STEP * ctx->min_dist;
+    const double push = uc < ub ? ub - uc : 0.0; /* it does not go farther in */
+    if (share > 0.0) sc_move_along(cloth, marks, way, step * share, push * share);
+    if (share < 1.0) sc_move_along(body, NULL, way, -step * (1.0 - share), -push * (1.0 - share));
+}
+
+/* Boxes of the trees of two bodies for this pass */
+static void sc_update_boxes(ivp_softbody_inst_t *const both[2], bool rods, bool keep_apart)
+{
+    for (int i = 0; i < 2; ++i) {
+        /* Another pair may have needed less. */
+        const float margin = rods && !keep_apart
+            ? (float)(SC_ROD_LATE_GAP * (double)both[i]->material.thickness)
+            : sc_box_margin(both[i], keep_apart);
+        if (both[i]->boxes_margin >= margin) continue;
+        ivp_dqbvh_refit_substep(both[i], margin);
+        both[i]->boxes_margin = margin;
+    }
+}
+
 static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, int pass, bool crossings_only)
 {
     /* A rod goes first. */
@@ -1514,32 +1748,37 @@ static void sc_collide_bodies(ivp_softbody_inst_t *a, ivp_softbody_inst_t *b, in
     const bool rods = b->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD; /* the first one is, too */
     ctx.keep_apart = rods ? pass < SC_ROD_PASSES : pass == 0 && !crossings_only;
     ctx.lump = pass >= SC_PUSH_PASSES;
+    int overlap = -1;
+    ctx.overlap = &overlap;
+    ctx.margin = 0.5f * (sc_box_margin(a, ctx.keep_apart) + sc_box_margin(b, ctx.keep_apart));
+    ivp_softbody_inst_t *const both[2] = { a, b };
+    const int cloth = a->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL ? 0 : 1;
+    if (both[cloth]->mesh->kind == IVP_SOFTBODY_CLOTH_SHELL &&
+        both[1 - cloth]->mesh->kind == IVP_SOFTBODY_TET_VOLUME) {
+        /* Out of one body after the other */
+        if (ctx.keep_apart && both[cloth]->led_from == 0u) {
+            sc_update_boxes(both, false, true);
+            if (sc_overlap_at_start(&ctx)) {
+                sc_lead_out(&ctx, both[cloth], both[1 - cloth]);
+                a->boxes_margin = b->boxes_margin = -1.0f;
+            }
+        }
+        if (both[cloth]->led_from == both[1 - cloth]->slot + 1u) ctx.led = both[cloth];
+    }
     if (ctx.keep_apart) {
         bool moved = false;
         if (b->mesh->kind == IVP_SOFTBODY_TET_VOLUME) {
-            moved |= ivp_soft_push_nodes_out_of_tets(a, b, (float)ctx.min_dist, (float)ctx.friction);
+            moved |= ivp_soft_push_nodes_out_of_tets(a, b, (float)ctx.min_dist, (float)ctx.friction, !ctx.led);
         }
         if (a->mesh->kind == IVP_SOFTBODY_TET_VOLUME) {
-            moved |= ivp_soft_push_nodes_out_of_tets(b, a, (float)ctx.min_dist, (float)ctx.friction);
+            moved |= ivp_soft_push_nodes_out_of_tets(b, a, (float)ctx.min_dist, (float)ctx.friction, !ctx.led);
         }
         if (moved) {
             a->moved = b->moved = true;
             a->boxes_margin = b->boxes_margin = -1.0f;
         }
     }
-    ctx.margin = 0.5f * (sc_box_margin(a, ctx.keep_apart) + sc_box_margin(b, ctx.keep_apart));
-    int overlap = -1;
-    ctx.overlap = &overlap;
-    ivp_softbody_inst_t *const both[2] = { a, b };
-    for (int i = 0; i < 2; ++i) {
-        /* Another pair may have needed less. */
-        const float margin = rods && !ctx.keep_apart
-            ? (float)(SC_ROD_LATE_GAP * (double)both[i]->material.thickness)
-            : sc_box_margin(both[i], ctx.keep_apart);
-        if (both[i]->boxes_margin >= margin) continue;
-        ivp_dqbvh_refit_substep(both[i], margin);
-        both[i]->boxes_margin = margin;
-    }
+    sc_update_boxes(both, rods, ctx.keep_apart);
     if (rods) {
         ivp_dqbvh_visit_body_pairs(a, b, sc_solve_found_rod_pairs, &ctx);
     } else if (a->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {

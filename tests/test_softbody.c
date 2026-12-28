@@ -3105,6 +3105,62 @@ IVP_TEST(overlapping_soft_volumes_come_apart)
     ivp_soft_mesh_release(mesh);
 }
 
+/* All of a cloth that starts in the middle of a body leaves it on the same side, and
+ * calmly: a sheet through the whole body, one that sticks in its side, and one inside. */
+IVP_TEST(cloth_that_starts_inside_a_soft_volume_gets_out)
+{
+    static const struct {
+        int cells;
+        double size, x, y, z;
+    } sheets[3] = { { 12, 0.05, 0.01, 0.0, 0.02 }, { 8, 0.05, 0.17, 0.01, 0.02 }, { 3, 0.04, 0.01, 0.02, 0.01 } };
+    ivp_soft_mesh_t *cube = make_voxel_cube_mesh(3, 3, 3, IVP_REAL(0.08), false);
+    for (int c = 0; c < 3; ++c) {
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_soft_mesh_t *sheet = make_cloth_grid_mesh(sheets[c].cells, sheets[c].cells,
+                                                      (ivp_real_t)sheets[c].size, (ivp_real_t)sheets[c].size, false);
+        ivp_softbody_inst_t *sb[2];
+        ivp_softbody_handle_t h[2];
+        for (int i = 0; i < 2; ++i) {
+            ivp_softbody_desc_t d;
+            ivp_softbody_desc_init(&d);
+            d.mesh = i ? sheet : cube;
+            d.material.thickness = IVP_REAL(0.01);
+            d.material.youngs_modulus = IVP_REAL(1.0e5);
+            IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
+        }
+        for (int i = 0; i < 2; ++i) sb[i] = &env->pl->soft_system->bodies[h[i].slot];
+        double mid[2][3] = { { 0.0 } };
+        for (int i = 0; i < 2; ++i) {
+            for (uint32_t v = 0u; v < sb[i]->nodes.count; ++v) {
+                mid[i][0] += (double)sb[i]->nodes.pos_x[v] / sb[i]->nodes.count;
+                mid[i][1] += (double)sb[i]->nodes.pos_y[v] / sb[i]->nodes.count;
+                mid[i][2] += (double)sb[i]->nodes.pos_z[v] / sb[i]->nodes.count;
+            }
+        }
+        for (uint32_t v = 0u; v < sb[1]->nodes.count; ++v) {
+            sb[1]->nodes.pos_x[v] += (ivp_real_t)(mid[0][0] - mid[1][0] + sheets[c].x);
+            sb[1]->nodes.pos_y[v] += (ivp_real_t)(mid[0][1] - mid[1][1] + sheets[c].y);
+            sb[1]->nodes.pos_z[v] += (ivp_real_t)(mid[0][2] - mid[1][2] + sheets[c].z);
+        }
+        IVP_ASSERT_TRUE(c == 2 || count_cuts(sb[1], sb[0]) > 0);
+        double fastest = 0.0;
+        for (int k = 0; k < 60; ++k) {
+            ivp_environment_simulate_one_psi(env);
+            for (int i = 0; i < 2; ++i) {
+                for (uint32_t v = 0u; v < sb[i]->nodes.count; ++v) {
+                    const double x = sb[i]->nodes.vel_x[v], y = sb[i]->nodes.vel_y[v], z = sb[i]->nodes.vel_z[v];
+                    fastest = fmax(fastest, x * x + y * y + z * z);
+                }
+            }
+        }
+        IVP_ASSERT_EQ(count_cuts(sb[0], sb[1]) + count_cuts(sb[1], sb[0]), 0);
+        IVP_ASSERT_TRUE(fastest < 6.0 * 6.0);
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(sheet);
+    }
+    ivp_soft_mesh_release(cube);
+}
+
 /* Layers that something else presses into one plane end a substep exactly touching:
  * the edges must go back to the side they came from. */
 IVP_TEST(edges_that_end_up_touching_are_moved_apart)
@@ -3379,6 +3435,7 @@ int main(void)
     IVP_REGISTER(ropes_pile_up_on_themselves);
     IVP_REGISTER(bent_rods_do_not_push_themselves_apart);
     IVP_REGISTER(overlapping_soft_volumes_come_apart);
+    IVP_REGISTER(cloth_that_starts_inside_a_soft_volume_gets_out);
     IVP_REGISTER(edges_that_end_up_touching_are_moved_apart);
     IVP_REGISTER(folded_cloth_never_passes_through_itself);
     IVP_REGISTER(crumpled_cloth_stays_untangled_and_comes_to_rest);
