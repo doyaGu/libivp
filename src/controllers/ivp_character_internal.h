@@ -96,6 +96,9 @@ typedef struct ivp_char_numeric {
     double                       support_local_pos[3];
     double                       support_prev_rot[9];
     double                       support_prev_pos[3];
+    double                       support_carried_yaw; /* turned with the support since that pose */
+    double                       psi_elapsed;         /* substeps of this PSI so far */
+    double                       leave_ride_ws[3];    /* left it in this PSI: motion with it before */
 #if IVP_ENABLE_SOFTBODY
     ivp_softbody_handle_t        support_softbody;
     uint32_t                     support_soft_element;
@@ -181,10 +184,13 @@ void ivp_char_step_substep(struct ivp_environment *env,
  *   3. ivp_char_system_attach_buses   : attaches Priority-460 char buses for rigid-only chars
  *   4. sim_units_mgr_simulate         : runs Priority-460 unified interleaved substep loops
  *   5. ivp_soft_system_post_sim_units : runs free soft+char interleaved substep loops
- *   6. ivp_char_system_post_sim_units : steps remaining static-only chars & clears transient refs */
+ *   6. ivp_char_system_post_sim_units : steps remaining static-only chars & clears transient refs
+ *   7. ivp_char_system_follow_supports: after integration, moves riders with their bodies to the
+ *                                       end of the PSI */
 void ivp_char_system_begin_psi(struct ivp_environment *env);
 void ivp_char_system_attach_buses(struct ivp_environment *env);
 void ivp_char_system_post_sim_units(struct ivp_environment *env);
+void ivp_char_system_follow_supports(struct ivp_environment *env);
 void ivp_char_system_reset_time(struct ivp_environment *env, ivp_time_t offset);
 void ivp_char_system_destroy(struct ivp_environment *env);
 void ivp_char_system_on_object_deleted(struct ivp_environment *env,

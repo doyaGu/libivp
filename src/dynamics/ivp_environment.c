@@ -2329,6 +2329,9 @@ static void env_simulate_psi(ivp_environment_t *env)
     ivp_env_pcount(env, IVP_PE_PSI_CRITICAL_MINDISTS);
     pl->state = IVP_ES_PSI_CRITIC;
     ivp_mindist_mgr_recalc_all_exact_mindists_events(&pl->mindist_mgr);
+#if IVP_ENABLE_CHARACTER
+    if (pl->char_system) ivp_char_system_follow_supports(env);
+#endif
     ivp_env_pcount(env, IVP_PE_PSI_END);
     env_emit_phase(env, IVP_PSI_PHASE_MANAGER_EVENTS, dt);
     env_emit_phase(env, IVP_PSI_PHASE_MOVEMENT_STATE, dt);

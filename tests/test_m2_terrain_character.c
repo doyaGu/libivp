@@ -1738,6 +1738,85 @@ static ivp_char_h_t add_character(ivp_world_t *w, double x, double y, double z)
     return ivp_world_create_character(w, &d, NULL);
 }
 
+static ivp_transform_r_t body_pose_at(const ivp_world_t *w, ivp_body_h_t body)
+{
+    ivp_transform_r_t pose;
+    memset(&pose, 0, sizeof(pose));
+    (void)ivp_world_body_get_transform_at(w, body, &pose);
+    return pose;
+}
+
+static void walk(ivp_world_t *w, ivp_char_h_t ch, double x, double z, double jump)
+{
+    ivp_character_input_t in;
+    ivp_character_input_init(&in);
+    in.desired_velocity_ws = ivp_vec3r((ivp_real_t)x, 0, (ivp_real_t)z);
+    in.jump_requested = jump > 0.0;
+    if (jump > 0.0) in.jump_speed = (ivp_real_t)jump;
+    (void)ivp_world_character_set_input(w, ch, &in);
+}
+
+/* Riders stay in place on a body that slides, turns or rises, one behind the other and
+ * with cargo between them, and keep up with it in the step in which they jump off. */
+IVP_TEST(kcc_riders_keep_their_place_on_a_moving_body)
+{
+    static const double k_vel[4][3] = { { 10, 0, 0 }, { 0, 0, 2 }, { 0, 6, 0 }, { 20, 0, 0 } }; /* x, y, spin */
+    ivp_shape_t *floor = make_box_shape(60, 0.25, 60);
+    ivp_shape_t *deck = make_box_shape(4, 0.25, 4);
+    ivp_shape_t *cargo = make_box_shape(0.3, 0.3, 0.3);
+    for (int c = 0; c < 4; ++c) {
+        ivp_world_t *w = make_yup_world(8u);
+        add_box(w, floor, 1, 0, -0.25, 0, 1, true, 0.5);
+        const ivp_body_h_t sled = add_box(w, deck, 2, 0, 0.26, 0, 1.0e5, false, 0.5);
+        const ivp_body_h_t crate = add_box(w, cargo, 3, -0.72, 0.82, 0, 20, false, 0.5);
+        const ivp_char_h_t rider[2] = { add_character(w, 0, 1.44, 0), add_character(w, 0.85, 1.44, 0) };
+        for (int i = 0; i < 30; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        ivp_vec3r_t seat[2];
+        const ivp_transform_r_t start = body_pose_at(w, sled);
+        for (int r = 0; r < 2; ++r) {
+            const ivp_vec3r_t pos = rider_state(w, rider[r]).position_ws;
+            ivp_transform_inv_point(&seat[r], &start, &pos);
+        }
+        const ivp_vec3r_t v = ivp_vec3r((ivp_real_t)k_vel[c][0], (ivp_real_t)k_vel[c][1], 0);
+        const ivp_vec3f_t spin = ivp_vec3f(0, (float)k_vel[c][2], 0);
+        for (int i = 0; i < 40; ++i) {
+            if (c != 2 || i == 0) {
+                IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, sled, &v, &spin), IVP_OK);
+                if (c != 1) IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, crate, &v, &spin), IVP_OK);
+            }
+            IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+            const ivp_transform_r_t pose = body_pose_at(w, sled);
+            for (int r = 0; r < 2; ++r) {
+                const ivp_world_char_state_t st = rider_state(w, rider[r]);
+                ivp_vec3r_t at;
+                ivp_transform_point(&at, &pose, &seat[r]);
+                IVP_ASSERT_TRUE(st.is_grounded);
+                for (int k = 0; k < 3; ++k) {
+                    IVP_ASSERT_NEAR(st.position_ws.k[k], at.k[k], 0.005);
+                }
+            }
+        }
+        /* Off the front, where nobody is in the way */
+        const ivp_transform_r_t before = body_pose_at(w, sled);
+        const double x0 = (double)rider_state(w, rider[1]).position_ws.k[0] - (double)before.pos.k[0];
+        if (c == 0 || c == 3) {
+            walk(w, rider[1], 0, 0, 4);
+            for (int i = 0; i < 10; ++i) {
+                IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, sled, &v, &spin), IVP_OK);
+                IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+                const ivp_transform_r_t pose = body_pose_at(w, sled);
+                const ivp_world_char_state_t st = rider_state(w, rider[1]);
+                IVP_ASSERT_FALSE(st.is_grounded);
+                IVP_ASSERT_NEAR((double)st.position_ws.k[0] - (double)pose.pos.k[0], x0, 0.005);
+            }
+        }
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(floor);
+    ivp_shape_release(deck);
+    ivp_shape_release(cargo);
+}
+
 /* A walking character shoves light crates along at its own pace. */
 IVP_TEST(pushed_crates_keep_walking_pace)
 {
@@ -3267,6 +3346,7 @@ int main(void)
     IVP_REGISTER(kcc_deleted_floor_cannot_launch_jump);
     IVP_REGISTER(kcc_leaving_a_platform_keeps_its_velocity);
     IVP_REGISTER(kcc_light_ground_does_not_throw_its_rider);
+    IVP_REGISTER(kcc_riders_keep_their_place_on_a_moving_body);
     IVP_REGISTER(kcc_door_does_not_squeeze_through_wall);
     IVP_REGISTER(pushed_crates_keep_walking_pace);
     IVP_REGISTER(idle_character_does_not_creep_down_a_walkable_slope);

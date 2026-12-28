@@ -39,6 +39,7 @@
 #define KCC_MAX_DEPEN_ITERS   8
 #define KCC_MAX_DEPEN_HITS    32u
 #define KCC_CONTACT_EPSILON   1.0e-5
+#define KCC_MAX_RIDE_PASSES   4
 #define KCC_PI                3.14159265358979323846
 
 /* ── Small deterministic double vector helpers ──────────────────────────── */
@@ -612,6 +613,8 @@ static void kcc_capture_rigid_support(ivp_char_inst_t *inst,
     inst->num.support_soft_element = 0u;
 #endif
 
+    inst->num.support_carried_yaw = 0.0;
+    memset(inst->num.leave_ride_ws, 0, sizeof(inst->num.leave_ride_ws));
     ivp_transform_r_t pose;
     ivp_object_calc_at_matrix(obj, at_time, &pose);
     ivp_vec3r_t p_ws = ivp_vec3r((ivp_real_t)inst->num.pos_ws[0],
@@ -707,104 +710,24 @@ static void kcc_refresh_soft_support(const ivp_environment_t *env, ivp_char_inst
 }
 #endif
 
-static void kcc_carry_with_support(const ivp_environment_t *env,
-                                   ivp_char_inst_t *inst,
-                                   ivp_time_t at_time,
-                                   double dt,
-                                   bool is_first_substep,
-                                   const ivp_query_shape_t *capsule,
-                                   const ivp_spatial_filter_t *filter)
+static void kcc_push_out(const ivp_environment_t *env, ivp_char_numeric_t *n, ivp_time_t at_time,
+                         const double push[3], const ivp_spatial_filter_t *filter);
+
+/* Sweep the capsule by `delta` along with its support, which does not block it.
+ * Returns false if something else does. */
+static bool kcc_ride(const ivp_environment_t *env,
+                     const ivp_object_t *support,
+                     ivp_char_numeric_t *n,
+                     ivp_time_t at_time,
+                     const double delta[3],
+                     const ivp_query_shape_t *capsule,
+                     const ivp_spatial_filter_t *filter)
 {
-    ivp_char_numeric_t *n = &inst->num;
-    if (!n->is_grounded || !n->has_support_pose) return;
-
-    double delta_pos[3] = { 0.0, 0.0, 0.0 };
-    double delta_yaw = 0.0;
-
-    if (n->support_target == IVP_SPATIAL_HIT_RIGID && inst->support_obj) {
-        /* Rigid m_world_f_core_last_psi advances once per PSI (in su_init_moving_core_for_psi),
-         * so carry rigid platform displacement/rotation once on the first substep. */
-        if (!is_first_substep) return;
-        ivp_transform_r_t cur_pose;
-        ivp_object_calc_at_matrix(inst->support_obj, at_time, &cur_pose);
-
-        ivp_vec3r_t lp = ivp_vec3r((ivp_real_t)n->support_local_pos[0],
-                                   (ivp_real_t)n->support_local_pos[1],
-                                   (ivp_real_t)n->support_local_pos[2]);
-        ivp_vec3r_t carried_ws;
-        ivp_transform_point(&carried_ws, &cur_pose, &lp);
-
-        delta_pos[0] = (double)carried_ws.k[0] - n->pos_ws[0];
-        delta_pos[1] = (double)carried_ws.k[1] - n->pos_ws[1];
-        delta_pos[2] = (double)carried_ws.k[2] - n->pos_ws[2];
-
-        double r_cur[3], u_cur[3], f_cur[3];
-        kcc_build_basis(n->up_dir_ws, n->basis_fwd_ws, n->yaw, r_cur, u_cur, f_cur);
-
-        double f_loc[3] = { 0.0, 0.0, 0.0 };
-        for (int c = 0; c < 3; ++c) {
-            f_loc[c] = n->support_prev_rot[0 * 3 + c] * f_cur[0] +
-                       n->support_prev_rot[1 * 3 + c] * f_cur[1] +
-                       n->support_prev_rot[2 * 3 + c] * f_cur[2];
-        }
-        double f_rot[3] = { 0.0, 0.0, 0.0 };
-        for (int r = 0; r < 3; ++r) {
-            f_rot[r] = (double)cur_pose.rot.rows[r].k[0] * f_loc[0] +
-                       (double)cur_pose.rot.rows[r].k[1] * f_loc[1] +
-                       (double)cur_pose.rot.rows[r].k[2] * f_loc[2];
-        }
-        const double f_up = kcc_dot(f_rot, u_cur);
-        f_rot[0] -= f_up * u_cur[0];
-        f_rot[1] -= f_up * u_cur[1];
-        f_rot[2] -= f_up * u_cur[2];
-        if (kcc_norm(f_rot)) {
-            double cr[3];
-            kcc_cross(f_cur, f_rot, cr);
-            const double sin_dy = kcc_dot(cr, u_cur);
-            const double cos_dy = kcc_dot(f_cur, f_rot);
-            delta_yaw = ivp_atan2d(sin_dy, cos_dy);
-        }
-        if (dt > 1.0e-9) {
-            const double psi_dt = ivp_env_get_delta_psi_time(env);
-            const double inv_dt = psi_dt > 1.0e-9 ? (1.0 / psi_dt) : (1.0 / dt);
-            n->support_yaw_rate = delta_yaw * inv_dt;
-            n->ground_velocity_ws[0] = delta_pos[0] * inv_dt;
-            n->ground_velocity_ws[1] = delta_pos[1] * inv_dt;
-            n->ground_velocity_ws[2] = delta_pos[2] * inv_dt;
-        }
-    }
-#if IVP_ENABLE_SOFTBODY
-    else if (n->support_target == IVP_SPATIAL_HIT_SOFTBODY &&
-             ivp_softbody_handle_is_valid(n->support_softbody)) {
-        double new_pt[3], new_vel[3];
-        if (ivp_soft_system_eval_element_bary(env, n->support_softbody,
-                                              n->support_soft_element,
-                                              n->support_soft_bary,
-                                              new_pt, new_vel)) {
-            delta_pos[0] = new_pt[0] - n->support_soft_prev_pt[0];
-            delta_pos[1] = new_pt[1] - n->support_soft_prev_pt[1];
-            delta_pos[2] = new_pt[2] - n->support_soft_prev_pt[2];
-            n->support_soft_prev_pt[0] = new_pt[0];
-            n->support_soft_prev_pt[1] = new_pt[1];
-            n->support_soft_prev_pt[2] = new_pt[2];
-            n->ground_velocity_ws[0] = new_vel[0];
-            n->ground_velocity_ws[1] = new_vel[1];
-            n->ground_velocity_ws[2] = new_vel[2];
-        } else {
-            kcc_lose_ground(inst);
-        }
-    }
-#endif
-
-    n->yaw = kcc_wrap_angle(n->yaw + delta_yaw);
-
-    const double dist = kcc_len(delta_pos);
-    if (!(dist > 1.0e-7)) return;
+    const double dist = kcc_len(delta);
+    if (!(dist > 1.0e-7)) return true;
 
     ivp_spatial_filter_t carry_filter = *filter;
-    if (n->support_target == IVP_SPATIAL_HIT_RIGID && inst->support_obj) {
-        carry_filter.ignore_object = inst->support_obj;
-    }
+    if (support) carry_filter.ignore_object = support;
 #if IVP_ENABLE_SOFTBODY
     else if (n->support_target == IVP_SPATIAL_HIT_SOFTBODY) {
         carry_filter.ignore_softbody = n->support_softbody;
@@ -813,21 +736,146 @@ static void kcc_carry_with_support(const ivp_environment_t *env,
 
     ivp_transform_r_t pose;
     kcc_build_pose(n->pos_ws, n->up_dir_ws, n->basis_fwd_ws, n->yaw, &pose);
-    const ivp_vec3r_t dir = ivp_vec3r((ivp_real_t)(delta_pos[0] / dist),
-                                      (ivp_real_t)(delta_pos[1] / dist),
-                                      (ivp_real_t)(delta_pos[2] / dist));
+    const ivp_vec3r_t dir = ivp_vec3r((ivp_real_t)(delta[0] / dist),
+                                      (ivp_real_t)(delta[1] / dist),
+                                      (ivp_real_t)(delta[2] / dist));
     ivp_shapecast_hit_t hit;
     if (ivp_environment_shapecast_at(env, at_time, capsule, &pose, &dir,
                                      (ivp_real_t)dist, &carry_filter, &hit)) {
+        /* What rides along behind the character may have come into its old place. */
+        if (hit.initially_overlapping && ivp_vec3r_dot(&hit.hit_normal_ws, &dir) > IVP_REAL(0.0)) {
+            kcc_push_out(env, n, at_time, delta, &carry_filter);
+            return true;
+        }
         double safe = (double)hit.distance - n->skin_width;
         if (safe < 0.0) safe = 0.0;
         n->pos_ws[0] += (double)dir.k[0] * safe;
         n->pos_ws[1] += (double)dir.k[1] * safe;
         n->pos_ws[2] += (double)dir.k[2] * safe;
-    } else {
-        n->pos_ws[0] += delta_pos[0];
-        n->pos_ws[1] += delta_pos[1];
-        n->pos_ws[2] += delta_pos[2];
+        return false;
+    }
+    n->pos_ws[0] += delta[0];
+    n->pos_ws[1] += delta[1];
+    n->pos_ws[2] += delta[2];
+    return true;
+}
+
+/* Take the character to its place on the rigid support at `at_time`, and measure
+ * how the support moved since the pose recorded with the contact, one PSI ago. */
+static bool kcc_follow_rigid_support(const ivp_environment_t *env,
+                                     ivp_char_inst_t *inst,
+                                     ivp_time_t at_time,
+                                     const ivp_query_shape_t *capsule,
+                                     const ivp_spatial_filter_t *filter)
+{
+    ivp_char_numeric_t *n = &inst->num;
+    ivp_transform_r_t cur_pose;
+    ivp_object_calc_at_matrix(inst->support_obj, at_time, &cur_pose);
+
+    ivp_vec3r_t lp = ivp_vec3r((ivp_real_t)n->support_local_pos[0],
+                               (ivp_real_t)n->support_local_pos[1],
+                               (ivp_real_t)n->support_local_pos[2]);
+    ivp_vec3r_t carried_ws;
+    ivp_transform_point(&carried_ws, &cur_pose, &lp);
+
+    double delta_pos[3], moved[3];
+    for (int k = 0; k < 3; ++k) {
+        delta_pos[k] = (double)carried_ws.k[k] - n->pos_ws[k];
+        moved[k] = (double)carried_ws.k[k] - n->support_prev_pos[k];
+        for (int c = 0; c < 3; ++c) {
+            moved[k] -= n->support_prev_rot[k * 3 + c] * n->support_local_pos[c];
+        }
+    }
+
+    /* The heading turns with the support from the one it had at the recorded pose. */
+    const double yaw = n->yaw - n->support_carried_yaw;
+    double r_cur[3], u_cur[3], f_cur[3];
+    kcc_build_basis(n->up_dir_ws, n->basis_fwd_ws, yaw, r_cur, u_cur, f_cur);
+
+    double f_loc[3] = { 0.0, 0.0, 0.0 };
+    for (int c = 0; c < 3; ++c) {
+        f_loc[c] = n->support_prev_rot[0 * 3 + c] * f_cur[0] +
+                   n->support_prev_rot[1 * 3 + c] * f_cur[1] +
+                   n->support_prev_rot[2 * 3 + c] * f_cur[2];
+    }
+    double f_rot[3] = { 0.0, 0.0, 0.0 };
+    for (int r = 0; r < 3; ++r) {
+        f_rot[r] = (double)cur_pose.rot.rows[r].k[0] * f_loc[0] +
+                   (double)cur_pose.rot.rows[r].k[1] * f_loc[1] +
+                   (double)cur_pose.rot.rows[r].k[2] * f_loc[2];
+    }
+    const double f_up = kcc_dot(f_rot, u_cur);
+    f_rot[0] -= f_up * u_cur[0];
+    f_rot[1] -= f_up * u_cur[1];
+    f_rot[2] -= f_up * u_cur[2];
+    double delta_yaw = 0.0;
+    if (kcc_norm(f_rot)) {
+        double cr[3];
+        kcc_cross(f_cur, f_rot, cr);
+        const double sin_dy = kcc_dot(cr, u_cur);
+        const double cos_dy = kcc_dot(f_cur, f_rot);
+        delta_yaw = ivp_atan2d(sin_dy, cos_dy);
+    }
+    const double psi_dt = ivp_env_get_delta_psi_time(env);
+    if (psi_dt > 1.0e-9) {
+        n->support_yaw_rate = delta_yaw / psi_dt;
+        for (int k = 0; k < 3; ++k) n->ground_velocity_ws[k] = moved[k] / psi_dt;
+    }
+    n->yaw = kcc_wrap_angle(yaw + delta_yaw);
+    n->support_carried_yaw = delta_yaw;
+
+    return kcc_ride(env, inst->support_obj, n, at_time, delta_pos, capsule, filter);
+}
+
+static void kcc_carry_with_support(const ivp_environment_t *env,
+                                   ivp_char_inst_t *inst,
+                                   ivp_time_t at_time,
+                                   bool is_first_substep,
+                                   const ivp_query_shape_t *capsule,
+                                   const ivp_spatial_filter_t *filter)
+{
+    ivp_char_numeric_t *n = &inst->num;
+    if (!n->is_grounded || !n->has_support_pose) return;
+
+    if (n->support_target == IVP_SPATIAL_HIT_RIGID && inst->support_obj) {
+        /* Riders of moving bodies are there since the end of the last PSI, see
+         * ivp_char_system_follow_supports. This follows bodies that were beamed or hit
+         * something in the meantime. */
+        if (is_first_substep) (void)kcc_follow_rigid_support(env, inst, at_time, capsule, filter);
+        return;
+    }
+#if IVP_ENABLE_SOFTBODY
+    if (n->support_target == IVP_SPATIAL_HIT_SOFTBODY &&
+        ivp_softbody_handle_is_valid(n->support_softbody)) {
+        double new_pt[3], new_vel[3], delta_pos[3];
+        if (!ivp_soft_system_eval_element_bary(env, n->support_softbody,
+                                               n->support_soft_element,
+                                               n->support_soft_bary,
+                                               new_pt, new_vel)) {
+            kcc_lose_ground(inst);
+            return;
+        }
+        for (int k = 0; k < 3; ++k) {
+            delta_pos[k] = new_pt[k] - n->support_soft_prev_pt[k];
+            n->support_soft_prev_pt[k] = new_pt[k];
+            n->ground_velocity_ws[k] = new_vel[k];
+        }
+        (void)kcc_ride(env, NULL, n, at_time, delta_pos, capsule, filter);
+    }
+#endif
+}
+
+/* A character that leaves a moving body in this PSI still moves with it until then,
+ * see ivp_char_system_follow_supports. The inherited velocity covers the rest. */
+static void kcc_leave_ground(ivp_char_inst_t *inst)
+{
+    ivp_char_numeric_t *n = &inst->num;
+    kcc_inherit_ground_velocity(n);
+    if (n->is_grounded && n->support_target == IVP_SPATIAL_HIT_RIGID && inst->support_obj &&
+        !inst->support_obj->physical_core->physical_unmoveable) {
+        for (int k = 0; k < 3; ++k) {
+            n->leave_ride_ws[k] = n->ground_grip * n->ground_velocity_ws[k] * n->psi_elapsed;
+        }
     }
 }
 
@@ -1207,7 +1255,9 @@ void ivp_char_step_substep(ivp_environment_t *env,
     const double start_height = kcc_dot(n->pos_ws, n->up_dir_ws);
 
     /* 1. Carry with moving/rotating rigid platform or deforming softbody support */
-    kcc_carry_with_support(env, inst, at_time, dt, is_first_substep, &capsule, &filter);
+    n->psi_elapsed = is_first_substep ? dt : n->psi_elapsed + dt;
+    if (is_first_substep) memset(n->leave_ride_ws, 0, sizeof(n->leave_ride_ws));
+    kcc_carry_with_support(env, inst, at_time, is_first_substep, &capsule, &filter);
     const bool was_grounded = is_first_substep ? (n->was_grounded_psi != 0u)
                                                : (n->is_grounded != 0u);
 
@@ -1693,7 +1743,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
             for (int k = 0; k < 3; ++k) n->vel_ws[k] -= n->ground_velocity_ws[k] - up * u[k];
         }
     } else if (hit_steep) {
-        kcc_inherit_ground_velocity(n);
+        kcc_leave_ground(inst);
         n->is_grounded = 0u;
         n->ground_state = IVP_CHAR_GROUND_ON_STEEP_SLOPE;
         n->ground_normal_ws[0] = (double)steep_hit.hit_normal_ws.k[0];
@@ -1704,7 +1754,7 @@ void ivp_char_step_substep(ivp_environment_t *env,
         n->ground_point_ws[2]  = (double)steep_hit.hit_point_ws.k[2];
         kcc_clear_support(inst);
     } else {
-        kcc_inherit_ground_velocity(n);
+        kcc_leave_ground(inst);
         n->is_grounded = 0u;
         n->ground_state = IVP_CHAR_GROUND_AIRBORNE;
         n->ground_normal_ws[0] = u[0];
@@ -2193,6 +2243,41 @@ void ivp_char_system_post_sim_units(ivp_environment_t *env)
         inst->num.overlap_soft_count = 0u;
         if (inst->num.alive) kcc_refresh_soft_support(env, inst);
 #endif
+    }
+}
+
+/* The characters were stepped among bodies at the start of the PSI, but their poses
+ * are those at its end. Now that the bodies are integrated, take riders along. */
+void ivp_char_system_follow_supports(ivp_environment_t *env)
+{
+    if (!env || !env->pl || !env->pl->char_system) return;
+    ivp_char_system_t *sys = env->pl->char_system;
+    if (sys->count == 0u) return;
+    /* A rider can be in the way of the one behind until it has moved itself. */
+    bool blocked = true;
+    for (int pass = 0; pass < KCC_MAX_RIDE_PASSES && blocked; ++pass) {
+        blocked = false;
+        for (uint32_t i = sys->first_live; i != UINT32_MAX; i = sys->chars[i].num.next_live) {
+            ivp_char_inst_t *inst = &sys->chars[i];
+            ivp_char_numeric_t *n = &inst->num;
+            if (!n->active) continue;
+            const bool rides = n->is_grounded && n->has_support_pose &&
+                               n->support_target == IVP_SPATIAL_HIT_RIGID && inst->support_obj &&
+                               !inst->support_obj->physical_core->physical_unmoveable;
+            if (!rides && !(kcc_len(n->leave_ride_ws) > 0.0)) continue;
+            const ivp_query_shape_t capsule =
+                ivp_query_shape_capsule((ivp_real_t)n->radius, (ivp_real_t)n->half_height);
+            ivp_spatial_filter_t filter;
+            kcc_build_filter(n, env->pl->in_psi, &filter);
+            const ivp_time_t end = env->pl->time_of_next_psi;
+            const double from[3] = { n->pos_ws[0], n->pos_ws[1], n->pos_ws[2] };
+            if (!(rides ? kcc_follow_rigid_support(env, inst, end, &capsule, &filter)
+                        : kcc_ride(env, NULL, n, end, n->leave_ride_ws, &capsule, &filter))) {
+                blocked = true;
+            }
+            for (int k = 0; k < 3; ++k) n->leave_ride_ws[k] -= rides ? 0.0 : n->pos_ws[k] - from[k];
+            for (int k = 0; k < 3; ++k) n->pos_ws[k] = kcc_canon(n->pos_ws[k]);
+        }
     }
 }
 
