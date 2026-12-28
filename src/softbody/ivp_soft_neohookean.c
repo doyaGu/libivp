@@ -1533,7 +1533,8 @@ static bool soft_tet_has_positive_vol(const ivp_softbody_inst_t *sb, uint32_t t)
 /* ── Nodes of one body against the surface of a tetrahedral one ─────────── */
 
 bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_inst_t *sb_t,
-                                     float min_dist, float mu_fric, bool from_inside)
+                                     float min_dist, float mu_fric, bool from_inside,
+                                     const double *through)
 {
     bool moved = false;
     if (sb_t->active_tri_count == 0u || sb_v->nodes.count == 0u) return false;
@@ -1665,6 +1666,8 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
         }
 
         if (best_pen <= 0.0f) continue;
+        if (through && (double)best_n[0] * through[0] + (double)best_n[1] * through[1] +
+                       (double)best_n[2] * through[2] < -IVP_SOFT_LED_BLOCKED) continue;
 
         const float w0 = sb_t->nodes.inv_mass[best_tri[0]];
         const float w1 = sb_t->nodes.inv_mass[best_tri[1]];
