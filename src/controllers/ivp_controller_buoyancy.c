@@ -432,8 +432,9 @@ static void apply_dampening(const ivp_buoyancy_state_t *state, ivp_object_t *obj
         buoy_core_plausible_check_rsc(core, &rot_speed_change);
     }
 
-    /* balls: dampening of the rotation */
-    if (object->type == IVP_OBJECT_BALL) {
+    /* balls: dampening of the rotation.  A detached ball may have no radius
+     * (ivp_object_attach.h); the reference then divides 0 by 0. */
+    if (object->type == IVP_OBJECT_BALL && object->extra_radius > 0.0f) {
         float radius = object->extra_radius;   /* IVP_Ball::get_radius */
         ivp_vec3f_t rotation_dampening;
         lvf_set_multiple(&rotation_dampening, &core->rot_speed,

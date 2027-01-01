@@ -14,6 +14,7 @@
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/dynamics/ivp_core.h>
+#include <ivp/dynamics/ivp_object_attach.h>
 #include <ivp/controllers/ivp_attacher_to_cores.h>
 #include <ivp/controllers/ivp_forcefield.h>
 #include <ivp/controllers/ivp_controller_buoyancy.h>
@@ -517,6 +518,29 @@ IVP_TEST(buoyancy_attacher_more_than_64_cores) {
     ivp_environment_destroy(env);
 }
 
+/* detach_object gives a ball the template's extra radius, 0 by default */
+IVP_TEST(buoyancy_of_a_ball_without_radius_stays_finite) {
+    ivp_environment_t *env = make_env(true);
+    ivp_object_t *a = make_ball(env, IVP_REAL(0.0), IVP_REAL(2.0), IVP_REAL(0.0));
+    ivp_object_t *b = make_ball(env, IVP_REAL(3.0), IVP_REAL(2.0), IVP_REAL(0.0));
+    ivp_object_attach_object(a, b, IVP_OBJECT_ATTACH_CURRENT_DISTANCE);
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    ivp_object_detach_object(b, &t);
+    IVP_ASSERT_TRUE(b->extra_radius <= 0.0f);
+    ivp_buoyancy_state_t s;
+    buoy_template(&s);
+    ivp_environment_add_controller(env, IVP_CP_FORCEFIELDS, ivp_controller_buoyancy, &s);
+    b->physical_core->rot_speed.k[0] = 1.0f;
+    step(env, 5);
+    for (int k = 0; k < 3; k++) {
+        IVP_ASSERT_TRUE(isfinite((double)b->physical_core->speed.k[k]));
+        IVP_ASSERT_TRUE(isfinite((double)b->physical_core->rot_speed.k[k]));
+    }
+    ivp_buoyancy_state_destroy(&s);
+    ivp_environment_destroy(env);
+}
+
 int main(void) {
     IVP_REGISTER(attacher_follows_set);
     IVP_REGISTER(attacher_destroy_and_environment_deletion);
@@ -530,5 +554,6 @@ int main(void) {
     IVP_REGISTER(buoyancy_attacher_deleted_with_set);
     IVP_REGISTER(buoyancy_more_than_64_cores);
     IVP_REGISTER(buoyancy_attacher_more_than_64_cores);
+    IVP_REGISTER(buoyancy_of_a_ball_without_radius_stays_finite);
     IVP_RUN_ALL();
 }
