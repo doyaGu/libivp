@@ -88,6 +88,8 @@ bool ivp_env_sim_ctrl_is_parallel_safe(ivp_sim_ctrl_t *c);
 typedef struct ivp_su_ctrl_list {
     ivp_sim_ctrl_t *l_controller;
     ivp_pvec_t      cores_controlled_by;
+    bool           *deleted;        /* set when the list is deleted while its
+                                     * controller walks it; NULL otherwise */
 } ivp_su_ctrl_list_t;
 
 typedef struct ivp_sim_unit {

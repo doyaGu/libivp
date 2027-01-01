@@ -49,6 +49,7 @@ ivp_sim_unit_t *ivp_sim_unit_new(const ivp_allocator_t *allocator)
 
 static void su_cl_delete(ivp_su_ctrl_list_t *cl)
 {
+    if (cl->deleted) *cl->deleted = true;
     const ivp_allocator_t *allocator = ivp_pvec_allocator(&cl->cores_controlled_by);
     ivp_pvec_clear(&cl->cores_controlled_by);
     ivp_free(allocator, cl, sizeof(*cl));

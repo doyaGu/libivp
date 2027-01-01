@@ -1326,6 +1326,9 @@ static void slot_fill_event_sim(ivp_controller_slot_t *slot,
     pub->associated_core_count = slot->dispatch_count;
 }
 
+/* The callback may remove its controller or take it off some of its cores,
+ * which deletes core_list with the last one: nothing of the controller is
+ * read after that. */
 static void slot_do_simulation(ivp_sim_ctrl_t *c, ivp_sim_es_t *es, ivp_pvec_t *core_list)
 {
     ivp_controller_slot_t *slot = (ivp_controller_slot_t *)c;
@@ -1347,7 +1350,12 @@ static void slot_do_simulation(ivp_sim_ctrl_t *c, ivp_sim_es_t *es, ivp_pvec_t *
         if (dispatch_obj) slot->event_fn(&pub, dispatch_obj, slot->ctx);
         return;
     }
+    ivp_su_ctrl_list_t *cl = (ivp_su_ctrl_list_t *)(void *)(
+        (char *)core_list - offsetof(ivp_su_ctrl_list_t, cores_controlled_by));
+    bool list_deleted = false;
+    cl->deleted = &list_deleted;
     for (int i = ivp_pvec_len(core_list) - 1; i >= 0; i--) {
+        if (i >= ivp_pvec_len(core_list)) continue;
         ivp_core_t *core = (ivp_core_t *)ivp_pvec_at(core_list, i);
         if (core->physical_unmoveable || ivp_core_n_objects(core) == 0) continue;
         /* once per core: the associated object of an independent core
@@ -1364,7 +1372,9 @@ static void slot_do_simulation(ivp_sim_ctrl_t *c, ivp_sim_es_t *es, ivp_pvec_t *
         pub.associated_core_handles = &h;
         pub.associated_core_count = 1;
         slot->event_fn(&pub, obj, slot->ctx);
+        if (list_deleted) return;
     }
+    cl->deleted = NULL;
 }
 
 static const ivp_sim_ctrl_vt_t slot_vt = { slot_prio, slot_do_simulation, slot_assoc, slot_core_deleted, NULL };

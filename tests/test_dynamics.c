@@ -2060,6 +2060,24 @@ IVP_TEST(core_attach_failure_preserves_all_core_controller) {
     IVP_ASSERT_EQ(state.live_blocks, 0);
 }
 
+typedef struct controller_detach_ctx {
+    ivp_controller_handle_t self;
+    ivp_object_t **objs;
+    int calls;
+} controller_detach_ctx_t;
+
+static void controller_detach_everywhere(const ivp_event_sim_t *event_sim,
+                                         ivp_object_t *obj,
+                                         void *ctx) {
+    (void)obj;
+    controller_detach_ctx_t *c = (controller_detach_ctx_t *)ctx;
+    c->calls++;
+    for (int i = 0; i < 4; i++) {
+        (void)ivp_environment_remove_controller_from_core(
+            event_sim->environment, c->self, c->objs[i]);
+    }
+}
+
 IVP_TEST(controller_self_remove_does_not_break_iteration) {
     ivp_environment_t *env = ivp_environment_create(NULL);
     ivp_environment_clear_controllers(env);
@@ -2093,6 +2111,57 @@ IVP_TEST(controller_self_remove_does_not_break_iteration) {
     IVP_ASSERT_EQ(count_ctx.calls, 2);
 
     ivp_environment_destroy(env);
+}
+
+/* One simulation unit with several cores: the list the dispatch walks belongs
+ * to the removed controller. */
+IVP_TEST(controller_self_remove_in_a_unit_of_several_cores) {
+    for (int detach_only = 0; detach_only < 2; detach_only++) {
+        ivp_environment_t *env = ivp_environment_create(NULL);
+        ivp_environment_clear_controllers(env);
+        ivp_object_template_t tmpl;
+        ivp_object_template_init(&tmpl);
+        dependent_probe_ctx_t joint;
+        memset(&joint, 0, sizeof(joint));
+        ivp_object_t *objs[4];
+        for (int i = 0; i < 4; i++) {
+            ivp_vec3r_set(&tmpl.position, (ivp_real_t)(10 * i), IVP_REAL(0.0), IVP_REAL(0.0));
+            objs[i] = ivp_environment_create_object(env, &tmpl, NULL);
+            IVP_ASSERT_NOT_NULL(objs[i]);
+            ivp_object_ensure_in_simulation(objs[i]);
+            joint.discovery_handles[i] = ivp_environment_get_object_handle(objs[i]);
+        }
+        joint.discovery_count = 4;
+        IVP_ASSERT_TRUE(ivp_controller_handle_is_valid(
+            ivp_test_environment_announce_custom_dependent_controller(
+                env, IVP_CP_CONSTRAINTS, controller_dependent_probe, &joint,
+                dependent_discovery_fn)));
+
+        controller_self_remove_ctx_t self_ctx = { ivp_controller_handle_invalid(), 0 };
+        controller_detach_ctx_t detach_ctx = { ivp_controller_handle_invalid(), objs, 0 };
+        if (detach_only) {
+            detach_ctx.self = ivp_environment_create_core_controller(
+                env, IVP_CP_MOTION, controller_detach_everywhere, &detach_ctx);
+            for (int i = 0; i < 4; i++) {
+                IVP_ASSERT_TRUE(ivp_environment_add_controller_to_core(env, detach_ctx.self, objs[i]));
+            }
+        } else {
+            self_ctx.self = ivp_test_environment_add_custom_controller(
+                env, IVP_CP_MOTION, controller_remove_self, &self_ctx);
+        }
+        controller_count_ctx_t count_ctx = {0};
+        (void)ivp_test_environment_add_custom_controller(
+            env, 400, controller_count_only, &count_ctx);
+
+        ivp_environment_simulate_one_psi(env);
+        IVP_ASSERT_TRUE(objs[0]->physical_core->sim_unit == objs[3]->physical_core->sim_unit);
+        IVP_ASSERT_EQ(detach_only ? detach_ctx.calls : self_ctx.calls, 1);
+        IVP_ASSERT_EQ(count_ctx.calls, 4);
+        ivp_environment_simulate_one_psi(env);
+        IVP_ASSERT_EQ(detach_only ? detach_ctx.calls : self_ctx.calls, 1);
+        IVP_ASSERT_EQ(count_ctx.calls, 8);
+        ivp_environment_destroy(env);
+    }
 }
 
 IVP_TEST(controller_dependent_rejects_foreign_targets) {
@@ -2707,6 +2776,7 @@ int main(void) {
     IVP_REGISTER(sim_unit_controller_rebuild_failure_clears_partial_index);
     IVP_REGISTER(sim_unit_controller_rebuild_failure_preserves_live_index);
     IVP_REGISTER(controller_self_remove_does_not_break_iteration);
+    IVP_REGISTER(controller_self_remove_in_a_unit_of_several_cores);
     IVP_REGISTER(controller_registration_failure_is_atomic);
     IVP_REGISTER(dependent_controller_allocation_failure_is_atomic);
     IVP_REGISTER(controller_discovery_failure_preserves_all_core_mode);
