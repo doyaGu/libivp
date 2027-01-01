@@ -11,6 +11,7 @@
 #include <ivp/math/ivp_quat.h>
 #include <limits.h>
 #include <math.h>
+#include <stdlib.h>
 
 /* Callback tracking for tests */
 static int s_cb_count = 0;
@@ -327,6 +328,49 @@ IVP_TEST(hull_swept_distance_rounding) {
     ivp_hull_mgr_destroy(&hm);
 }
 
+typedef struct hull_limited_alloc {
+    ivp_allocator_t base;
+    bool fail;
+} hull_limited_alloc_t;
+
+static void *hull_limited_allocate(size_t size, void *ctx) {
+    return ((hull_limited_alloc_t *)ctx)->fail ? NULL : malloc(size);
+}
+
+static void hull_limited_free(void *p, size_t size, void *ctx) {
+    (void)size;
+    (void)ctx;
+    free(p);
+}
+
+/* A synapse that found no room is in no list.  Removing it is harmless and
+ * the next update inserts it. */
+IVP_TEST(hull_synapse_without_memory_can_be_updated_and_removed) {
+    hull_limited_alloc_t alloc = { { hull_limited_allocate, NULL, hull_limited_free, NULL }, false };
+    alloc.base.ctx = &alloc;
+    ivp_hull_mgr_t hm;
+    IVP_ASSERT_EQ(ivp_hull_mgr_init(&hm, &alloc.base), IVP_OK);
+    recording_hull_event_t events[64];
+    alloc.fail = true;
+    int inserted = 0;
+    for (; inserted < 64; inserted++) {
+        ivp_listener_hull_init(&events[inserted].base, &recording_hull_vt);
+        ivp_hull_mgr_insert_synapse(&hm, &events[inserted].base, 0.0, 1.0);
+        if (events[inserted].base.minlist_index == IVP_MINLIST_UNUSED) break;
+    }
+    IVP_ASSERT_TRUE(inserted < 64);
+    ivp_listener_hull_t *left_out = &events[inserted].base;
+    ivp_hull_mgr_remove_synapse(&hm, left_out);
+    ivp_hull_mgr_update_synapse(&hm, left_out, 0.0, 0.5);
+    IVP_ASSERT_EQ(left_out->minlist_index, IVP_MINLIST_UNUSED);
+    alloc.fail = false;
+    ivp_hull_mgr_update_lazy_synapse(&hm, left_out, 0.0, 0.5);
+    IVP_ASSERT_TRUE(ivp_minlist_find_min_elem(&hm.sorted_synapses) == (void *)left_out);
+    for (int i = 0; i <= inserted; i++) ivp_hull_mgr_remove_synapse(&hm, &events[i].base);
+    IVP_ASSERT_FALSE(ivp_minlist_has_elements(&hm.sorted_synapses));
+    ivp_hull_mgr_destroy(&hm);
+}
+
 IVP_TEST(anomaly_hull_check_budget) {
     const int expected_first_pass[] = { 102, 7 };
     for (int scenario = 0; scenario < 2; scenario++) {
@@ -460,6 +504,7 @@ int main(void) {
     IVP_REGISTER(anomaly_collision_cap_per_object);
     IVP_REGISTER(hull_prediction_matches_next_accumulation);
     IVP_REGISTER(hull_swept_distance_rounding);
+    IVP_REGISTER(hull_synapse_without_memory_can_be_updated_and_removed);
     IVP_REGISTER(anomaly_hull_check_budget);
     IVP_REGISTER(anomaly_wedged_body_collision_cap_no_overflow);
 

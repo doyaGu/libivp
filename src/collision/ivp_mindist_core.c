@@ -2449,6 +2449,8 @@ static double region_step_travel(const ivp_object_t *obj)
 static double region_watcher_slack(const ivp_synapse_oo_t *synapse)
 {
     const ivp_hull_mgr_t *hm = synapse->object->hull_manager;
+    /* out of memory kept the watcher out of the list: no later scan is due */
+    if (synapse->lh.minlist_index == IVP_MINLIST_UNUSED) return (double)P_FLOAT_MAX;
     const double limit = (double)hm->sorted_synapses.elems[synapse->lh.minlist_index].value;
     const double slack = limit - (double)hm->hull_value_last_vpsi;
     const double travel = region_step_travel(synapse->object);

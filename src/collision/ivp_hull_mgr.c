@@ -79,12 +79,21 @@ float ivp_hull_mgr_insert_lazy_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *
     return hm->hull_center_value_last_vpsi;
 }
 
+/* A synapse whose insertion ran out of memory is in no list; the next update
+ * tries to insert it again. */
+static void hull_mgr_unlink(ivp_hull_mgr_t *hm, ivp_listener_hull_t *syn)
+{
+    if (syn->minlist_index == IVP_MINLIST_UNUSED) return;
+    ivp_minlist_remove(&hm->sorted_synapses, (ivp_minlist_index_t)syn->minlist_index);
+    syn->minlist_index = IVP_MINLIST_UNUSED;
+}
+
 void ivp_hull_mgr_remove_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *syn)
 {
 #ifdef IVP_BENCHMARK_DIAGNOSTICS
     ivp_recheck_diagnostics_mutable()->hull_synapse_removes++;
 #endif
-    ivp_minlist_remove(&hm->sorted_synapses, (ivp_minlist_index_t)syn->minlist_index);
+    hull_mgr_unlink(hm, syn);
 }
 
 void ivp_hull_mgr_update_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *syn,
@@ -93,7 +102,7 @@ void ivp_hull_mgr_update_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *syn,
 #ifdef IVP_BENCHMARK_DIAGNOSTICS
     ivp_recheck_diagnostics_mutable()->hull_synapse_updates++;
 #endif
-    ivp_minlist_remove(&hm->sorted_synapses, (ivp_minlist_index_t)syn->minlist_index);
+    hull_mgr_unlink(hm, syn);
     float dt = (float)ivp_time_diff(t_now, hm->last_vpsi_time);
     const float val = hull_at(hm->hull_value_last_vpsi, hm->gradient, dt);
     syn->minlist_index = ivp_minlist_add(&hm->sorted_synapses, syn, (float)((double)val + delta_valid_hull_time));
@@ -106,7 +115,7 @@ void ivp_hull_mgr_update_lazy_synapse(ivp_hull_mgr_t *hm, ivp_listener_hull_t *s
     ivp_recheck_diagnostics_mutable()->hull_lazy_synapse_updates++;
 #endif
     (void)t_now;
-    ivp_minlist_remove(&hm->sorted_synapses, (ivp_minlist_index_t)syn->minlist_index);
+    hull_mgr_unlink(hm, syn);
     float val = hm->hull_value_next_psi;
     syn->minlist_index = ivp_minlist_add(&hm->sorted_synapses, syn, (float)((double)val + delta_valid_hull_time));
 }

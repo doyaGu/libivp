@@ -24,6 +24,7 @@
 #include <ivp/serialize/ivp_serialize.h>
 #if IVP_ENABLE_SOFTBODY
 #include <ivp/softbody/ivp_softbody.h>
+#include "collision/ivp_mindist_region_internal.h"
 #endif
 
 #include <math.h>
@@ -2133,6 +2134,64 @@ IVP_TEST(ivpasset_rejects_inconsistent_structure)
 #endif
 }
 
+#if IVP_ENABLE_TERRAIN
+/* Out of memory can keep the watcher of a body out of the list of its hull
+ * manager.  A terrain edit then knows nothing about the body's next scan: it
+ * refreshes the watcher, which puts it back into the list. */
+IVP_TEST(region_refreshes_a_watcher_that_is_in_no_list)
+{
+    ivp_environment_config_t cfg;
+    ivp_environment_config_init(&cfg);
+    ivp_vec3r_set_zero(&cfg.gravity);
+    ivp_environment_t *env = ivp_environment_create(&cfg);
+    IVP_ASSERT_NOT_NULL(env);
+    const double centers[2][3] = { { -1.0, 0.0, 0.0 }, { 1.0, 0.0, 0.0 } };
+    const double halfs[2][3] = { { 1.0, 0.5, 2.0 }, { 1.0, 0.5, 2.0 } };
+    ivp_shape_t *ground = ivp_shape_create_polygon(
+        make_shifted_box_soup(centers, halfs, 2), true, NULL);
+    IVP_ASSERT_NOT_NULL(ground);
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_POLYGON;
+    t.physical_unmoveable = true;
+    ivp_object_t *terrain = ivp_environment_create_object(env, &t, ivp_shape_surman(ground));
+    IVP_ASSERT_NOT_NULL(terrain);
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_BALL;
+    t.ball_radius = IVP_REAL(0.2);
+    t.mass = IVP_REAL(1.0);
+    t.position = ivp_vec3r(IVP_REAL(-1.5), IVP_REAL(-0.9), IVP_REAL(0.0));
+    ivp_object_t *ball = ivp_environment_create_object(env, &t, NULL);
+    IVP_ASSERT_NOT_NULL(ball);
+    ivp_environment_simulate_dtime(env, IVP_REAL(2.0 / 66.0));
+
+    ivp_minlist_t *list = &ball->hull_manager->sorted_synapses;
+    ivp_listener_hull_t *watcher = NULL;
+    for (unsigned i = list->first_element; i != IVP_MINLIST_UNUSED; i = list->elems[i].next) {
+        ivp_listener_hull_t *lh = (ivp_listener_hull_t *)list->elems[i].element;
+        if (lh->vt->type == IVP_HULL_ELEM_OO_WATCHER) watcher = lh;
+    }
+    IVP_ASSERT_NOT_NULL(watcher);
+    ivp_hull_mgr_remove_synapse(ball->hull_manager, watcher);
+    IVP_ASSERT_EQ(watcher->minlist_index, IVP_MINLIST_UNUSED);
+
+    ivp_transform_r_t pose;
+    ivp_transform_identity(&pose);
+    const ivp_dirty_tile_box_t box = { { 50.0, 50.0, 50.0 }, { 51.0, 51.0, 51.0 } };
+    const ivp_dirty_region_t region = { &pose, &box, 1u };
+    ivp_region_invalidation_t inv;
+    ivp_mindist_region_begin_invalidation(&inv, terrain, &region, NULL, NULL);
+    IVP_ASSERT_EQ(inv.refresh.count, 1u);
+    ivp_mindist_region_end_invalidation(&inv);
+    IVP_ASSERT_EQ(inv.woken_bodies, 0u);
+    IVP_ASSERT_TRUE(watcher->minlist_index != IVP_MINLIST_UNUSED);
+
+    ivp_environment_simulate_dtime(env, IVP_REAL(2.0 / 66.0));
+    ivp_environment_destroy(env);
+    ivp_shape_release(ground);
+}
+#endif
+
 IVP_TEST(analytic_core_intrusion_follows_signed_distance)
 {
     /* Probe both sides of the unrounded cylinder, including a penetration
@@ -2252,6 +2311,9 @@ int main(void)
 {
     IVP_REGISTER(analytic_capsule_cylinder_and_rounding);
     IVP_REGISTER(ivpasset_rejects_inconsistent_structure);
+#if IVP_ENABLE_TERRAIN
+    IVP_REGISTER(region_refreshes_a_watcher_that_is_in_no_list);
+#endif
     IVP_REGISTER(analytic_core_intrusion_follows_signed_distance);
     IVP_REGISTER(analytic_wedged_slot_no_zeno_storm);
     IVP_REGISTER(internal_edge_voronoi_welding);
