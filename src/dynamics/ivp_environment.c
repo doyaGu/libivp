@@ -1659,9 +1659,14 @@ void ivp_env_reattach_controllers(ivp_environment_t *env, ivp_core_t *core)
     for (int i = 0; i < ivp_controller_system_count(cs); i++) {
         ivp_controller_slot_t *slot = ivp_controller_system_get_at(cs, i);
         if (!slot || slot->run_for_all_cores || slot->deleted_with_core) continue;
-        ivp_object_handle_t handles[IVP_CONTROLLER_DISCOVERY_STACK_MAX];
-        int n = ivp_controller_slot_collect_associated_handles(
-            slot, env, handles, IVP_CONTROLLER_DISCOVERY_STACK_MAX);
+        ivp_object_handle_t discovered[IVP_CONTROLLER_DISCOVERY_STACK_MAX];
+        const ivp_object_handle_t *handles = slot->associated_handles;
+        int n = slot->associated_count;
+        if (slot->discovery_fn) {
+            handles = discovered;
+            n = ivp_controller_slot_collect_associated_handles(
+                slot, env, discovered, IVP_CONTROLLER_DISCOVERY_STACK_MAX);
+        }
         bool uses = false;
         for (int k = 0; k < n && !uses; k++) {
             const ivp_object_t *obj = ivp_object_system_get_by_handle(os, handles[k]);

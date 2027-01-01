@@ -518,6 +518,35 @@ IVP_TEST(buoyancy_attacher_more_than_64_cores) {
     ivp_environment_destroy(env);
 }
 
+IVP_TEST(more_than_64_cores_rejoin_their_controller) {
+    ivp_environment_t *env = make_env(false);
+    ivp_set_active_t set;
+    ivp_set_active_init(&set, NULL, 16);
+    ivp_object_t *objs[MANY_CORES];
+    for (int i = 0; i < MANY_CORES; i++) {
+        objs[i] = make_ball(env, IVP_REAL(3.0) * (ivp_real_t)(i % 10), IVP_REAL(2.0),
+                            IVP_REAL(3.0) * (ivp_real_t)(i / 10));
+        ivp_set_active_add(&set, objs[i]->physical_core);
+    }
+    ivp_forcefield_state_t ff;
+    ivp_vec3r_t acc = ivp_vec3r(IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_forcefield_state_init(&ff, IVP_FORCEFIELD_CONSTANT, &acc);
+    IVP_ASSERT_TRUE(ivp_forcefield_attach_set(&ff, env, &set, false));
+    for (int i = 0; i < MANY_CORES; i++) ivp_object_change_unmovable(objs[i], true);
+    step(env, 1);
+    for (int i = 0; i < MANY_CORES; i++) {
+        ivp_object_change_unmovable(objs[i], false);
+        ivp_object_ensure_in_simulation(objs[i]);
+    }
+    step(env, 4);
+    for (int i = 0; i < MANY_CORES; i++) {
+        IVP_ASSERT_TRUE(objs[i]->physical_core->speed.k[0] > IVP_REAL(2.5) * DT60);
+    }
+    ivp_forcefield_destroy(&ff);
+    ivp_set_active_destroy(&set);
+    ivp_environment_destroy(env);
+}
+
 /* detach_object gives a ball the template's extra radius, 0 by default */
 IVP_TEST(buoyancy_of_a_ball_without_radius_stays_finite) {
     ivp_environment_t *env = make_env(true);
@@ -554,6 +583,7 @@ int main(void) {
     IVP_REGISTER(buoyancy_attacher_deleted_with_set);
     IVP_REGISTER(buoyancy_more_than_64_cores);
     IVP_REGISTER(buoyancy_attacher_more_than_64_cores);
+    IVP_REGISTER(more_than_64_cores_rejoin_their_controller);
     IVP_REGISTER(buoyancy_of_a_ball_without_radius_stays_finite);
     IVP_RUN_ALL();
 }
