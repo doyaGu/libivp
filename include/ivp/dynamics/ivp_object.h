@@ -267,7 +267,10 @@ static inline void ivp_object_set_ccd_speed_threshold(ivp_object_t *obj,
 /* Change object mass at runtime. */
 void ivp_object_change_mass(ivp_object_t *obj, ivp_real_t new_mass);
 
-/* Make object unmoveable/moveable at runtime. */
+/* Make object unmoveable/moveable at runtime.  Its controllers (actuators,
+ * constraints, user controllers) stay registered: they let go of the object
+ * while it is unmoveable and hold it again afterwards.  A car system does not
+ * take a body or wheel back; set it up again. */
 void ivp_object_change_unmovable(ivp_object_t *obj, bool unmovable);
 
 /* Pin/unpin object (no gravity/linear push). */

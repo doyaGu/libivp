@@ -437,6 +437,10 @@ void ivp_object_change_unmovable_flag(ivp_object_t *obj, bool flag)
     if (flag) {
         if (my_core->sim_unit) {
             struct ivp_environment *env = ivp_core_env(my_core);
+            /* The reference leaves the core in the lists of its actuators and
+             * constraints (ivp_object.cxx: "CORRECT would be: give all
+             * controllers signal that core switched to unmovable"). */
+            ivp_ctrl_mgr_core_becomes_unmoveable(my_core);
             ivp_sim_unit_sim_unit_remove_core(my_core->sim_unit, my_core);
             my_core->sim_unit = replacement_unit;
             for (int ic = ivp_pvec_len(&my_core->controllers_of_core) - 1; ic >= 0; ic--) {
@@ -449,6 +453,7 @@ void ivp_object_change_unmovable_flag(ivp_object_t *obj, bool flag)
         }
     }
     ivp_core_values_changed_recalc_redundants(my_core);
+    if (!flag) ivp_env_reattach_controllers(obj->owner, my_core);
 }
 
 /* IVP_Real_Object::beam_object_to_new_position */

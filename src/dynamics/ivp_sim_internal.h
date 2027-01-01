@@ -176,6 +176,10 @@ bool ivp_ctrl_mgr_replace_controller_cores(struct ivp_environment *env,
                                            ivp_sim_ctrl_t *c,
                                            const ivp_pvec_t *previous_cores);
 void ivp_ctrl_mgr_remove_controller_from_environment(struct ivp_environment *env, ivp_sim_ctrl_t *c, bool silently);
+/* A core that no longer moves leaves the core lists of its controllers: they
+ * join the simulation units of the cores they list, and an unmoveable core is
+ * in none of theirs.  Call before it leaves its simulation unit. */
+void ivp_ctrl_mgr_core_becomes_unmoveable(ivp_core_t *core);
 void ivp_ctrl_mgr_ensure_controller_in_simulation(struct ivp_environment *env, ivp_sim_ctrl_t *c);
 bool ivp_ctrl_mgr_add_controller_to_core(ivp_sim_ctrl_t *c, ivp_core_t *core);
 void ivp_ctrl_mgr_remove_controller_from_core(ivp_sim_ctrl_t *c, ivp_core_t *core);

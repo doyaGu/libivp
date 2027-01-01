@@ -1780,6 +1780,18 @@ void ivp_ctrl_mgr_remove_controller_from_environment(struct ivp_environment *env
     }
 }
 
+void ivp_ctrl_mgr_core_becomes_unmoveable(ivp_core_t *core)
+{
+    bool was_joined = false;
+    for (int i = ivp_pvec_len(&core->controllers_of_core) - 1; i >= 0; i--) {
+        ivp_sim_ctrl_t *c = (ivp_sim_ctrl_t *)ivp_pvec_at(&core->controllers_of_core, i);
+        ivp_pvec_t *controlled_cores = c->vt->get_associated_controlled_cores(c);
+        if (controlled_cores && ivp_pvec_remove_if_present(controlled_cores, core)) was_joined = true;
+    }
+    /* what only this core held together comes apart */
+    if (was_joined && core->sim_unit) ivp_sim_unit_request_union_find(core->sim_unit);
+}
+
 void ivp_ctrl_mgr_ensure_controller_in_simulation(struct ivp_environment *env, ivp_sim_ctrl_t *c)
 {
     (void)env;

@@ -1506,7 +1506,8 @@ static bool slot_ctrl_refresh_dependent(ivp_environment_t *env,
     ivp_pvec_init_with_allocator(&cores, env->allocator);
     for (int i = 0; i < n; i++) {
         ivp_object_t *obj = ivp_object_system_get_by_handle(os, handles[i]);
-        if (obj && ivp_pvec_install(&cores, obj->physical_core) < 0) {   /* a shared core once */
+        if (!obj || obj->physical_core->physical_unmoveable) continue;
+        if (ivp_pvec_install(&cores, obj->physical_core) < 0) {   /* a shared core once */
             ivp_pvec_clear(&cores);
             return false;
         }
@@ -1640,6 +1641,31 @@ bool ivp_env_attach_default_controllers(ivp_environment_t *env, ivp_core_t *core
         }
     }
     return true;
+}
+
+void ivp_env_reattach_controllers(ivp_environment_t *env, ivp_core_t *core)
+{
+    (void)ivp_env_attach_default_controllers(env, core);
+    ivp_controller_system_t *cs = env_controller_system(env);
+    ivp_object_system_t *os = env_object_system(env);
+    for (int i = 0; i < ivp_controller_system_count(cs); i++) {
+        ivp_controller_slot_t *slot = ivp_controller_system_get_at(cs, i);
+        if (!slot || slot->run_for_all_cores || slot->deleted_with_core) continue;
+        ivp_object_handle_t handles[IVP_CONTROLLER_DISCOVERY_STACK_MAX];
+        int n = ivp_controller_slot_collect_associated_handles(
+            slot, env, handles, IVP_CONTROLLER_DISCOVERY_STACK_MAX);
+        bool uses = false;
+        for (int k = 0; k < n && !uses; k++) {
+            const ivp_object_t *obj = ivp_object_system_get_by_handle(os, handles[k]);
+            uses = obj && obj->physical_core == core;
+        }
+        if (!uses) continue;
+        if (slot->mode == IVP_CONTROLLER_DEPENDENT) {
+            (void)slot_ctrl_refresh_dependent(env, slot, NULL);
+        } else {
+            (void)ivp_ctrl_mgr_add_controller_to_core(&slot->base, core);
+        }
+    }
 }
 
 static bool slot_ctrl_set_all_cores(ivp_environment_t *env,
@@ -2128,8 +2154,9 @@ bool ivp_environment_ensure_controller_in_simulation(ivp_environment_t *env, ivp
     ivp_controller_slot_t *slot = env_get_controller_slot(env, controller_handle);
     if (!slot) return false;
     if (slot->mode == IVP_CONTROLLER_DEPENDENT) {
+        if (ivp_pvec_len(&slot->controlled_cores) == 0) return false;
         ivp_ctrl_mgr_ensure_controller_in_simulation(env, &slot->base);
-        return ivp_pvec_len(&slot->controlled_cores) > 0;
+        return true;
     }
     bool woke_any = false;
     ivp_object_system_t *os = env_object_system(env);

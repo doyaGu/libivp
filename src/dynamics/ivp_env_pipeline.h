@@ -195,5 +195,8 @@ void ivp_env_fire_collision_private(ivp_environment_t *env, ivp_object_t *obj, i
 
 /* environment helpers used by the object pipeline */
 bool ivp_env_attach_default_controllers(ivp_environment_t *env, ivp_core_t *core);
+/* Gives a core that moves again the controllers it lost when it became
+ * unmoveable. */
+void ivp_env_reattach_controllers(ivp_environment_t *env, ivp_core_t *core);
 
 #endif /* IVP_ENV_PIPELINE_H */

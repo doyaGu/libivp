@@ -2353,7 +2353,84 @@ IVP_TEST(event_ring_growth_failure_is_not_an_allocation_failure)
     ivp_shape_release(ball_sh);
 }
 
-/* ── Test 12: A step that runs out of arena reports it ──────────────────── */
+/* ── Test 12: Joints of bodies that stop moving or go away ──────────────── */
+
+/* A ball joint holds while one of its bodies is made unmovable and movable
+ * again, and deleting a body removes all its joints. */
+IVP_TEST(joints_follow_unmovable_and_deleted_bodies)
+{
+    enum { LEAVES = 100 };
+    ivp_world_config_t cfg;
+    ivp_world_config_init(&cfg);
+    ivp_result_t res;
+    ivp_world_t *w = ivp_world_create(&cfg, &res);
+    IVP_ASSERT_NOT_NULL(w);
+    ivp_shape_t *ball = ivp_shape_create_ball(IVP_REAL(0.1), &res);
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.shape = ball;
+    bd.mass = IVP_REAL(1.0);
+    bd.rot_inertia = ivp_vec3r(1, 1, 1);
+    bd.client_id = 1u;
+    const ivp_body_h_t a = ivp_world_create_body(w, &bd, &res);
+    bd.client_id = 2u;
+    bd.position = ivp_vec3r(1, 0, 0);
+    const ivp_body_h_t b = ivp_world_create_body(w, &bd, &res);
+    ivp_joint_desc_t jd;
+    ivp_joint_desc_init(&jd, IVP_JOINT_BALL_SOCKET);
+    jd.body_a = a;
+    jd.body_b = b;
+    jd.anchor_ws = ivp_vec3r(IVP_REAL(0.5), 0, 0);
+    const ivp_joint_h_t joint = ivp_world_create_joint(w, &jd, &res);
+    IVP_ASSERT_TRUE(ivp_joint_h_is_valid(joint));
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_body_set_unmovable(w, a, true), IVP_OK);
+    for (int i = 0; i < 60; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_body_state_t sa, sb;
+    IVP_ASSERT_EQ(ivp_world_body_get_state(w, a, &sa), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_body_get_state(w, b, &sb), IVP_OK);
+    IVP_ASSERT_NEAR(sa.position.k[1], 0.0, 0.01); /* b hangs on a */
+    IVP_ASSERT_TRUE(sb.position.k[1] < 1.02);
+    IVP_ASSERT_EQ(ivp_world_body_set_unmovable(w, a, false), IVP_OK);
+    const ivp_vec3r_t left = ivp_vec3r(-3, 0, 0), right = ivp_vec3r(3, 0, 0);
+    const ivp_vec3f_t none = { { 0.0f, 0.0f, 0.0f } };
+    IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, a, &left, &none), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, b, &right, &none), IVP_OK);
+    for (int i = 0; i < 66; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_TRUE(ivp_world_joint_is_alive(w, joint));
+    IVP_ASSERT_EQ(ivp_world_body_get_state(w, a, &sa), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_body_get_state(w, b, &sb), IVP_OK);
+    double d2 = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        const double d = (double)sa.position.k[k] - (double)sb.position.k[k];
+        d2 += d * d;
+    }
+    IVP_ASSERT_TRUE(d2 < 1.05 * 1.05);
+
+    ivp_body_h_t leaves[LEAVES];
+    for (int i = 0; i < LEAVES; ++i) {
+        bd.client_id = 10u + (uint64_t)i;
+        bd.position = ivp_vec3r((ivp_real_t)(20 + i), 0, 0);
+        leaves[i] = ivp_world_create_body(w, &bd, &res);
+        ivp_joint_desc_init(&jd, IVP_JOINT_SPRING);
+        jd.body_a = a;
+        jd.body_b = leaves[i];
+        jd.stiffness = IVP_REAL(0.01);
+        jd.rest_length = IVP_REAL(1.0);
+        IVP_ASSERT_TRUE(ivp_joint_h_is_valid(ivp_world_create_joint(w, &jd, &res)));
+    }
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_joint_count(w), (size_t)LEAVES + 1u);
+    IVP_ASSERT_EQ(ivp_world_destroy_body(w, a), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_joint_count(w), (size_t)0);
+    for (int i = 0; i < 3; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    for (int i = 0; i < LEAVES; ++i) IVP_ASSERT_EQ(ivp_world_destroy_body(w, leaves[i]), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_destroy(w);
+    ivp_shape_release(ball);
+}
+
+/* ── Test 13: A step that runs out of arena reports it ──────────────────── */
 
 /* With asserts, IVP stops on some failed allocations instead of going on. */
 #ifndef IVP_ENABLE_ASSERTS
@@ -2430,6 +2507,7 @@ int main(void)
     IVP_REGISTER(phantom_buoyancy_parity_deletion_and_rollback);
     IVP_REGISTER(checkpoint_contract_events_shapes_and_filters);
     IVP_REGISTER(event_ring_growth_failure_is_not_an_allocation_failure);
+    IVP_REGISTER(joints_follow_unmovable_and_deleted_bodies);
 #ifndef IVP_ENABLE_ASSERTS
     IVP_REGISTER(step_reports_a_full_arena);
 #endif

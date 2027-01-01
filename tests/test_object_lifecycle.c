@@ -391,6 +391,65 @@ IVP_TEST(deleted_object_takes_all_its_controllers) {
     ivp_environment_destroy(env);
 }
 
+static void count_calls(const ivp_event_sim_t *es, ivp_object_t *obj, void *ctx) {
+    (void)es; (void)obj;
+    ++*(int *)ctx;
+}
+
+/* a - b - c joined by springs.  While b does not move it is in no simulation
+ * unit of the others; afterwards the springs hold all three again. */
+IVP_TEST(unmovable_object_leaves_and_rejoins_its_controllers) {
+    ivp_environment_t *env = create_test_env();
+    ivp_object_t *o[3];
+    for (int i = 0; i < 3; i++) o[i] = create_test_object(env, (ivp_real_t)(3 * i), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_vec3r_t zero = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_spring_state_t springs[2];
+    for (int i = 0; i < 2; i++) {
+        ivp_spring_state_setup(&springs[i], o[i], &zero, o[i + 1], &zero, IVP_REAL(10.0), IVP_REAL(1.0), IVP_REAL(2.5));
+        IVP_ASSERT_TRUE(ivp_controller_handle_is_valid(
+            ivp_environment_add_controller(env, 0, ivp_controller_spring, &springs[i])));
+    }
+    int calls = 0;
+    IVP_ASSERT_TRUE(ivp_controller_handle_is_valid(
+        ivp_environment_add_controller(env, IVP_CP_MOTION, count_calls, &calls)));
+    ivp_environment_simulate_one_psi(env);
+    IVP_ASSERT_TRUE(o[0]->physical_core->sim_unit == o[2]->physical_core->sim_unit);
+
+    for (int round = 0; round < 2; round++) {
+        ivp_object_change_unmovable(o[1], true);
+        for (int i = 0; i < 5; i++) ivp_environment_simulate_one_psi(env);
+        ivp_sim_unit_t *units[3];
+        for (int i = 0; i < 3; i++) units[i] = o[i]->physical_core->sim_unit;
+        IVP_ASSERT_TRUE(units[0] != units[1] && units[1] != units[2] && units[0] != units[2]);
+        ivp_vec3r_t before, after;
+        object_origin_psi(o[1], &before);
+        for (int i = 0; i < 5; i++) ivp_environment_simulate_one_psi(env);
+        object_origin_psi(o[1], &after);
+        for (int k = 0; k < 3; k++) IVP_ASSERT_EQ(before.k[k], after.k[k]);
+
+        ivp_object_change_unmovable(o[1], false);
+        calls = 0;
+        ivp_environment_simulate_one_psi(env);
+        IVP_ASSERT_EQ(calls, 3);
+        for (int i = 0; i < 3; i++) units[i] = o[i]->physical_core->sim_unit;
+        IVP_ASSERT_TRUE(units[0] == units[1] && units[1] == units[2]);
+    }
+
+    /* a spring between two objects that do not move has no core left */
+    ivp_object_change_unmovable(o[0], true);
+    ivp_object_change_unmovable(o[1], true);
+    for (int i = 0; i < 3; i++) ivp_environment_simulate_one_psi(env);
+    ivp_object_change_unmovable(o[0], false);
+    ivp_environment_simulate_one_psi(env);
+    IVP_ASSERT_EQ(ivp_pvec_len(&o[0]->physical_core->controllers_of_core), 3); /* gravity, spring, count_calls */
+
+    /* deleting an unmovable object deletes its actuators */
+    ivp_environment_destroy_object(env, o[1]);
+    IVP_ASSERT_TRUE(o[0]->anchors == NULL && o[2]->anchors == NULL);
+    for (int i = 0; i < 3; i++) ivp_environment_simulate_one_psi(env);
+    ivp_environment_destroy(env);
+}
+
 /* ========== environment teardown order (~IVP_Environment) ========== */
 
 typedef struct deleted_log {
@@ -547,6 +606,7 @@ int main(void) {
     IVP_REGISTER(actuator_anchor_follows_reposition_and_detach);
     IVP_REGISTER(actuator_anchor_unlinked_when_object_deleted);
     IVP_REGISTER(deleted_object_takes_all_its_controllers);
+    IVP_REGISTER(unmovable_object_leaves_and_rejoins_its_controllers);
 
     /* ~IVP_Environment */
     IVP_REGISTER(environment_teardown_cluster_order);
