@@ -71,7 +71,7 @@ typedef struct ivp_soft_material {
     ivp_real_t     density;              /* kg/m^3 (default: 1000.0)                       */
     ivp_real_t     youngs_modulus;       /* Pa (jelly ~2e4, rubber ~1e6, cloth ~5e5)       */
     ivp_real_t     poissons_ratio;       /* [0.05, 0.5] (default: 0.45; 0.5=incompressible)*/
-    ivp_real_t     bending_stiffness;    /* Pa*m^3 (shell/rod bending stiffness)           */
+    ivp_real_t     bending_stiffness;    /* shell: Pa*m^3; rod: N*m^2, for bend (EI) and twist (GJ) */
     ivp_real_t     strain_rate_damping;  /* Rayleigh strain-rate damping [0.0, 1.0]        */
     ivp_real_t     fracture_stress;      /* Peak tensile stress threshold Pa (0 = intact)  */
     ivp_real_t     thickness;            /* Contact half-thickness / rod radius m (0.02)   */

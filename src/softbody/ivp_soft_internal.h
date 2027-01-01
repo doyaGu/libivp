@@ -388,6 +388,17 @@ typedef void (*ivp_soft_event_sink_fn)(ivp_environment_t *env,
 
 /* ── Soft-body runtime instance ─────────────────────────────────────────── */
 
+/* Rows 0-2 of a segment hold its bend-twist constraint with the segment before,
+ * rows 3-5 its stretch-shear constraint. */
+typedef struct ivp_soft_rod_joint {
+    double d3[3];    /* axis of the frame */
+    double bend[9];  /* change of the bend when the frame turns; the frame before has the opposite one */
+    double inv_len;
+    double w_turn;   /* inverse inertia of the frame */
+    double turn[3];  /* of the frame, in this step */
+    float *lambda_bt;
+} ivp_soft_rod_joint_t;
+
 typedef struct ivp_softbody_inst {
     bool                  alive;
     uint32_t              slot;
@@ -458,6 +469,12 @@ typedef struct ivp_softbody_inst {
     float                *rod_omega;       /* 3 * edge_count (world-space angular velocity) */
     float                *rod_lambda_ss;   /* 3 * edge_count */
     float                *rod_lambda_bt;   /* 3 * rod_bend_count */
+    /* Scratch memory of soft_solve_cosserat_rod, per segment */
+    ivp_soft_rod_joint_t *rod_joints;
+    double               *rod_factor;      /* 36 * edge_count (Cholesky factors of the blocks) */
+    double               *rod_coupling;    /* 36 * edge_count (with the segment before) */
+    double               *rod_rhs;         /* 6 * edge_count */
+    uint32_t             *rod_node_chain;  /* node_capacity (last chain that holds the node) */
     uint8_t              *rod_edge_alive;  /* edge_count */
 
     /* Embedded mesh dynamic buffers (inside slab_raw) */

@@ -2471,6 +2471,122 @@ static ivp_environment_t *make_bare_env(ivp_real_t gravity_y)
     return ivp_environment_create(&cfg);
 }
 
+static double fastest_node(const ivp_softbody_inst_t *sb)
+{
+    double most = 0.0;
+    for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+        const double v[3] = { (double)sb->nodes.vel_x[i], (double)sb->nodes.vel_y[i], (double)sb->nodes.vel_z[i] };
+        const double v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if (!(v2 <= most)) most = v2; /* NaN, too */
+    }
+    return sqrt(most);
+}
+
+/* A clamped rod under its own weight against beam theory: it swings through twice
+ * the sag w L^4 / 8 EI, whatever the number of segments and substeps. */
+IVP_TEST(rods_bend_like_beams)
+{
+    static const struct { uint32_t segs; int substeps; double stiffness; } cases[] = {
+        { 10u, 6, 100.0 }, { 10u, 16, 100.0 }, { 20u, 6, 100.0 }, { 10u, 6, 1000.0 }, { 40u, 6, 300.0 }
+    };
+    const double r = 0.02;
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+        const uint32_t n = cases[c].segs;
+        ivp_soft_mesh_t *mesh = make_rod_mesh(n, IVP_REAL(1.0) / (ivp_real_t)n, true);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.self_collision = false;
+        d.substeps_per_psi = cases[c].substeps;
+        d.material.thickness = (ivp_real_t)r;
+        d.material.density = IVP_REAL(1000.0);
+        d.material.youngs_modulus = IVP_REAL(1.0e8);
+        d.material.bending_stiffness = (ivp_real_t)cases[c].stiffness;
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        /* The second pin clamps the first segment. */
+        sb->nodes.pinned_mask[1] = 1u;
+        sb->nodes.inv_mass[1] = 0.0f;
+        const double weight = 1000.0 * 3.14159265 * r * r * 9.81, length = 1.0 - 1.0 / n;
+        const double sag = weight * pow(length, 4.0) / (8.0 * cases[c].stiffness);
+        double most = 0.0;
+        for (int i = 0; i < 66; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            most = fmax(most, (double)sb->nodes.pos_y[n]);
+        }
+        IVP_ASSERT_TRUE(most > 1.2 * sag && most < 2.6 * sag + 0.001);
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
+/* A scrambled rod straightens without gaining energy, a ring as well. */
+IVP_TEST(shaken_rods_calm_down)
+{
+    for (int c = 0; c < 8; ++c) {
+        const bool ring = (c & 1) != 0;
+        const uint32_t segs = 16u, count = ring ? segs : segs + 1u;
+        ivp_real_t pos[17 * 3];
+        uint32_t edges[16 * 2];
+        for (uint32_t i = 0u; i < count; ++i) {
+            const double a = 2.0 * 3.14159265 * i / segs;
+            pos[i * 3u] = (ivp_real_t)(ring ? 0.3 * cos(a) : (double)i / segs);
+            pos[i * 3u + 1u] = 0;
+            pos[i * 3u + 2u] = (ivp_real_t)(ring ? 0.3 * sin(a) : 0.0);
+        }
+        for (uint32_t e = 0u; e < segs; ++e) {
+            edges[e * 2u] = e;
+            edges[e * 2u + 1u] = (e + 1u) % count;
+        }
+        ivp_soft_mesh_desc_t md;
+        ivp_soft_mesh_desc_init(&md);
+        md.kind = IVP_SOFTBODY_COSSERAT_ROD;
+        md.node_count = count;
+        md.rest_positions_os = pos;
+        md.edge_count = segs;
+        md.edge_indices = edges;
+        ivp_soft_mesh_t *mesh = ivp_soft_mesh_create(&md, NULL);
+        IVP_ASSERT_NOT_NULL(mesh);
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.self_collision = false;
+        d.material.bending_stiffness = (c & 2) ? IVP_REAL(1000.0) : IVP_REAL(1.0);
+        d.material.youngs_modulus = (c & 4) ? IVP_REAL(1.0e9) : IVP_REAL(1.0e6);
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        uint32_t seed = 12345u + (uint32_t)c;
+        for (uint32_t i = 0u; i < count; ++i) {
+            float *const v[3] = { &sb->nodes.vel_x[i], &sb->nodes.vel_y[i], &sb->nodes.vel_z[i] };
+            for (int k = 0; k < 3; ++k) {
+                seed = seed * 1664525u + 1013904223u;
+                *v[k] = (float)(seed >> 16) / 65535.0f * 10.0f - 5.0f;
+            }
+        }
+        const double start = fastest_node(sb);
+        double most = 0.0;
+        for (int i = 0; i < 132; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            most = fmax(most, fastest_node(sb));
+        }
+        IVP_ASSERT_TRUE(most < 2.0 * start);
+        IVP_ASSERT_TRUE(fastest_node(sb) < start);
+        for (uint32_t e = 0u; e < segs; ++e) {
+            const uint32_t a = edges[e * 2u], b = edges[e * 2u + 1u];
+            const double x[3] = { (double)(sb->nodes.pos_x[b] - sb->nodes.pos_x[a]),
+                                  (double)(sb->nodes.pos_y[b] - sb->nodes.pos_y[a]),
+                                  (double)(sb->nodes.pos_z[b] - sb->nodes.pos_z[a]) };
+            IVP_ASSERT_NEAR(sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) / (double)mesh->edge_rest_len[e], 1.0, 0.05);
+        }
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
 /* A soft body and a rigid body next to it, below it or on top of it fall
  * asleep; a push wakes both. */
 typedef struct anchor_cutter {
@@ -2846,6 +2962,7 @@ IVP_TEST(rods_never_pass_through_each_other)
             ivp_softbody_desc_init(&d);
             d.mesh = mesh;
             d.material.thickness = IVP_REAL(0.01);
+            d.material.bending_stiffness = IVP_REAL(0.01); /* stiffer ones bounce off */
             d.collision_group = group ? 7 : 0;
             sb[i] = make_bare_soft(env, &d, &h[i]);
             IVP_ASSERT_NOT_NULL(sb[i]);
@@ -2957,6 +3074,7 @@ IVP_TEST(piles_of_rods_fall_asleep)
             d.mesh = mesh;
             d.material.thickness = IVP_REAL(0.01);
             d.material.youngs_modulus = c == 1 ? IVP_REAL(1.0e5) : IVP_REAL(1.0e6);
+            d.material.bending_stiffness = IVP_REAL(0.01);
             d.world_from_mesh.pos = ivp_vec3r(0, IVP_REAL(-0.05) - IVP_REAL(0.08) * (ivp_real_t)i, 0);
             IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h[i]), IVP_OK);
         }
@@ -3925,5 +4043,7 @@ int main(void)
     IVP_REGISTER(truncated_soft_overlap_keeps_creation_order);
     IVP_REGISTER(split_impulse_embedded_depenetration_no_explosion);
     IVP_REGISTER(thin_capsule_rests_on_softbody_triangles);
+    IVP_REGISTER(rods_bend_like_beams);
+    IVP_REGISTER(shaken_rods_calm_down);
     IVP_RUN_ALL();
 }

@@ -263,6 +263,11 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
         SLAB_RESERVE(edges * 3u, float);   /* rod_omega */
         SLAB_RESERVE(edges * 3u, float);   /* rod_lambda_ss */
         SLAB_RESERVE(edges, uint8_t);      /* rod_edge_alive */
+        SLAB_RESERVE(edges, ivp_soft_rod_joint_t);     /* rod_joints */
+        SLAB_RESERVE((size_t)edges * 36u, double);     /* rod_factor */
+        SLAB_RESERVE((size_t)edges * 36u, double);     /* rod_coupling */
+        SLAB_RESERVE((size_t)edges * 6u, double);      /* rod_rhs */
+        SLAB_RESERVE(ncap, uint32_t);                  /* rod_node_chain */
         SLAB_RESERVE((size_t)edges * IVP_SOFT_NEAR_PER_SEGMENT, ivp_soft_tri_pair_t); /* near.pairs */
         SLAB_RESERVE((size_t)ncap * 3u, ivp_real_t); /* near.at */
     }
@@ -356,6 +361,11 @@ static bool soft_alloc_numeric_slab(ivp_soft_system_t *sys, ivp_softbody_inst_t 
         SLAB_TAKE(sb->rod_omega, edges * 3u, float);
         SLAB_TAKE(sb->rod_lambda_ss, edges * 3u, float);
         SLAB_TAKE(sb->rod_edge_alive, edges, uint8_t);
+        SLAB_TAKE(sb->rod_joints, edges, ivp_soft_rod_joint_t);
+        SLAB_TAKE(sb->rod_factor, (size_t)edges * 36u, double);
+        SLAB_TAKE(sb->rod_coupling, (size_t)edges * 36u, double);
+        SLAB_TAKE(sb->rod_rhs, (size_t)edges * 6u, double);
+        SLAB_TAKE(sb->rod_node_chain, ncap, uint32_t);
         SLAB_TAKE(sb->near.pairs, (size_t)edges * IVP_SOFT_NEAR_PER_SEGMENT, ivp_soft_tri_pair_t);
         SLAB_TAKE(sb->near.at, (size_t)ncap * 3u, ivp_real_t);
         sb->near.cap = edges * IVP_SOFT_NEAR_PER_SEGMENT;

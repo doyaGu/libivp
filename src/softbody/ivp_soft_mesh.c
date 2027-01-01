@@ -2109,7 +2109,10 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
                 if (!ivp_is_finite_float(rb->rest_darboux[k])) r->failed = true;
             }
             rb->mean_len = ivp_le_read_f32(r);
-            if (rb->seg0 >= ec || rb->seg1 >= ec || rb->seg0 == rb->seg1 ||
+            /* One for each pair of segments in a row, in order */
+            if (rb->seg0 >= ec || rb->seg1 >= ec || rb->seg1 != rb->seg0 + 1u ||
+                (i > 0u && rb->seg0 <= rb[-1].seg0) ||
+                m->edge_indices[(size_t)rb->seg0 * 2u + 1u] != m->edge_indices[(size_t)rb->seg1 * 2u] ||
                 !soft_unit_quat_ok(rb->rest_darboux) || !soft_rest_size_ok(rb->mean_len)) {
                 r->failed = true;
             }

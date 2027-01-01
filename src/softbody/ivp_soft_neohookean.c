@@ -1219,14 +1219,6 @@ static void soft_quat_turn(float q[4], const float turn[3])
     soft_quat_normalize(q);
 }
 
-/* Returns the length; a vector without one becomes `fallback`. */
-static float soft_vec3_normalize(float v[3], const float fallback[3])
-{
-    const float len = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    for (int k = 0; k < 3; ++k) v[k] = len > 1.0e-9f ? v[k] / len : fallback[k];
-    return len;
-}
-
 /* Segments keep turning like the nodes keep moving; without it the frames lag
  * behind the nodes and brake every rotation. */
 void ivp_soft_rod_predict(ivp_softbody_inst_t *sb, float h)
@@ -1261,179 +1253,363 @@ void ivp_soft_rod_update_velocity(ivp_softbody_inst_t *sb, float inv_h)
     }
 }
 
+/* Factor the symmetric positive definite `m` = L L^T in place. */
+static void soft_cholesky6(double m[36])
+{
+    for (int j = 0; j < 6; ++j) {
+        double d = m[7 * j];
+        for (int k = 0; k < j; ++k) d -= m[6 * j + k] * m[6 * j + k];
+        d = sqrt(d > 1.0e-30 ? d : 1.0e-30);
+        m[7 * j] = d;
+        for (int i = j + 1; i < 6; ++i) {
+            double v = m[6 * i + j];
+            for (int k = 0; k < j; ++k) v -= m[6 * i + k] * m[6 * j + k];
+            m[6 * i + j] = v / d;
+        }
+    }
+}
+
+static void soft_cholesky6_solve(const double m[36], double *x, int stride)
+{
+    for (int i = 0; i < 6; ++i) {
+        double v = x[i * stride];
+        for (int k = 0; k < i; ++k) v -= m[6 * i + k] * x[k * stride];
+        x[i * stride] = v / m[7 * i];
+    }
+    for (int i = 5; i >= 0; --i) {
+        double v = x[i * stride];
+        for (int k = i + 1; k < 6; ++k) v -= m[6 * k + i] * x[k * stride];
+        x[i * stride] = v / m[7 * i];
+    }
+}
+
+static inline double soft_dot3_d(const double a[3], const double b[3])
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/* [v]x */
+static inline void soft_skew(const double v[3], double m[9])
+{
+    m[0] = 0.0;   m[1] = -v[2]; m[2] = v[1];
+    m[3] = v[2];  m[4] = 0.0;   m[5] = -v[0];
+    m[6] = -v[1]; m[7] = v[0];  m[8] = 0.0;
+}
+
+/* out = a b^T */
+static inline void soft_mat3_mul_t(const double a[9], const double b[9], double out[9])
+{
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) out[3 * i + j] = soft_dot3_d(a + 3 * i, b + 3 * j);
+    }
+}
+
+/* Frames are light and follow their segment. One that is far off, as after a
+ * hard blow, turns to it first: the constraints hold for small angles. */
+static void soft_rod_align_frame(float q[4], const double t[3])
+{
+    float d3[3];
+    soft_quat_axis_z(q, d3);
+    const double d[3] = { (double)d3[0], (double)d3[1], (double)d3[2] };
+    const double cos_tilt = soft_dot3_d(t, d);
+    if (cos_tilt > 0.5) return;
+    double axis[3] = { d[1] * t[2] - d[2] * t[1], d[2] * t[0] - d[0] * t[2], d[0] * t[1] - d[1] * t[0] };
+    double len = sqrt(soft_dot3_d(axis, axis));
+    double angle = ivp_atan2d(len, cos_tilt);
+    if (len < 1.0e-6) {
+        /* Opposite ways: turn about any axis */
+        const int k = fabs(t[0]) < 0.7 ? 0 : 1;
+        for (int m = 0; m < 3; ++m) axis[m] = (m == k ? 1.0 : 0.0) - t[k] * t[m];
+        len = sqrt(soft_dot3_d(axis, axis));
+        angle = 3.14159265358979323846;
+    }
+    const float turn[3] = { (float)(angle * axis[0] / len), (float)(angle * axis[1] / len),
+                            (float)(angle * axis[2] / len) };
+    soft_quat_turn(q, turn);
+}
+
+/* The constraints hold for small angles: a longer step is cut and repeated. */
+#define SOFT_ROD_MAX_TURN  0.5
+#define SOFT_ROD_SMALL_TURN 0.1
+#define SOFT_ROD_MAX_STEPS 8
+
+static void soft_rod_turn_frame(ivp_softbody_inst_t *sb, uint32_t e, double share, const double by[3])
+{
+    const float turn[3] = { (float)(share * by[0]), (float)(share * by[1]), (float)(share * by[2]) };
+    if (turn[0] != 0.0f || turn[1] != 0.0f || turn[2] != 0.0f) soft_quat_turn(sb->rod_q + (size_t)e * 4u, turn);
+}
+
+/* Stretch-shear C = (x_b - x_a)/L0 - d3(q) of every segment and bend-twist
+ * C = 2 Im(conj(q0) q1 - rest) of every joint, which is the angle between the
+ * two frames. Passing corrections from joint to joint would take about as many
+ * sweeps as the fourth power of the segment count to hold up a beam, so solve
+ * (J W J^T + alpha) dl = -C for a whole chain of segments at once. Each segment
+ * is coupled with its neighbours only, and the matrix is block tridiagonal. */
+typedef struct soft_rod_step {
+    float    h;
+    uint32_t first;     /* first segment of the chain */
+    uint32_t bend;      /* first joint that can belong to it */
+    uint32_t chain;     /* number of this step, for the marks */
+    uint32_t end;       /* out: behind its last segment */
+    double   share;     /* out: how much of the step was taken */
+    double   turn;      /* out: the largest turn of the full step */
+} soft_rod_step_t;
+
+static void soft_rod_solve_chain(ivp_softbody_inst_t *sb, soft_rod_step_t *step)
+{
+    const ivp_soft_mesh_t *mesh = sb->mesh;
+    const float h = step->h;
+    const uint32_t first = step->first, chain = step->chain;
+    uint32_t next_bend = step->bend;
+
+    double E = (double)sb->material.youngs_modulus;
+    if (E < 1.0) E = 1.0;
+    double r = (double)sb->material.thickness;
+    if (r < 0.002) r = 0.002;
+    const double area_stiffness = E * 3.14159265358979323846 * r * r;
+    const double k_bend = (double)sb->material.bending_stiffness;
+    const double inv_h2 = 1.0 / ((double)h * (double)h);
+    const double beta = fmin(1.0, fmax(0.0, (double)sb->material.strain_rate_damping));
+
+    sb->rod_node_chain[mesh->edge_indices[(size_t)first * 2u]] = chain;
+
+    /* Eliminate from the first segment to the last one. */
+    ivp_soft_rod_joint_t before;
+    memset(&before, 0, sizeof(before));
+    uint32_t end = first;
+    for (uint32_t e = first; e < mesh->edge_count; ++e) {
+        const uint32_t a = mesh->edge_indices[(size_t)e * 2u + 0u];
+        const uint32_t b = mesh->edge_indices[(size_t)e * 2u + 1u];
+        /* A chain ends where the rod does, and where it meets itself. */
+        if (!sb->rod_edge_alive[e] || sb->rod_node_chain[b] == chain ||
+            (e > first && mesh->edge_indices[(size_t)e * 2u - 1u] != a)) break;
+        sb->rod_node_chain[b] = chain;
+        end = e + 1u;
+
+        ivp_soft_rod_joint_t *joint = &sb->rod_joints[e];
+        double *m = sb->rod_factor + (size_t)e * 36u;
+        double *x = sb->rod_rhs + (size_t)e * 6u;
+        memset(m, 0, 36u * sizeof(double));
+        for (int k = 0; k < 6; ++k) x[k] = 0.0;
+        float *q = sb->rod_q + (size_t)e * 4u;
+        const float *p = sb->rod_sub_q + (size_t)e * 4u;
+
+        const double wa = (double)sb->nodes.inv_mass[a], wb = (double)sb->nodes.inv_mass[b];
+        const double w_node = wa + wb;
+        joint->inv_len = 1.0 / (double)mesh->edge_rest_len[e];
+        joint->w_turn = 4.0 * (double)soft_rod_quat_weight(sb, e);
+
+        /* Stretch and shear */
+        const double x_ab[3] = { (double)(sb->nodes.pos_x[b] - sb->nodes.pos_x[a]),
+                                 (double)(sb->nodes.pos_y[b] - sb->nodes.pos_y[a]),
+                                 (double)(sb->nodes.pos_z[b] - sb->nodes.pos_z[a]) };
+        const double p_ab[3] = { (double)(sb->nodes.sub_prev_x[b] - sb->nodes.sub_prev_x[a]),
+                                 (double)(sb->nodes.sub_prev_y[b] - sb->nodes.sub_prev_y[a]),
+                                 (double)(sb->nodes.sub_prev_z[b] - sb->nodes.sub_prev_z[a]) };
+        const double len = sqrt(soft_dot3_d(x_ab, x_ab));
+        if (len > 1.0e-9 && joint->w_turn > 0.0) {
+            const double t[3] = { x_ab[0] / len, x_ab[1] / len, x_ab[2] / len };
+            soft_rod_align_frame(q, t);
+        }
+        float d3[3], p3[3];
+        soft_quat_axis_z(q, d3);
+        soft_quat_axis_z(p, p3);
+        double skew[9];
+        for (int k = 0; k < 3; ++k) joint->d3[k] = (double)d3[k];
+        soft_skew(joint->d3, skew);
+        const double alpha_ss = inv_h2 * joint->inv_len / area_stiffness;
+        const double w_axis = w_node * joint->inv_len * joint->inv_len;
+        for (int i = 0; i < 3; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                m[6 * (i + 3) + k + 3] = (1.0 + beta) *
+                    ((i == k ? w_axis : 0.0) + joint->w_turn * soft_dot3_d(skew + 3 * i, skew + 3 * k));
+            }
+            m[7 * (i + 3)] += alpha_ss;
+            x[i + 3] = joint->d3[i] - x_ab[i] * joint->inv_len -
+                       beta * ((x_ab[i] - p_ab[i]) * joint->inv_len - (joint->d3[i] - (double)p3[i])) -
+                       alpha_ss * (double)sb->rod_lambda_ss[(size_t)e * 3u + (size_t)i];
+        }
+
+        /* Bend and twist against the segment before */
+        memset(joint->bend, 0, sizeof(joint->bend));
+        joint->lambda_bt = NULL;
+        while (next_bend < mesh->rod_bend_count && mesh->rod_bends[next_bend].seg1 < e) next_bend++;
+        const ivp_soft_rod_bend_t *rb = next_bend < mesh->rod_bend_count ? &mesh->rod_bends[next_bend] : NULL;
+        const double w_before = rb ? 4.0 * (double)soft_rod_quat_weight(sb, rb->seg0) : 0.0;
+        if (k_bend > 0.0 && rb && rb->seg1 == e && sb->rod_edge_alive[rb->seg0]) {
+            const float *q0 = sb->rod_q + (size_t)rb->seg0 * 4u;
+            const float *p0 = sb->rod_sub_q + (size_t)rb->seg0 * 4u;
+            const float c0[4] = { -q0[0], -q0[1], -q0[2], q0[3] };
+            const float pc[4] = { -p0[0], -p0[1], -p0[2], p0[3] };
+            float omega[4], past[4];
+            soft_quat_mul(c0, q, omega);
+            soft_quat_mul(pc, p, past);
+            float same_rest = 0.0f, same_past = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                same_rest += omega[k] * rb->rest_darboux[k];
+                same_past += omega[k] * past[k];
+            }
+            /* q and -q are the same turn: take the shorter way */
+            const double sign = same_rest >= 0.0f ? 1.0 : -1.0;
+            const double psign = same_past >= 0.0f ? 1.0 : -1.0;
+
+            /* d C = (w I - [v]x) R0^T turn, for omega = (v, w) */
+            const double v[3] = { (double)omega[0], (double)omega[1], (double)omega[2] };
+            double vx[9], rows[9];
+            soft_skew(v, vx);
+            for (int k = 0; k < 9; ++k) vx[k] = (k % 4 == 0 ? (double)omega[3] : 0.0) - vx[k];
+            const double qx = (double)q0[0], qy = (double)q0[1], qz = (double)q0[2], qw = (double)q0[3];
+            const double r0[9] = {
+                1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qw * qz), 2.0 * (qx * qz + qw * qy),
+                2.0 * (qx * qy + qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qw * qx),
+                2.0 * (qx * qz - qw * qy), 2.0 * (qy * qz + qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy)
+            };
+            soft_mat3_mul_t(vx, r0, joint->bend);
+            soft_mat3_mul_t(joint->bend, joint->bend, rows);
+            const double alpha_bt = inv_h2 * (double)rb->mean_len / k_bend;
+            double cross[9];
+            soft_mat3_mul_t(joint->bend, skew, cross);
+            for (int i = 0; i < 3; ++i) {
+                for (int k = 0; k < 3; ++k) {
+                    m[6 * i + k] = (1.0 + beta) * (joint->w_turn + w_before) * rows[3 * i + k];
+                    const double c = (1.0 + beta) * joint->w_turn * cross[3 * i + k];
+                    m[6 * i + k + 3] = c;
+                    m[6 * (k + 3) + i] = c;
+                }
+                m[7 * i] += alpha_bt;
+                x[i] = -2.0 * ((double)omega[i] - sign * (double)rb->rest_darboux[i]) -
+                       2.0 * beta * ((double)omega[i] - psign * (double)past[i]) -
+                       alpha_bt * (double)sb->rod_lambda_bt[(size_t)next_bend * 3u + (size_t)i];
+            }
+            joint->lambda_bt = sb->rod_lambda_bt + (size_t)next_bend * 3u;
+        } else {
+            for (int i = 0; i < 3; ++i) m[7 * i] = 1.0;
+        }
+
+        if (e > first) {
+            /* Coupling u: rows of the segment before, columns of this one */
+            double u[36], y[36];
+            memset(u, 0, sizeof(u));
+            double bb[9], sb0[9], skew0[9];
+            soft_skew(before.d3, skew0);
+            soft_mat3_mul_t(before.bend, joint->bend, bb);
+            soft_mat3_mul_t(skew0, joint->bend, sb0);
+            const double shared = (1.0 + beta) * wa * before.inv_len * joint->inv_len;
+            for (int i = 0; i < 3; ++i) {
+                for (int k = 0; k < 3; ++k) {
+                    u[6 * i + k] = -(1.0 + beta) * before.w_turn * bb[3 * i + k];
+                    u[6 * (i + 3) + k] = -(1.0 + beta) * before.w_turn * sb0[3 * i + k];
+                }
+                u[7 * (i + 3)] = -shared;
+            }
+            memcpy(y, u, sizeof(u));
+            const double *m0 = m - 36, *x0 = x - 6;
+            for (int k = 0; k < 6; ++k) soft_cholesky6_solve(m0, y + k, 6);
+            for (int i = 0; i < 6; ++i) {
+                for (int k = 0; k < 6; ++k) {
+                    double v = 0.0;
+                    for (int n = 0; n < 6; ++n) v += u[6 * n + i] * y[6 * n + k];
+                    m[6 * i + k] -= v;
+                }
+                for (int n = 0; n < 6; ++n) x[i] -= u[6 * n + i] * x0[n];
+            }
+            memcpy(sb->rod_coupling + (size_t)e * 36u, y, sizeof(y));
+        }
+        soft_cholesky6(m);
+        soft_cholesky6_solve(m, x, 1);
+        before = *joint;
+    }
+    step->end = end;
+    step->turn = 0.0;
+    step->share = 1.0;
+    if (end == first) return; /* both ends are one node */
+
+    /* And back, which gives the multipliers */
+    for (uint32_t e = end - 1u; e > first; --e) {
+        const double *y = sb->rod_coupling + (size_t)e * 36u;
+        const double *x1 = sb->rod_rhs + (size_t)e * 6u;
+        double *x0 = sb->rod_rhs + (size_t)(e - 1u) * 6u;
+        for (int i = 0; i < 6; ++i) {
+            for (int k = 0; k < 6; ++k) x0[i] -= y[6 * i + k] * x1[k];
+        }
+    }
+
+    /* turn = w J^T l: [d3]x^T s from the stretch and shear, and the two joints */
+    for (uint32_t e = first; e < end; ++e) {
+        ivp_soft_rod_joint_t *joint = &sb->rod_joints[e];
+        const double *x = sb->rod_rhs + (size_t)e * 6u;
+        const double *s = x + 3, *d = joint->d3;
+        const double *next = e + 1u < end ? sb->rod_rhs + (size_t)(e + 1u) * 6u : NULL;
+        double turn[3] = { s[1] * d[2] - s[2] * d[1], s[2] * d[0] - s[0] * d[2], s[0] * d[1] - s[1] * d[0] };
+        for (int k = 0; k < 3; ++k) {
+            for (int i = 0; i < 3; ++i) {
+                turn[k] += joint->bend[3 * i + k] * x[i];
+                if (next) turn[k] -= sb->rod_joints[e + 1u].bend[3 * i + k] * next[i];
+            }
+            joint->turn[k] = joint->w_turn * turn[k];
+        }
+        step->turn = fmax(step->turn, sqrt(soft_dot3_d(joint->turn, joint->turn)));
+    }
+    if (!(step->turn <= SOFT_ROD_MAX_TURN)) step->share = SOFT_ROD_MAX_TURN / step->turn;
+    const double share = step->share;
+
+    for (uint32_t e = first; e < end; ++e) {
+        const ivp_soft_rod_joint_t *joint = &sb->rod_joints[e];
+        const double *x = sb->rod_rhs + (size_t)e * 6u;
+        const double *s = x + 3;
+        const uint32_t ab[2] = { mesh->edge_indices[(size_t)e * 2u], mesh->edge_indices[(size_t)e * 2u + 1u] };
+        for (int n = 0; n < 2; ++n) {
+            const double w = (n ? share : -share) * (double)sb->nodes.inv_mass[ab[n]] * joint->inv_len;
+            if (w == 0.0) continue;
+            sb->nodes.pos_x[ab[n]] = ivp_soft_canon_real(sb->nodes.pos_x[ab[n]] + (ivp_real_t)(w * s[0]));
+            sb->nodes.pos_y[ab[n]] = ivp_soft_canon_real(sb->nodes.pos_y[ab[n]] + (ivp_real_t)(w * s[1]));
+            sb->nodes.pos_z[ab[n]] = ivp_soft_canon_real(sb->nodes.pos_z[ab[n]] + (ivp_real_t)(w * s[2]));
+        }
+        soft_rod_turn_frame(sb, e, share, joint->turn);
+        float *lam = sb->rod_lambda_ss + (size_t)e * 3u;
+        for (int k = 0; k < 3; ++k) lam[k] = ivp_soft_canon_f32(lam[k] + (float)(share * s[k]));
+        if (joint->lambda_bt) {
+            for (int k = 0; k < 3; ++k) {
+                joint->lambda_bt[k] = ivp_soft_canon_f32(joint->lambda_bt[k] + (float)(share * x[k]));
+            }
+        }
+    }
+    /* The joint with the chain before turns its last segment too. */
+    if (sb->rod_joints[first].lambda_bt) {
+        const ivp_soft_rod_joint_t *joint = &sb->rod_joints[first];
+        const double *x = sb->rod_rhs + (size_t)first * 6u;
+        const double w = 4.0 * (double)soft_rod_quat_weight(sb, first - 1u);
+        double turn[3] = { 0.0, 0.0, 0.0 };
+        for (int k = 0; k < 3; ++k) {
+            for (int i = 0; i < 3; ++i) turn[k] -= w * joint->bend[3 * i + k] * x[i];
+        }
+        soft_rod_turn_frame(sb, first - 1u, share, turn);
+    }
+}
+
 static void soft_solve_cosserat_rod(ivp_softbody_inst_t *sb, float h)
 {
     const ivp_soft_mesh_t *mesh = sb->mesh;
     if (mesh->edge_count == 0u) return;
-
-    float E = (float)sb->material.youngs_modulus;
-    if (E < 1.0f) E = 1.0f;
-    float r = (float)sb->material.thickness;
-    if (r < 0.002f) r = 0.002f;
-    const float cross_area = 3.14159265f * r * r;
-    const float inv_h2 = 1.0f / (h * h);
-    float damp_beta = (float)sb->material.strain_rate_damping;
-    if (damp_beta < 0.0f) damp_beta = 0.0f;
-    if (damp_beta > 1.0f) damp_beta = 1.0f;
-
     memset(sb->rod_lambda_ss, 0, (size_t)mesh->edge_count * 3u * sizeof(float));
     if (mesh->rod_bend_count > 0u) {
         memset(sb->rod_lambda_bt, 0, (size_t)mesh->rod_bend_count * 3u * sizeof(float));
     }
+    memset(sb->rod_node_chain, 0, (size_t)sb->nodes.count * sizeof(uint32_t));
 
-    /* 1. Stretch-shear constraint: C = (x_b - x_a)/L0 - d3(q), as a length
-     *    along the edge t and a tilt of d3 against it. Turning the segment
-     *    cannot take up a stretch, so its large weight belongs to the tilt
-     *    only: in the length it would leave the rod nearly free to stretch. */
-    const ivp_soft_color_table_t *ect = &mesh->edge_colors;
-    for (uint32_t c = 0u; c < ect->color_count; ++c) {
-        for (uint32_t i = ect->offsets[c]; i < ect->offsets[c + 1u]; ++i) {
-            const uint32_t e = ect->order[i];
-            if (!sb->rod_edge_alive[e]) continue;
-            const uint32_t a = mesh->edge_indices[(size_t)e * 2u + 0u];
-            const uint32_t b = mesh->edge_indices[(size_t)e * 2u + 1u];
-            const float wa = sb->nodes.inv_mass[a];
-            const float wb = sb->nodes.inv_mass[b];
-            if (wa + wb <= 0.0f) continue;
-            const float L0 = mesh->edge_rest_len[e];
-            const float inv_L0 = 1.0f / L0;
-            const float w_node = (wa + wb) * inv_L0 * inv_L0;
-            const float w_turn = 4.0f * soft_rod_quat_weight(sb, e);
-
-            float *q = sb->rod_q + (size_t)e * 4u;
-            float d3[3], p3[3];
-            soft_quat_axis_z(q, d3);
-            soft_quat_axis_z(sb->rod_sub_q + (size_t)e * 4u, p3);
-
-            float t[3] = { (float)(sb->nodes.pos_x[b] - sb->nodes.pos_x[a]),
-                           (float)(sb->nodes.pos_y[b] - sb->nodes.pos_y[a]),
-                           (float)(sb->nodes.pos_z[b] - sb->nodes.pos_z[a]) };
-            float tp[3] = { (float)(sb->nodes.sub_prev_x[b] - sb->nodes.sub_prev_x[a]),
-                            (float)(sb->nodes.sub_prev_y[b] - sb->nodes.sub_prev_y[a]),
-                            (float)(sb->nodes.sub_prev_z[b] - sb->nodes.sub_prev_z[a]) };
-            const float len = soft_vec3_normalize(t, d3);
-            const float len_prev = soft_vec3_normalize(tp, p3);
-
-            /* From t towards d3, as long as the angle between them */
-            const float cos_tilt = t[0] * d3[0] + t[1] * d3[1] + t[2] * d3[2];
-            float side[3] = { d3[0] - cos_tilt * t[0], d3[1] - cos_tilt * t[1], d3[2] - cos_tilt * t[2] };
-            const float sin_tilt = sqrtf(side[0] * side[0] + side[1] * side[1] + side[2] * side[2]);
-            float tilt_scale = 1.0f;
-            if (sin_tilt > 1.0e-4f) {
-                tilt_scale = (float)ivp_atan2d((double)sin_tilt, (double)cos_tilt) / sin_tilt;
-            } else if (cos_tilt < 0.0f) {
-                /* Opposite ways: turn about any axis */
-                const int k = fabsf(t[0]) < 0.7f ? 0 : 1;
-                const float along = t[k];
-                for (int m = 0; m < 3; ++m) side[m] = (m == k ? 1.0f : 0.0f) - along * t[m];
-                tilt_scale = 3.14159265f;
-            }
-
-            const float alpha_tilde = inv_h2 / (E * cross_area * L0);
-            const float denom_len = (1.0f + damp_beta) * w_node + alpha_tilde;
-            const float denom_tilt = (1.0f + damp_beta) * (w_node + w_turn) + alpha_tilde;
-            float *lam = sb->rod_lambda_ss + (size_t)e * 3u;
-            const float lam_len = lam[0] * t[0] + lam[1] * t[1] + lam[2] * t[2];
-            const float dl_len = (1.0f - len * inv_L0 - alpha_tilde * lam_len -
-                                  damp_beta * (len - len_prev) * inv_L0) / denom_len;
-
-            float rate[3], rate_len = 0.0f, dl_side[3];
-            for (int k = 0; k < 3; ++k) {
-                rate[k] = (t[k] - tp[k]) - (d3[k] - p3[k]);
-                rate_len += rate[k] * t[k];
-            }
-            for (int k = 0; k < 3; ++k) {
-                dl_side[k] = (tilt_scale * side[k] - alpha_tilde * (lam[k] - lam_len * t[k]) -
-                              damp_beta * (rate[k] - rate_len * t[k])) / denom_tilt;
-            }
-            const float dl[3] = { dl_len * t[0] + dl_side[0], dl_len * t[1] + dl_side[1],
-                                  dl_len * t[2] + dl_side[2] };
-            for (int k = 0; k < 3; ++k) lam[k] = ivp_soft_canon_f32(lam[k] + dl[k]);
-
-            if (wa > 0.0f) {
-                sb->nodes.pos_x[a] = ivp_soft_canon_real(sb->nodes.pos_x[a] - (ivp_real_t)(wa * inv_L0 * dl[0]));
-                sb->nodes.pos_y[a] = ivp_soft_canon_real(sb->nodes.pos_y[a] - (ivp_real_t)(wa * inv_L0 * dl[1]));
-                sb->nodes.pos_z[a] = ivp_soft_canon_real(sb->nodes.pos_z[a] - (ivp_real_t)(wa * inv_L0 * dl[2]));
-            }
-            if (wb > 0.0f) {
-                sb->nodes.pos_x[b] = ivp_soft_canon_real(sb->nodes.pos_x[b] + (ivp_real_t)(wb * inv_L0 * dl[0]));
-                sb->nodes.pos_y[b] = ivp_soft_canon_real(sb->nodes.pos_y[b] + (ivp_real_t)(wb * inv_L0 * dl[1]));
-                sb->nodes.pos_z[b] = ivp_soft_canon_real(sb->nodes.pos_z[b] + (ivp_real_t)(wb * inv_L0 * dl[2]));
-            }
-            /* Turn d3 towards t */
-            const float turn[3] = { -w_turn * (t[1] * dl_side[2] - t[2] * dl_side[1]),
-                                    -w_turn * (t[2] * dl_side[0] - t[0] * dl_side[2]),
-                                    -w_turn * (t[0] * dl_side[1] - t[1] * dl_side[0]) };
-            soft_quat_turn(q, turn);
+    soft_rod_step_t step = { h, 0u, 0u, 0u, 0u, 1.0, 0.0 };
+    while (step.first < mesh->edge_count) {
+        if (!sb->rod_edge_alive[step.first]) {
+            step.first++;
+            continue;
         }
-    }
-
-    /* 2. Darboux bend-twist constraint between adjacent segments */
-    const float k_bend = (float)sb->material.bending_stiffness;
-    if (k_bend > 0.0f && mesh->rod_bend_count > 0u) {
-        const ivp_soft_color_table_t *bct = &mesh->rod_bend_colors;
-        for (uint32_t c = 0u; c < bct->color_count; ++c) {
-            for (uint32_t i = bct->offsets[c]; i < bct->offsets[c + 1u]; ++i) {
-                const uint32_t bi = bct->order[i];
-                const ivp_soft_rod_bend_t *rb = &mesh->rod_bends[bi];
-                if (!sb->rod_edge_alive[rb->seg0] || !sb->rod_edge_alive[rb->seg1]) continue;
-
-                const float wq0 = soft_rod_quat_weight(sb, rb->seg0);
-                const float wq1 = soft_rod_quat_weight(sb, rb->seg1);
-                if (wq0 + wq1 <= 0.0f) continue;
-
-                float *q0 = sb->rod_q + (size_t)rb->seg0 * 4u;
-                float *q1 = sb->rod_q + (size_t)rb->seg1 * 4u;
-                const float c0[4] = { -q0[0], -q0[1], -q0[2], q0[3] };
-                float omega[4];
-                soft_quat_mul(c0, q1, omega);
-
-                /* Shortest-arc sign alignment with rest Darboux quaternion */
-                const float dot_o = omega[0] * rb->rest_darboux[0] +
-                                    omega[1] * rb->rest_darboux[1] +
-                                    omega[2] * rb->rest_darboux[2] +
-                                    omega[3] * rb->rest_darboux[3];
-                const float sign = dot_o >= 0.0f ? 1.0f : -1.0f;
-                const float ex = omega[0] - sign * rb->rest_darboux[0];
-                const float ey = omega[1] - sign * rb->rest_darboux[1];
-                const float ez = omega[2] - sign * rb->rest_darboux[2];
-
-                /* Its change over the substep, for the damping */
-                const float *p0 = sb->rod_sub_q + (size_t)rb->seg0 * 4u;
-                const float pc[4] = { -p0[0], -p0[1], -p0[2], p0[3] };
-                float before[4];
-                soft_quat_mul(pc, sb->rod_sub_q + (size_t)rb->seg1 * 4u, before);
-                const float same = before[0] * omega[0] + before[1] * omega[1] +
-                                   before[2] * omega[2] + before[3] * omega[3];
-                const float psign = same >= 0.0f ? 1.0f : -1.0f;
-
-                const float alpha_tilde = inv_h2 * rb->mean_len / k_bend;
-                const float denom = (1.0f + damp_beta) * (wq0 + wq1) + alpha_tilde;
-                if (denom <= 1.0e-18f) continue;
-
-                float *lam = sb->rod_lambda_bt + (size_t)bi * 3u;
-                const float dl[4] = {
-                    (-ex - alpha_tilde * lam[0] - damp_beta * (omega[0] - psign * before[0])) / denom,
-                    (-ey - alpha_tilde * lam[1] - damp_beta * (omega[1] - psign * before[1])) / denom,
-                    (-ez - alpha_tilde * lam[2] - damp_beta * (omega[2] - psign * before[2])) / denom,
-                    0.0f
-                };
-                lam[0] = ivp_soft_canon_f32(lam[0] + dl[0]);
-                lam[1] = ivp_soft_canon_f32(lam[1] + dl[1]);
-                lam[2] = ivp_soft_canon_f32(lam[2] + dl[2]);
-
-                /* dq0 = -wq0 * (q1 * dl), dq1 = +wq1 * (q0 * dl) */
-                float dq0[4], dq1[4];
-                soft_quat_mul(q1, dl, dq0);
-                soft_quat_mul(q0, dl, dq1);
-                for (int k = 0; k < 4; ++k) {
-                    q0[k] -= wq0 * dq0[k];
-                    q1[k] += wq1 * dq1[k];
-                }
-                soft_quat_normalize(q0);
-                soft_quat_normalize(q1);
-            }
+        while (step.bend < mesh->rod_bend_count && mesh->rod_bends[step.bend].seg1 < step.first) step.bend++;
+        for (int i = 0; i < SOFT_ROD_MAX_STEPS; ++i) {
+            step.chain++;
+            soft_rod_solve_chain(sb, &step);
+            if (step.turn <= SOFT_ROD_SMALL_TURN) break;
         }
+        step.first = step.end > step.first ? step.end : step.first + 1u;
     }
 }
 
