@@ -1,5 +1,6 @@
 /* ivp_controller_raycast.c -- private world ray caster for controllers */
 #include "ivp_controller_raycast.h"
+#include "controllers/ivp_controller_ref.h"
 
 #include <ivp/collision/ivp_ray_solver.h>
 #include <ivp/dynamics/ivp_environment.h>
@@ -108,12 +109,14 @@ bool ivp_controller_world_raycast(ivp_environment_t *env,
     for (int i = 0; i < n; i++) {
         ivp_object_t *o = ivp_environment_get_object(env, i);
         if (!o || o == exclude) continue;
-        const ivp_transform_r_t *m = &o->physical_core->m_world_f_core_last_psi;
+        const ivp_transform_r_t *m_core = &o->physical_core->m_world_f_core_last_psi;
+        ivp_transform_r_t tmp;
+        const ivp_transform_r_t *m = ivp_ctl_last_psi_m_world_f_object(o, &tmp);
 
         /* bounding sphere reject */
         ivp_real_t r = o->physical_core->upper_limit_radius;
         ivp_vec3r_t to_c;
-        ivp_vec3r_sub(&to_c, &m->pos, start_ws);
+        ivp_vec3r_sub(&to_c, &m_core->pos, start_ws);
         ivp_real_t along = ivp_vec3r_dot(&to_c, dir_ws);
         ivp_real_t q = ivp_vec3r_quad_length(&to_c) - along * along;
         if (r > IVP_REAL(0.0) && q > r * r) continue;

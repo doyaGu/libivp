@@ -74,6 +74,23 @@ static inline void ivp_ctl_m_world_f_object_AT(const ivp_object_t *obj, ivp_tran
     ivp_object_get_m_world_f_object_AT(obj, m);
 }
 
+/* The object frame at the last PSI. The one of the core, except where the mass centre
+ * is not the origin of the object or several objects share the core. */
+static inline const ivp_transform_r_t *ivp_ctl_last_psi_m_world_f_object(const ivp_object_t *obj,
+                                                                         ivp_transform_r_t *tmp)
+{
+    const ivp_transform_r_t *m_world_f_core = &obj->physical_core->m_world_f_core_last_psi;
+    if (obj->shift_core_f_object_is_zero && !obj->q_core_f_object) return m_world_f_core;
+    *tmp = *m_world_f_core;
+    if (obj->q_core_f_object) {
+        ivp_mat3r_t m_core_f_object;
+        ivp_quat_to_mat3(obj->q_core_f_object, &m_core_f_object);
+        ivp_mat3r_mult(&tmp->rot, &m_world_f_core->rot, &m_core_f_object);
+    }
+    ivp_transform_point(&tmp->pos, m_world_f_core, &obj->shift_core_f_object);
+    return tmp;
+}
+
 /* Anchor object: a NULL (world) anchor belongs to the environment's static
  * object in the reference.  May return NULL when no environment is known. */
 static inline ivp_object_t *ivp_ctl_anchor_object(ivp_object_t *obj, const ivp_environment_t *env)

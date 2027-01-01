@@ -14,6 +14,7 @@
 #include <ivp/math/ivp_transform.h>
 #include <ivp/math/ivp_mat3.h>
 
+#include "controllers/ivp_controller_ref.h"
 #include "dynamics/ivp_environment_events.h"
 
 #include <string.h>
@@ -182,7 +183,11 @@ void ivp_constraint_local_rebind_anchors(ivp_constraint_local_state_t *state,
     ivp_cmatrix_t afs = state->core.m_Afs_f_Acs;
     rebuild_core(state);
     /* keep the attached orientation of the previous binding */
-    double v[3] = { (double)anchor_b_os->k[0], (double)anchor_b_os->k[1], (double)anchor_b_os->k[2] };
+    ivp_transform_r_t m_core_f_object;
+    ivp_ctl_calc_m_core_f_object(state->obj_b, &m_core_f_object);
+    ivp_vec3r_t anchor_b_cs;
+    ivp_transform_point(&anchor_b_cs, &m_core_f_object, anchor_b_os);
+    double v[3] = { (double)anchor_b_cs.k[0], (double)anchor_b_cs.k[1], (double)anchor_b_cs.k[2] };
     for (int i = 0; i < 3; i++) {
         state->core.m_Afs_f_Acs.rows[i][0] = afs.rows[i][0];
         state->core.m_Afs_f_Acs.rows[i][1] = afs.rows[i][1];

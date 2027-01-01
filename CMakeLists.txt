@@ -988,6 +988,7 @@ if (IVP_BUILD_TESTS)
     # P1 controller tests (stabilizer, suspension, constraint API)
     ivp_add_test(test_p1_controllers tests/test_p1_controllers.c)
     ivp_add_test(test_controller_parity tests/test_controller_parity.c)
+    target_include_directories(test_controller_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
     # Real-wheel car system + car constraint solver
     ivp_add_test(test_car_system tests/test_car_system.c)

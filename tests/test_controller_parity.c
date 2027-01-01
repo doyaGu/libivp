@@ -25,6 +25,7 @@
 #include <ivp/controllers/ivp_controller_world_friction.h>
 #include <ivp/controllers/ivp_constraint.h>
 #include <ivp/controllers/ivp_constraint_fixed_keyed.h>
+#include <ivp/controllers/ivp_constraint_local.h>
 #include <ivp/controllers/ivp_controller_buoyancy.h>
 #include <ivp/utility/ivp_multidimensional_interp.h>
 #include <ivp/controllers/ivp_controller_phantom.h>
@@ -37,6 +38,8 @@
 #include <ivp/math/ivp_quat.h>
 #include <ivp/math/ivp_transform.h>
 #include <ivp/math/ivp_fast_math.h>
+
+#include "controllers/ivp_controller_raycast.h"
 
 #include <math.h>
 #include <string.h>
@@ -773,6 +776,68 @@ IVP_TEST(phantom_object_distance_is_exact_convex) {
     free_box(&box);
 }
 
+/* A box whose mass centre is not its origin: nothing seen from outside may change. */
+static ivp_object_t *shifted_box(ivp_environment_t *env, box_obj_t *b, ivp_real_t shift, ivp_real_t x)
+{
+    memset(b, 0, sizeof(*b));
+    b->surface = ivp_build_box_surface(NULL, 0.5f, 0.5f, 0.5f);
+    ivp_surman_polygon_init(&b->surman, b->surface);
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_POLYGON;
+    t.mass = IVP_REAL(1.0);
+    t.start_in_simulation = true;
+    t.use_mass_center_override = true;
+    ivp_vec3r_set(&t.mass_center_override, shift, IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_vec3r_set(&t.position, x, IVP_REAL(0.0), IVP_REAL(0.0));
+    b->obj = ivp_environment_create_object(env, &t, &b->surman.base);
+    return b->obj;
+}
+
+static ivp_real_t origin_x(const ivp_object_t *o)
+{
+    ivp_transform_r_t m;
+    ivp_object_get_m_world_f_object_AT(o, &m);
+    return m.pos.k[0];
+}
+
+IVP_TEST(rebound_anchors_ignore_the_mass_center) {
+    for (int k = 0; k < 2; k++) {
+        ivp_environment_t *env = make_env(false);
+        box_obj_t ba, bb;
+        ivp_object_t *a = shifted_box(env, &ba, IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_object_t *b = shifted_box(env, &bb, IVP_REAL(0.3) * (ivp_real_t)k, IVP_REAL(3.0));
+        const ivp_vec3r_t pa = ivp_vec3r(IVP_REAL(1.5), IVP_REAL(0.0), IVP_REAL(0.0));
+        const ivp_vec3r_t pb = ivp_vec3r(IVP_REAL(-1.5), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_constraint_local_state_t c;
+        ivp_constraint_local_init(&c, a, &pa, b, &pb);
+        ivp_environment_add_controller(env, 0, ivp_controller_constraint_local, &c);
+        ivp_constraint_local_rebind_anchors(&c, &pa, &pb);
+        step(env, 120);
+        IVP_ASSERT_NEAR(origin_x(b) - origin_x(a), 3.0, 1e-3);
+        ivp_environment_destroy(env);
+        free_box(&ba);
+        free_box(&bb);
+    }
+}
+
+IVP_TEST(vehicle_rays_ignore_the_mass_center) {
+    ivp_environment_t *env = make_env(false);
+    box_obj_t box;
+    ivp_object_t *obj = shifted_box(env, &box, IVP_REAL(0.4), IVP_REAL(3.0));
+    const ivp_vec3r_t start = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.1), IVP_REAL(0.2));
+    const ivp_vec3r_t dir = ivp_vec3r(IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_real_t dist = IVP_REAL(0.0);
+    ivp_vec3r_t n;
+    ivp_object_t *hit = NULL;
+    IVP_ASSERT_TRUE(ivp_controller_world_raycast(env, NULL, &start, &dir, IVP_REAL(2.6), &dist, &n, &hit));
+    IVP_ASSERT_NEAR(dist, 2.5, 1e-5);
+    IVP_ASSERT_NEAR(n.k[0], -1.0, 1e-5);
+    IVP_ASSERT_TRUE(hit == obj);
+    ivp_environment_destroy(env);
+    free_box(&box);
+}
+
 /* ── Raycast car (ivp_controller_raycast_car.cxx) ─────────────────────── */
 
 IVP_TEST(raycast_car_rests_on_real_ground) {
@@ -1051,6 +1116,8 @@ int main(void) {
     IVP_REGISTER(multidimensional_interpolator_matches_reference);
     IVP_REGISTER(phantom_enter_exit_hysteresis);
     IVP_REGISTER(phantom_object_distance_is_exact_convex);
+    IVP_REGISTER(rebound_anchors_ignore_the_mass_center);
+    IVP_REGISTER(vehicle_rays_ignore_the_mass_center);
     IVP_REGISTER(raycast_car_rests_on_real_ground);
     IVP_REGISTER(airboat_registration_failure_is_atomic);
     IVP_REGISTER(airboat_drag_uses_half_rho);
