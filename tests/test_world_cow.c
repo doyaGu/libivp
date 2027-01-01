@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 199309L /* clock_gettime under -std=c17 */
 #endif
 #include "ivp_test.h"
+#include "dynamics/ivp_world_shape_internal.h"
 
 #include <ivp/builder/ivp_build_ledge.h>
 #include <ivp/builder/ivp_build_ledge_soup.h>
@@ -2448,6 +2449,63 @@ IVP_TEST(psi_count_follows_steps_of_any_length)
     }
 }
 
+/* ── Shapes live as long as something uses them ─────────────────────────── */
+
+static unsigned shape_refs(const ivp_shape_t *shape)
+{
+    return (unsigned)atomic_load(&((ivp_shape_t *)(uintptr_t)shape)->refcount);
+}
+
+IVP_TEST(unused_shapes_are_released)
+{
+    enum { SHAPES = 400 };
+    ivp_world_t *w = ivp_world_create(NULL, NULL);
+    ivp_shape_t *shapes[SHAPES];
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    ivp_shape_t *kept = ivp_shape_create_ball(IVP_REAL(0.5), NULL);
+    bd.shape = kept;
+    (void)ivp_world_create_body(w, &bd, NULL);
+
+    /* a snapshot keeps the shape of a body that is gone from the world */
+    ivp_shape_t *snapped = ivp_shape_create_ball(IVP_REAL(0.4), NULL);
+    bd.shape = snapped;
+    bd.position = ivp_vec3r(IVP_REAL(5.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    const ivp_body_h_t gone = ivp_world_create_body(w, &bd, NULL);
+    ivp_world_snapshot_t *snap = ivp_world_capture(w, NULL);
+    IVP_ASSERT_NOT_NULL(snap);
+    IVP_ASSERT_EQ(ivp_world_destroy_body(w, gone), IVP_OK);
+
+    unsigned held = 0u;
+    for (int i = 0; i < SHAPES; ++i) {
+        shapes[i] = ivp_shape_create_ball((ivp_real_t)(0.1 + 1e-4 * i), NULL);
+        bd.shape = shapes[i];
+        bd.position = ivp_vec3r(IVP_REAL(9.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        const ivp_body_h_t h = ivp_world_create_body(w, &bd, NULL);
+        IVP_ASSERT_TRUE(ivp_body_h_is_valid(h));
+        IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        IVP_ASSERT_EQ(ivp_world_destroy_body(w, h), IVP_OK);
+    }
+    for (int i = 0; i < SHAPES; ++i) held += shape_refs(shapes[i]) - 1u;
+    IVP_ASSERT_TRUE(held <= 32u);
+    IVP_ASSERT_EQ(shape_refs(kept), 3u);      /* this test, the world, the snapshot */
+    IVP_ASSERT_EQ(shape_refs(snapped), 2u);   /* this test and the snapshot */
+
+    IVP_ASSERT_EQ(ivp_world_restore(w, snap), IVP_OK);
+    IVP_ASSERT_EQ(ivp_world_body_count(w), (size_t)2);
+    for (int i = 0; i < 10; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+    ivp_world_snapshot_release(snap);
+    ivp_world_destroy(w);
+    IVP_ASSERT_EQ(shape_refs(kept), 1u);
+    IVP_ASSERT_EQ(shape_refs(snapped), 1u);
+    for (int i = 0; i < SHAPES; ++i) {
+        IVP_ASSERT_EQ(shape_refs(shapes[i]), 1u);
+        ivp_shape_release(shapes[i]);
+    }
+    ivp_shape_release(kept);
+    ivp_shape_release(snapped);
+}
+
 /* The largest raster of the broadphase takes whatever does not fit the others. */
 IVP_TEST(huge_bodies_stay_inside_the_broadphase_tables)
 {
@@ -2577,6 +2635,7 @@ int main(void)
     IVP_REGISTER(event_ring_growth_failure_is_not_an_allocation_failure);
     IVP_REGISTER(joints_follow_unmovable_and_deleted_bodies);
     IVP_REGISTER(psi_count_follows_steps_of_any_length);
+    IVP_REGISTER(unused_shapes_are_released);
     IVP_REGISTER(huge_bodies_stay_inside_the_broadphase_tables);
 #ifndef IVP_ENABLE_ASSERTS
     IVP_REGISTER(step_reports_a_full_arena);

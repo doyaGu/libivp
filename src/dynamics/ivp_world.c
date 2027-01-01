@@ -38,6 +38,7 @@
 #include <math.h>
 #include <stdalign.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define WORLD_EVENT_RING_CAP 256u
@@ -243,6 +244,7 @@ struct ivp_world {
     ivp_world_snapshot_t      *prepared;
     ivp_shape_t              **retained_shapes;
     size_t                     retained_count;
+    bool                       stepping;
     size_t                     retained_cap;
 #if IVP_ENABLE_TERRAIN
     const world_tile_build_t *tile_build;
@@ -267,13 +269,58 @@ static inline world_state_t *world_state_of(const ivp_world_t *world)
 
 /* ── Shape pinning on host world shell ──────────────────────────────────── */
 
+/* Whether nothing in the engine can still refer to what a deleted body used. */
+static bool world_is_idle(const ivp_world_t *world)
+{
+    const world_state_t *ws = world_state_of(world);
+    return !world->stepping && ws->env && ws->env->pl && !ws->env->pl->object_being_deleted &&
+           !ws->env->pl->deferred_deletion_draining && ws->env->pl->deferred_deletion_depth == 0;
+}
+
+static int world_compare_pointers(const void *a, const void *b)
+{
+    const uintptr_t pa = (uintptr_t)*(void *const *)a, pb = (uintptr_t)*(void *const *)b;
+    return (pa > pb) - (pa < pb);
+}
+
+/* Release the shapes that no body uses any more. Called when the list is full, so
+ * that it costs little per body; snapshots hold the shapes of their own bodies. */
+static void world_release_unused_shapes(ivp_world_t *world)
+{
+    const world_state_t *ws = world_state_of(world);
+    if (!world_is_idle(world)) return;
+    const ivp_allocator_t *host = ivp_default_allocator();
+    const size_t used_cap = (size_t)ws->body_count + 1u;
+    void **used = (void **)ivp_alloc(host, used_cap * sizeof(*used));
+    if (!used) return;
+    size_t n = 0u;
+    for (uint32_t i = 0u; i < ws->body_cap; ++i) {
+        if (ws->bodies[i].alive && ws->bodies[i].shape) used[n++] = ws->bodies[i].shape;
+    }
+    qsort(used, n, sizeof(*used), world_compare_pointers);
+    size_t kept = 0u;
+    for (size_t i = 0u; i < world->retained_count; ++i) {
+        ivp_shape_t *sh = world->retained_shapes[i];
+        if (bsearch(&sh, used, n, sizeof(*used), world_compare_pointers)) {
+            world->retained_shapes[kept++] = sh;
+        } else {
+            ivp_shape_release(sh);
+        }
+    }
+    world->retained_count = kept;
+    ivp_free(host, used, used_cap * sizeof(*used));
+}
+
 static bool world_pin_shape(ivp_world_t *world, ivp_shape_t *shape)
 {
     if (!shape) return true;
     for (size_t i = 0; i < world->retained_count; ++i) {
         if (world->retained_shapes[i] == shape) return true;
     }
-    if (world->retained_count == world->retained_cap) {
+    const bool full = world->retained_count == world->retained_cap;
+    if (full) world_release_unused_shapes(world);
+    /* unless that freed half of the list, it would soon be full again */
+    if (full && world->retained_count >= world->retained_cap - world->retained_cap / 2u) {
         size_t new_cap = world->retained_cap ? world->retained_cap * 2u : 16u;
         const ivp_allocator_t *host = ivp_default_allocator();
         ivp_shape_t **arr = (ivp_shape_t **)ivp_realloc(
@@ -1127,7 +1174,9 @@ ivp_result_t ivp_world_step_psi(ivp_world_t *world)
     const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
+    world->stepping = true;
     ivp_environment_simulate_one_psi(ws->env);
+    world->stepping = false;
     ws->psi_count++;
     ivp_world_arena_tls_leave(scope);
     return world_step_result(world, failures_before);
@@ -1145,7 +1194,9 @@ ivp_result_t ivp_world_step_dtime(ivp_world_t *world, ivp_real_t elapsed_time)
     /* count the PSIs that ran: a PSI moves the time of the next one */
     const ivp_time_t before = ivp_environment_get_next_psi_time(ws->env);
     const ivp_real_t dpsi = ivp_environment_get_delta_psi_time(ws->env);
+    world->stepping = true;
     ivp_environment_simulate_dtime(ws->env, elapsed_time);
+    world->stepping = false;
     const ivp_time_t after = ivp_environment_get_next_psi_time(ws->env);
     if (dpsi > IVP_REAL(0.0) && after > before) {
         ws->psi_count += (uint64_t)floor((after - before) / (double)dpsi + 0.5);
@@ -2908,13 +2959,34 @@ static size_t world_count_no_reloc_spans(const ivp_world_t *world, const world_s
 #endif
 
 #if IVP_ENABLE_SOFTBODY
+/* The same for the meshes of soft bodies, of which there are few. */
+static void world_release_unused_soft_meshes(ivp_world_t *world)
+{
+    const world_state_t *ws = world_state_of(world);
+    if (!world_is_idle(world)) return;
+    size_t kept = 0u;
+    for (size_t i = 0u; i < world->retained_soft_mesh_count; ++i) {
+        ivp_soft_mesh_t *mesh = world->retained_soft_meshes[i];
+        bool used = false;
+        for (uint32_t k = 0u; k < ws->soft_cap && !used; ++k) {
+            used = ws->softs[k].alive && ws->softs[k].mesh == mesh;
+        }
+        if (used) world->retained_soft_meshes[kept++] = mesh;
+        else ivp_soft_mesh_release(mesh);
+    }
+    world->retained_soft_mesh_count = kept;
+}
+
 static bool world_pin_soft_mesh(ivp_world_t *world, ivp_soft_mesh_t *mesh)
 {
     if (!mesh) return true;
     for (size_t i = 0; i < world->retained_soft_mesh_count; ++i) {
         if (world->retained_soft_meshes[i] == mesh) return true;
     }
-    if (world->retained_soft_mesh_count == world->retained_soft_mesh_cap) {
+    const bool full = world->retained_soft_mesh_count == world->retained_soft_mesh_cap;
+    if (full) world_release_unused_soft_meshes(world);
+    if (full && world->retained_soft_mesh_count >=
+                    world->retained_soft_mesh_cap - world->retained_soft_mesh_cap / 2u) {
         size_t new_cap = world->retained_soft_mesh_cap ? world->retained_soft_mesh_cap * 2u : 8u;
         const ivp_allocator_t *host = ivp_default_allocator();
         ivp_soft_mesh_t **arr = (ivp_soft_mesh_t **)ivp_realloc(
