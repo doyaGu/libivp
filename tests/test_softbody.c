@@ -2639,6 +2639,39 @@ IVP_TEST(overlapping_bodies_part_slowly)
     }
 }
 
+/* The same for a soft body that is created partly inside a fixed one: it must not
+ * be squeezed like a spring on its way out either. */
+IVP_TEST(soft_bodies_leave_fixed_ones_slowly)
+{
+    ivp_soft_mesh_t *mesh = make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.2), false);
+    for (int c = 0; c < 6; ++c) {
+        const double depth = 0.19 + 0.07 * (c % 3), turn = c < 3 ? 0.0 : 0.7;
+        ivp_environment_t *env = make_bare_env(0);
+        IVP_ASSERT_NOT_NULL(make_bare_ball(env, 1.0, 1.0, true, 0.0, 1.0, 0.0));
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.world_from_mesh.pos = ivp_vec3r(0, (ivp_real_t)(depth - 0.2), 0);
+        const ivp_quatr_t q = ivp_quatr_make(0, 0, (ivp_real_t)sin(0.5 * turn), (ivp_real_t)cos(0.5 * turn));
+        ivp_quat_to_mat3(&q, &d.world_from_mesh.rot);
+        ivp_softbody_handle_t h;
+        const ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        double top = 0.0;
+        for (int i = 0; i < 66; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            top = fmax(top, fastest_node(sb));
+        }
+        IVP_ASSERT_TRUE(top < 10.0);
+        for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+            const double p[3] = { (double)sb->nodes.pos_x[i], (double)sb->nodes.pos_y[i] - 1.0, (double)sb->nodes.pos_z[i] };
+            IVP_ASSERT_TRUE(p[0] * p[0] + p[1] * p[1] + p[2] * p[2] > 1.0);
+        }
+        ivp_environment_destroy(env);
+    }
+    ivp_soft_mesh_release(mesh);
+}
+
 /* A clamped rod under its own weight against beam theory: it swings through twice
  * the sag w L^4 / 8 EI, whatever the number of segments and substeps. */
 IVP_TEST(rods_bend_like_beams)
@@ -4244,6 +4277,7 @@ int main(void)
     IVP_REGISTER(fast_soft_bodies_do_not_pass_through_thin_ones);
     IVP_REGISTER(cloth_stops_fast_bodies_at_long_psis);
     IVP_REGISTER(overlapping_bodies_part_slowly);
+    IVP_REGISTER(soft_bodies_leave_fixed_ones_slowly);
     IVP_REGISTER(rods_bend_like_beams);
     IVP_REGISTER(shaken_rods_calm_down);
     IVP_REGISTER(pinned_node_holds_an_attached_body);

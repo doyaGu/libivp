@@ -521,6 +521,8 @@ static double mp_limit_lever(double move, double most)
 
 /* m/s at which a surface and a rigid body that overlap may come apart */
 #define MP_MAX_PART_SPEED 1.0
+/* m/s at which the soft side is moved out besides, which does not count as speed */
+#define MP_MAX_SHIFT_SPEED 0.5
 
 /* Unified N-vertex (1 = node, 3 = triangle) XPBD normal + Coulomb friction resolver. */
 static void mp_resolve_weighted_contact(ivp_environment_t *env,
@@ -555,8 +557,10 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
     /* Only the approach of this substep may turn into speed. What overlapped
      * before, as where a body is created inside another, is corrected without
      * launching either side: a quarter of it for a rod node, which represents
-     * a centerline with a thickness envelope, and all of it for a surface, which
-     * also keeps a small speed, as a rigid core moves by its speed only. */
+     * a centerline with a thickness envelope, and little by little for a
+     * surface, as the nodes in front would squeeze the body like a spring if
+     * they jumped out. A surface also keeps a small speed, as a rigid core moves
+     * by its speed only. */
     double pen_dyn, pen_fix;
     double grip = 1.0; /* share of the correction that friction may count on */
     {
@@ -578,9 +582,9 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
             pen_fix = 0.25 * (pen - pen_dyn);
         } else {
             pen_dyn = fmin(pen, fmax(0.0, MP_MAX_PART_SPEED / cf->inv_h - rel_n_avg));
-            pen_fix = pen - pen_dyn;
+            pen_fix = fmin(pen - pen_dyn, MP_MAX_SHIFT_SPEED / cf->inv_h);
             /* More would push a light body aside that the normal part does not hold. */
-            grip = pen_dyn / pen;
+            grip = pen_dyn / (pen_dyn + pen_fix);
         }
     }
     const double pen_eff = pen_dyn + pen_fix;
