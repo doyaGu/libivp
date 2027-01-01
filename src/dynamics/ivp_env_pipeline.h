@@ -103,6 +103,7 @@ typedef struct ivp_env_pipeline {
     int                      deferred_deletion_depth;
     bool                     deferred_deletion_draining;   /* end_deferred_deletion is deleting the queue */
     struct ivp_object       *object_being_deleted;   /* its deletion is running */
+    bool environment_being_destroyed;
     ivp_pvec_t               deferred_deletions;     /* ivp_object_t* */
 
     /* controllers whose cores are still in several simulation units */

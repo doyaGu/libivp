@@ -71,7 +71,7 @@ Feature modules: 71 of 99 headers are used by at least one example; the 28 other
 | `ivp_controller_floating.h` | 8/11 | `hover` |
 | `ivp_controller_golem.h` | 6/16 | `platform`, `rolling_ball` |
 | `ivp_controller_motion.h` | 8/18 | `factory`, `motion_controller` |
-| `ivp_controller_phantom.h` | 3/16 | `phantom` |
+| `ivp_controller_phantom.h` | 3/17 | `phantom` |
 | `ivp_controller_raycast_car.h` | 9/36 | `offroad`, `vehicle` |
 | `ivp_controller_stiff_spring.h` | 4/13 | `stiff_spring` |
 | `ivp_controller_util.h` | 0/25 | - (helpers for writing the built-in controllers) |

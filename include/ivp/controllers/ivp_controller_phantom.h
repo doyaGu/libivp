@@ -14,6 +14,9 @@
  *     more than the "hull uncertainty" (penetration + exit_policy_extra_radius,
  *     default 0.5 m); the object leaves at the first re-check that finds it
  *     separated (exit hysteresis);
+ *   - an object that is destroyed inside leaves while it is being deleted (a
+ *     phantom added to the environment as a controller; otherwise call
+ *     ivp_phantom_object_deleted);
  *   - sleeping objects are tested too (a moving phantom scans all objects);
  *   - pairs rejected by the environment collision filter or a shared
  *     no-collision group are never reported (reference: no mindist exists).
@@ -87,7 +90,7 @@ typedef struct ivp_phantom_state {
 
     /* Attached to an object (moves with it) */
     ivp_object_t *owner;        /* NULL = stationary phantom */
-    ivp_vec3r_t   offset_os;    /* offset from owner's core center */
+    ivp_vec3r_t   offset_os;    /* in the object space of the owner */
 
     /* Reference template values */
     ivp_real_t exit_policy_extra_radius;
@@ -139,6 +142,12 @@ void ivp_phantom_attach(ivp_phantom_state_t *state,
  * (<= 0 when overlapping; overlap reports 0).  Exposed for tests. */
 ivp_real_t ivp_phantom_distance_to_object(const ivp_phantom_state_t *state,
                                           const ivp_object_t *obj);
+
+/* Report that an object leaves because it is being deleted. The object is still
+ * valid. A phantom whose owner is deleted stops without events. The environment
+ * calls this for the phantoms among its controllers, except while it is being
+ * destroyed itself. */
+void ivp_phantom_object_deleted(ivp_phantom_state_t *state, ivp_object_t *obj);
 
 /* ── Controller callback ────────────────────────────────────────────────── */
 

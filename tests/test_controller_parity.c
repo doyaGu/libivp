@@ -42,6 +42,7 @@
 #include "controllers/ivp_controller_raycast.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef IVP_REAL_DOUBLE
@@ -801,6 +802,93 @@ static ivp_real_t origin_x(const ivp_object_t *o)
     return m.pos.k[0];
 }
 
+IVP_TEST(phantom_distance_ignores_the_mass_center) {
+    for (int k = 0; k < 3; k++) {
+        ivp_environment_t *env = make_env(false);
+        box_obj_t box;
+        ivp_object_t *obj = shifted_box(env, &box, IVP_REAL(0.2) * (ivp_real_t)k, IVP_REAL(3.0));
+        IVP_ASSERT_NOT_NULL(obj);
+        const ivp_vec3r_t zero = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_phantom_state_t p;
+        ivp_phantom_init_sphere(&p, &zero, IVP_REAL(1.0), NULL, NULL);
+        IVP_ASSERT_NEAR(ivp_phantom_distance_to_object(&p, obj), 1.5, 1e-5);
+
+        /* the same for the object that carries the phantom */
+        ivp_object_t *ball = make_ball(env, IVP_REAL(1.0), IVP_REAL(6.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_phantom_init_object(&p, obj, NULL, NULL, NULL);
+        IVP_ASSERT_NEAR(ivp_phantom_distance_to_object(&p, ball), 2.0, 1e-5);
+        ivp_phantom_init_sphere(&p, &zero, IVP_REAL(1.0), NULL, NULL);
+        ivp_phantom_attach(&p, obj, &zero);
+        IVP_ASSERT_NEAR(ivp_phantom_distance_to_object(&p, ball), 1.5, 1e-5);
+        ivp_environment_destroy(env);
+        free_box(&box);
+    }
+}
+
+IVP_TEST(phantom_sees_every_corner_of_a_detailed_hull) {
+    enum { N = 250 };
+    ivp_vec3f_t pts[N];
+    for (int i = 0; i < N; i++) {
+        const double y = 1.0 - 2.0 * (i + 0.5) / N, r = sqrt(1.0 - y * y), f = i * 2.399963229728653;
+        pts[i] = ivp_vec3f((float)(r * cos(f)), (float)y, (float)(r * sin(f)));
+    }
+    ivp_environment_t *env = make_env(false);
+    ivp_compact_surface_t *surface = ivp_build_convex_surface(NULL, pts, N);
+    IVP_ASSERT_NOT_NULL(surface);
+    ivp_surman_polygon_t sm;
+    ivp_surman_polygon_init(&sm, surface);
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_POLYGON;
+    t.physical_unmoveable = true;
+    ivp_object_t *hull = ivp_environment_create_object(env, &t, &sm.base);
+    for (int i = 0; i < N; i++) {
+        const ivp_vec3r_t c = ivp_vec3r(IVP_REAL(3.0) * (ivp_real_t)pts[i].k[0],
+                                        IVP_REAL(3.0) * (ivp_real_t)pts[i].k[1],
+                                        IVP_REAL(3.0) * (ivp_real_t)pts[i].k[2]);
+        ivp_phantom_state_t p;
+        ivp_phantom_init_sphere(&p, &c, IVP_REAL(0.5), NULL, NULL);
+        IVP_ASSERT_NEAR(ivp_phantom_distance_to_object(&p, hull), 1.5, 1e-3);
+    }
+    ivp_environment_destroy(env);
+    ivp_compact_surface_free(NULL, surface);
+}
+
+IVP_TEST(phantom_forgets_deleted_objects) {
+    ivp_environment_t *env = make_env(false);
+    (void)make_ball(env, IVP_REAL(1.0), IVP_REAL(50.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    const ivp_vec3r_t zero = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_phantom_state_t p;
+    ivp_phantom_init_sphere(&p, &zero, IVP_REAL(5.0), phantom_cb, NULL);
+    ivp_environment_add_controller(env, 0, ivp_controller_phantom, &p);
+    g_events = 0;
+    for (int i = 0; i < IVP_PHANTOM_MAX_TRACKED + 6; i++) {
+        ivp_object_t *b = make_ball(env, IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        step(env, 2);
+        IVP_ASSERT_EQ(g_events, 2 * i + 1);
+        IVP_ASSERT_TRUE(g_last_flag);
+        ivp_environment_destroy_object(env, b);
+        IVP_ASSERT_EQ(g_events, 2 * i + 2);
+        IVP_ASSERT_FALSE(g_last_flag);
+        IVP_ASSERT_EQ(p.n_tracked, 0);
+    }
+
+    /* A phantom ends with its owner, and no longer matters when the environment goes. */
+    ivp_object_t *owner = make_ball(env, IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(20.0), IVP_REAL(0.0));
+    ivp_phantom_state_t *own = (ivp_phantom_state_t *)malloc(sizeof(*own));
+    IVP_ASSERT_NOT_NULL(own);
+    ivp_phantom_init_sphere(own, &zero, IVP_REAL(1.0), phantom_cb, NULL);
+    ivp_phantom_attach(own, owner, &zero);
+    ivp_environment_add_controller(env, 0, ivp_controller_phantom, own);
+    step(env, 2);
+    ivp_environment_destroy_object(env, owner);
+    IVP_ASSERT_FALSE(own->active);
+    IVP_ASSERT_NULL(own->owner);
+    step(env, 2);
+    free(own);
+    ivp_environment_destroy(env);
+}
+
 IVP_TEST(rebound_anchors_ignore_the_mass_center) {
     for (int k = 0; k < 2; k++) {
         ivp_environment_t *env = make_env(false);
@@ -1116,6 +1204,9 @@ int main(void) {
     IVP_REGISTER(multidimensional_interpolator_matches_reference);
     IVP_REGISTER(phantom_enter_exit_hysteresis);
     IVP_REGISTER(phantom_object_distance_is_exact_convex);
+    IVP_REGISTER(phantom_distance_ignores_the_mass_center);
+    IVP_REGISTER(phantom_sees_every_corner_of_a_detailed_hull);
+    IVP_REGISTER(phantom_forgets_deleted_objects);
     IVP_REGISTER(rebound_anchors_ignore_the_mass_center);
     IVP_REGISTER(vehicle_rays_ignore_the_mass_center);
     IVP_REGISTER(raycast_car_rests_on_real_ground);

@@ -2950,6 +2950,7 @@ void ivp_environment_destroy(ivp_environment_t *env)
             if (l->active && l->environment_deleted_fn) l->environment_deleted_fn(l->ctx, env);
         }
     }
+    if (pl) pl->environment_being_destroyed = true;
     if (pl && env->object_system) {
 #if IVP_ENABLE_SOFTBODY
         if (pl->soft_system) ivp_soft_system_destroy(env);
@@ -3212,6 +3213,15 @@ static void env_delete_object_now(ivp_environment_t *env, ivp_object_t *obj, boo
     if (env->pl->char_system) ivp_char_system_on_object_deleted(env, obj);
 #endif
     while (env_remove_some_controllers_of_object(env, obj)) {}
+    /* the states of the phantoms may be gone before the environment */
+    const int n_ctrls = env->pl->environment_being_destroyed
+                            ? 0 : ivp_controller_system_count(env_controller_system(env));
+    for (int i = n_ctrls - 1; i >= 0; --i) {
+        const ivp_controller_slot_t *slot = ivp_controller_system_get_at(env_controller_system(env), i);
+        if (slot && slot->event_fn == ivp_controller_phantom) {
+            ivp_phantom_object_deleted((ivp_phantom_state_t *)slot->ctx, obj);
+        }
+    }
     /* clear_internal_references: any anchor still linked leaves the object */
     while (obj->anchors) ivp_anchor_unlink(obj->anchors);
     ivp_object_pipeline_clear_references(env, obj);

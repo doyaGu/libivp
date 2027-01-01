@@ -14,6 +14,8 @@
 #include <ivp/geometry/ivp_ledgetree.h>
 #include <ivp/geometry/ivp_surman.h>
 #include <ivp/math/ivp_transform.h>
+#include "controllers/ivp_controller_ref.h"
+
 #include <math.h>
 #include <string.h>
 
@@ -92,13 +94,48 @@ void ivp_phantom_attach(ivp_phantom_state_t *state,
 typedef struct ph_shape {
     double pts[PH_MAX_PTS][3];
     int    n;
+    /* a part with more corners than that: n is 1, and the points are looked up */
+    const ivp_compact_ledge_t *ledge;
+    const ivp_transform_r_t   *m_world_f_ledge;
     double margin;            /* sphere radius around the point set */
 } ph_shape_t;
 
 static double d3_dot(const double a[3], const double b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
+static void ph_ledge_point(const ph_shape_t *s, const ivp_compact_poly_point_t *p, double out[3])
+{
+    ivp_vec3r_t os, ws;
+    ivp_vec3r_set(&os, (ivp_real_t)p->k[0], (ivp_real_t)p->k[1], (ivp_real_t)p->k[2]);
+    ivp_transform_point(&ws, s->m_world_f_ledge, &os);
+    for (int k = 0; k < 3; k++) out[k] = (double)ws.k[k];
+}
+
+static void ph_ledge_support(const ph_shape_t *s, const double d[3], double out[3])
+{
+    const ivp_vec3r_t d_ws = ivp_vec3r((ivp_real_t)d[0], (ivp_real_t)d[1], (ivp_real_t)d[2]);
+    ivp_vec3r_t d_os;
+    ivp_transform_inv_dir(&d_os, s->m_world_f_ledge, &d_ws);
+    const double d_ls[3] = { (double)d_os.k[0], (double)d_os.k[1], (double)d_os.k[2] };
+    const int nt = ivp_ledge_get_n_triangles(s->ledge);
+    const ivp_compact_triangle_t *tri = ivp_ledge_get_first_triangle(s->ledge);
+    const ivp_compact_poly_point_t *best = NULL;
+    double bd = 0.0;
+    for (int i = 0; i < nt; i++, tri = ivp_tri_get_next(tri)) {
+        for (int e = 0; e < 3; e++) {
+            const ivp_compact_poly_point_t *p = ivp_edge_get_start_point(ivp_tri_get_edge(tri, e), s->ledge);
+            const double v = (double)p->k[0] * d_ls[0] + (double)p->k[1] * d_ls[1] + (double)p->k[2] * d_ls[2];
+            if (!best || v > bd) { bd = v; best = p; }
+        }
+    }
+    ph_ledge_point(s, best, out);
+}
+
 static void ph_support(const ph_shape_t *s, const double d[3], double out[3])
 {
+    if (s->ledge) {
+        ph_ledge_support(s, d, out);
+        return;
+    }
     int best = 0;
     double bd = d3_dot(s->pts[0], d);
     for (int i = 1; i < s->n; i++) {
@@ -240,7 +277,7 @@ static double ph_distance(const ph_shape_t *A, const ph_shape_t *B)
 
 static void add_pt(ph_shape_t *s, double x, double y, double z)
 {
-    if (s->n >= PH_MAX_PTS) return;
+    IVP_ASSERT(s->n < PH_MAX_PTS);
     s->pts[s->n][0] = x; s->pts[s->n][1] = y; s->pts[s->n][2] = z;
     s->n++;
 }
@@ -249,8 +286,16 @@ static void ledge_to_shape(const ivp_compact_ledge_t *ledge, const ivp_transform
 {
     s->n = 0;
     s->margin = 0.0;
+    s->ledge = NULL;
     int nt = ivp_ledge_get_n_triangles(ledge);
     const ivp_compact_triangle_t *tri = ivp_ledge_get_first_triangle(ledge);
+    if (nt * 3 > PH_MAX_PTS) {
+        s->ledge = ledge;
+        s->m_world_f_ledge = m;
+        s->n = 1;
+        ph_ledge_point(s, ivp_edge_get_start_point(ivp_tri_get_edge(tri, 0), ledge), s->pts[0]);
+        return;
+    }
     for (int i = 0; i < nt; i++, tri = ivp_tri_get_next(tri)) {
         for (int e = 0; e < 3; e++) {
             const ivp_compact_poly_point_t *p = ivp_edge_get_start_point(ivp_tri_get_edge(tri, e), ledge);
@@ -262,29 +307,18 @@ static void ledge_to_shape(const ivp_compact_ledge_t *ledge, const ivp_transform
     }
 }
 
-typedef struct ph_ledge_list {
-    const ivp_compact_ledge_t *ledges[64];
-    int n;
-} ph_ledge_list_t;
-
-static bool collect_ledge(const ivp_compact_ledge_t *ledge, void *user)
+/* Every convex part of the object; false if it has none */
+static bool visit_ledges(const ivp_object_t *obj, ivp_ledgetree_visitor_fn visit, void *user)
 {
-    ph_ledge_list_t *l = (ph_ledge_list_t *)user;
-    if (l->n < 64) l->ledges[l->n++] = ledge;
-    return true;
-}
-
-static void object_ledges(const ivp_object_t *obj, ph_ledge_list_t *out)
-{
-    out->n = 0;
-    if (!obj->surman) return;
+    if (!obj->surman) return false;
     const ivp_compact_ledge_t *single = ivp_surman_get_single_convex(obj->surman);
     if (single) {
-        out->ledges[out->n++] = single;
-        return;
+        (void)visit(single, user);
+        return true;
     }
     const ivp_compact_ledgetree_node_t *root = ivp_surman_get_ledgetree_root(obj->surman);
-    if (root) ivp_ledgetree_visit_all(root, collect_ledge, out);
+    if (root) ivp_ledgetree_visit_all(root, visit, user);
+    return root != NULL;
 }
 
 static bool object_is_ball(const ivp_object_t *obj, double *radius)
@@ -297,44 +331,65 @@ static bool object_is_ball(const ivp_object_t *obj, double *radius)
     return true;
 }
 
+static void ball_to_shape(const ivp_vec3r_t *center, double radius, ph_shape_t *s)
+{
+    s->n = 0;
+    s->margin = radius;
+    s->ledge = NULL;
+    add_pt(s, (double)center->k[0], (double)center->k[1], (double)center->k[2]);
+}
+
+typedef struct ph_nearest {
+    const ph_shape_t        *A;       /* NULL: each ledge visited is one */
+    const ivp_object_t      *other;   /* then the distance to this */
+    const ivp_transform_r_t *m_world_f_object;
+    double                   best;
+} ph_nearest_t;
+
+static bool nearest_ledge(const ivp_compact_ledge_t *ledge, void *user)
+{
+    ph_nearest_t *c = (ph_nearest_t *)user;
+    ph_shape_t B;
+    ledge_to_shape(ledge, c->m_world_f_object, &B);
+    double d = ph_distance(c->A, &B);
+    if (d < c->best) c->best = d;
+    return true;
+}
+
 /* distance from shape A to the object's convex parts (min over ledges) */
 static double distance_shape_object(const ph_shape_t *A, const ivp_object_t *obj)
 {
-    ph_shape_t B;
+    ivp_transform_r_t tmp;
+    const ivp_transform_r_t *m = ivp_ctl_last_psi_m_world_f_object(obj, &tmp);
     double r;
-    if (object_is_ball(obj, &r)) {
-        B.n = 0;
-        B.margin = r;
-        add_pt(&B, (double)obj->physical_core->m_world_f_core_last_psi.pos.k[0],
-               (double)obj->physical_core->m_world_f_core_last_psi.pos.k[1],
-               (double)obj->physical_core->m_world_f_core_last_psi.pos.k[2]);
-        return ph_distance(A, &B);
-    }
-    ph_ledge_list_t list;
-    object_ledges(obj, &list);
-    if (list.n == 0) {
+    if (!object_is_ball(obj, &r)) {
+        ph_nearest_t c = { A, NULL, m, 1e30 };
+        if (visit_ledges(obj, nearest_ledge, &c)) return c.best;
         /* no geometry: bounding sphere fallback */
-        B.n = 0;
-        B.margin = (double)obj->physical_core->upper_limit_radius;
-        add_pt(&B, (double)obj->physical_core->m_world_f_core_last_psi.pos.k[0],
-               (double)obj->physical_core->m_world_f_core_last_psi.pos.k[1],
-               (double)obj->physical_core->m_world_f_core_last_psi.pos.k[2]);
-        return ph_distance(A, &B);
+        r = (double)obj->physical_core->upper_limit_radius;
+        m = &obj->physical_core->m_world_f_core_last_psi;
     }
-    double best = 1e30;
-    for (int i = 0; i < list.n; i++) {
-        ledge_to_shape(list.ledges[i], &obj->physical_core->m_world_f_core_last_psi, &B);
-        double d = ph_distance(A, &B);
-        if (d < best) best = d;
-    }
-    return best;
+    ph_shape_t B;
+    ball_to_shape(&m->pos, r, &B);
+    return ph_distance(A, &B);
+}
+
+static bool nearest_owner_ledge(const ivp_compact_ledge_t *ledge, void *user)
+{
+    ph_nearest_t *c = (ph_nearest_t *)user;
+    ph_shape_t A;
+    ledge_to_shape(ledge, c->m_world_f_object, &A);
+    double d = distance_shape_object(&A, c->other);
+    if (d < c->best) c->best = d;
+    return true;
 }
 
 static void phantom_sphere_center(const ivp_phantom_state_t *state, double c[3])
 {
     ivp_vec3r_t cw = state->center_ws;
     if (state->owner) {
-        ivp_transform_point(&cw, &state->owner->physical_core->m_world_f_core_last_psi, &state->offset_os);
+        ivp_transform_r_t tmp;
+        ivp_transform_point(&cw, ivp_ctl_last_psi_m_world_f_object(state->owner, &tmp), &state->offset_os);
     }
     c[0] = (double)cw.k[0]; c[1] = (double)cw.k[1]; c[2] = (double)cw.k[2];
 }
@@ -349,6 +404,7 @@ ivp_real_t ivp_phantom_distance_to_object(const ivp_phantom_state_t *state,
         phantom_sphere_center(state, c);
         A.n = 0;
         A.margin = (double)state->radius;
+        A.ledge = NULL;
         add_pt(&A, c[0], c[1], c[2]);
         return (ivp_real_t)distance_shape_object(&A, obj);
     }
@@ -365,6 +421,7 @@ ivp_real_t ivp_phantom_distance_to_object(const ivp_phantom_state_t *state,
         }
         A.n = 0;
         A.margin = 0.0;
+        A.ledge = NULL;
         for (int i = 0; i < 8; i++) {
             add_pt(&A, (i & 1) ? mx[0] : mn[0], (i & 2) ? mx[1] : mn[1], (i & 4) ? mx[2] : mn[2]);
         }
@@ -373,24 +430,16 @@ ivp_real_t ivp_phantom_distance_to_object(const ivp_phantom_state_t *state,
     case IVP_PHANTOM_OBJECT:
     default: {
         if (!state->owner) return (ivp_real_t)1e30;
+        ivp_transform_r_t tmp;
+        const ivp_transform_r_t *m = ivp_ctl_last_psi_m_world_f_object(state->owner, &tmp);
         double r;
         if (object_is_ball(state->owner, &r)) {
-            A.n = 0;
-            A.margin = r;
-            add_pt(&A, (double)state->owner->physical_core->m_world_f_core_last_psi.pos.k[0],
-                   (double)state->owner->physical_core->m_world_f_core_last_psi.pos.k[1],
-                   (double)state->owner->physical_core->m_world_f_core_last_psi.pos.k[2]);
+            ball_to_shape(&m->pos, r, &A);
             return (ivp_real_t)distance_shape_object(&A, obj);
         }
-        ph_ledge_list_t list;
-        object_ledges(state->owner, &list);
-        double best = 1e30;
-        for (int i = 0; i < list.n; i++) {
-            ledge_to_shape(list.ledges[i], &state->owner->physical_core->m_world_f_core_last_psi, &A);
-            double d = distance_shape_object(&A, obj);
-            if (d < best) best = d;
-        }
-        return (ivp_real_t)best;
+        ph_nearest_t c = { NULL, obj, m, 1e30 };
+        (void)visit_ledges(state->owner, nearest_owner_ledge, &c);
+        return (ivp_real_t)c.best;
     }
     }
 }
@@ -425,6 +474,20 @@ static void remove_tracked(ivp_phantom_state_t *state, int index)
         state->tracked[index] = state->tracked[state->n_tracked];
         state->track[index] = state->track[state->n_tracked];
     }
+}
+
+void ivp_phantom_object_deleted(ivp_phantom_state_t *state, ivp_object_t *obj)
+{
+    if (obj == state->owner) {   /* the phantom goes with its object */
+        state->active = false;
+        state->owner = NULL;
+        state->n_tracked = 0;
+        return;
+    }
+    const int idx = find_tracked(state, obj);
+    if (idx < 0) return;
+    remove_tracked(state, idx);
+    if (state->event_fn) state->event_fn(state->event_ctx, state->owner, obj, false);
 }
 
 /* upper bound of the surface movement of a core since a reference pose
