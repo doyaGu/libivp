@@ -1142,13 +1142,13 @@ ivp_result_t ivp_world_step_dtime(ivp_world_t *world, ivp_real_t elapsed_time)
     const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
-    ivp_time_t before = ivp_environment_get_time(ws->env);
-    ivp_real_t dpsi = ivp_environment_get_delta_psi_time(ws->env);
+    /* count the PSIs that ran: a PSI moves the time of the next one */
+    const ivp_time_t before = ivp_environment_get_next_psi_time(ws->env);
+    const ivp_real_t dpsi = ivp_environment_get_delta_psi_time(ws->env);
     ivp_environment_simulate_dtime(ws->env, elapsed_time);
-    ivp_time_t after = ivp_environment_get_time(ws->env);
+    const ivp_time_t after = ivp_environment_get_next_psi_time(ws->env);
     if (dpsi > IVP_REAL(0.0) && after > before) {
-        double steps = floor((after - before) / (double)dpsi + 1e-6);
-        if (steps > 0.0) ws->psi_count += (uint64_t)steps;
+        ws->psi_count += (uint64_t)floor((after - before) / (double)dpsi + 0.5);
     }
     ivp_world_arena_tls_leave(scope);
     return world_step_result(world, failures_before);

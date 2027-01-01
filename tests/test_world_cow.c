@@ -2430,6 +2430,24 @@ IVP_TEST(joints_follow_unmovable_and_deleted_bodies)
     ivp_shape_release(ball);
 }
 
+/* ── Steps of any length count the PSIs that ran ────────────────────────── */
+
+IVP_TEST(psi_count_follows_steps_of_any_length)
+{
+    static const double k_dt[5] = { 1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0, 0.016, 1.0 / 66.0 };
+    for (int k = 0; k < 5; ++k) {
+        ivp_world_t *w = ivp_world_create(NULL, NULL);
+        IVP_ASSERT_NOT_NULL(w);
+        const double first = ivp_world_next_psi_time(w);
+        const int calls = (int)(5.0 / k_dt[k] + 0.5);
+        for (int i = 0; i < calls; ++i) IVP_ASSERT_EQ(ivp_world_step_dtime(w, (ivp_real_t)k_dt[k]), IVP_OK);
+        const double psis = (ivp_world_next_psi_time(w) - first) * 66.0;
+        IVP_ASSERT_TRUE(psis > 320.0);
+        IVP_ASSERT_NEAR((double)ivp_world_psi_count(w), psis, 0.01);
+        ivp_world_destroy(w);
+    }
+}
+
 /* The largest raster of the broadphase takes whatever does not fit the others. */
 IVP_TEST(huge_bodies_stay_inside_the_broadphase_tables)
 {
@@ -2530,6 +2548,7 @@ int main(void)
     IVP_REGISTER(checkpoint_contract_events_shapes_and_filters);
     IVP_REGISTER(event_ring_growth_failure_is_not_an_allocation_failure);
     IVP_REGISTER(joints_follow_unmovable_and_deleted_bodies);
+    IVP_REGISTER(psi_count_follows_steps_of_any_length);
     IVP_REGISTER(huge_bodies_stay_inside_the_broadphase_tables);
 #ifndef IVP_ENABLE_ASSERTS
     IVP_REGISTER(step_reports_a_full_arena);
