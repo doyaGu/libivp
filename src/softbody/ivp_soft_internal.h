@@ -676,6 +676,10 @@ void     ivp_dqbvh_visit_body_pairs(ivp_softbody_inst_t *sb_a, ivp_softbody_inst
 /* The first of each pair is a segment of the rod. */
 void     ivp_dqbvh_visit_rod_pairs(ivp_softbody_inst_t *rod, ivp_softbody_inst_t *sb,
                                    ivp_soft_tri_pairs_fn fn, void *user);
+/* The triangles whose boxes hold the point, in ascending order. False if there are
+ * more than `cap` of them, or no tree. */
+bool     ivp_dqbvh_collect_at(const ivp_softbody_inst_t *sb, const float p[3],
+                              uint32_t *out, uint32_t cap, uint32_t *count);
 /* Boxes that cover the substep so far */
 void     ivp_dqbvh_refit_substep(ivp_softbody_inst_t *sb, float margin);
 /* Only the boxes of the nodes, not the tree */

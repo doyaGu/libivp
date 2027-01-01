@@ -1740,6 +1740,8 @@ static bool soft_node_is_in_tet(const double p[3], const ivp_softbody_inst_t *sb
     return true;
 }
 
+#define IVP_SOFT_NEAR_TRIS 256u
+
 /* `guess`: the tetrahedron that it is most likely in */
 static bool soft_node_is_in_tets(const ivp_softbody_inst_t *sb_v, uint32_t v,
                                  const ivp_softbody_inst_t *sb, uint32_t guess)
@@ -1780,6 +1782,10 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
     const float max_inside = min_dist * 2.5f;
     const float pad = max_inside;
     const float pad2 = pad * pad;
+    /* The boxes of the tree reach farther, so that they hold while the nodes move a little. */
+    const float reach = 1.25f * pad;
+    bool boxes_hold = false;
+    uint32_t near_tris[IVP_SOFT_NEAR_TRIS];
 
     for (uint32_t vq = 0u; vq < sb_v->nodes.count; ++vq) {
         const float px = (float)sb_v->nodes.pos_x[vq];
@@ -1805,7 +1811,18 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
         float best_bary[3] = { 1.0f, 0.0f, 0.0f };
         uint32_t best_tri[3] = { 0u, 0u, 0u };
 
-        for (uint32_t ti = 0u; ti < sb_t->active_tri_count; ++ti) {
+        if (!boxes_hold) {
+            ivp_dqbvh_refit(sb_t, reach);
+            sb_t->boxes_margin = -1.0f; /* not the ones of the collision passes */
+            boxes_hold = true;
+        }
+        const float at[3] = { px, py, pz };
+        uint32_t near_count;
+        const bool listed = ivp_dqbvh_collect_at(sb_t, at, near_tris, IVP_SOFT_NEAR_TRIS, &near_count);
+        if (!listed) near_count = sb_t->active_tri_count;
+
+        for (uint32_t ni = 0u; ni < near_count; ++ni) {
+            const uint32_t ti = listed ? near_tris[ni] : ni;
             if (check_owner_tet && !soft_tet_has_positive_vol(sb_t, sb_t->tri_owner_tet[ti])) {
                 continue;
             }
@@ -1934,7 +1951,8 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
         for (int k = 0; k < 3; ++k) {
             if (ws[k] <= 0.0f) continue;
             const uint32_t vk = best_tri[k];
-            const float s = ws[k] * best_bary[k] * lam;
+            /* Close to a pinned node the others have small weights only. */
+            const float s = fminf(ws[k] * best_bary[k] * lam, IVP_SOFT_MAX_LEVER * best_pen);
             sb_t->nodes.pos_x[vk] = ivp_soft_canon_real(sb_t->nodes.pos_x[vk] - (ivp_real_t)(s * best_n[0]));
             sb_t->nodes.pos_y[vk] = ivp_soft_canon_real(sb_t->nodes.pos_y[vk] - (ivp_real_t)(s * best_n[1]));
             sb_t->nodes.pos_z[vk] = ivp_soft_canon_real(sb_t->nodes.pos_z[vk] - (ivp_real_t)(s * best_n[2]));
@@ -1943,9 +1961,18 @@ bool ivp_soft_push_nodes_out_of_tets(ivp_softbody_inst_t *sb_v, ivp_softbody_ins
             sb_t->nodes.sub_prev_z[vk] = ivp_soft_canon_real(sb_t->nodes.sub_prev_z[vk] - (ivp_real_t)(quiet * s * best_n[2]));
         }
 
+
         /* Coulomb tangential friction between Soft A and Soft B */
         soft_apply_vertex_tri_coulomb(sb_v, vq, sb_t, best_tri, best_bary,
                                       best_n, best_pen, wq, ws, w_eff, mu_fric);
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t vk = best_tri[k];
+            const float *box = sb_t->qbvh.node_boxes + (size_t)vk * IVP_SOFT_BOX_STRIDE;
+            const float x[3] = { (float)sb_t->nodes.pos_x[vk], (float)sb_t->nodes.pos_y[vk], (float)sb_t->nodes.pos_z[vk] };
+            for (int m = 0; m < 3; ++m) {
+                if (x[m] - pad < box[m] || x[m] + pad > box[m + 4]) boxes_hold = false;
+            }
+        }
     }
     return moved;
 }

@@ -632,6 +632,44 @@ void ivp_dqbvh_visit_rod_pairs(ivp_softbody_inst_t *rod, ivp_softbody_inst_t *sb
     dqbvh_flush_pairs(&v);
 }
 
+static bool dqbvh_collect_at(const ivp_dqbvh_t *qb, int32_t ni, const float *box,
+                             uint32_t *out, uint32_t cap, uint32_t *count)
+{
+    const ivp_dqbvh_node_t *n = &qb->nodes[ni];
+    const uint32_t mask = dqbvh_overlap_mask_4(n, box[0], box[4], box[1], box[5], box[2], box[6]);
+    for (int i = 0; i < 4; ++i) {
+        const int32_t ch = n->child[i];
+        if (ch == IVP_DQBVH_CHILD_EMPTY || !(mask & (1u << (unsigned)i))) continue;
+        if (ch >= 0) {
+            if (!dqbvh_collect_at(qb, ch, box, out, cap, count)) return false;
+            continue;
+        }
+        const uint32_t start = (uint32_t)(-ch - 1);
+        for (uint32_t j = start; j < start + (uint32_t)n->leaf_count[i]; ++j) {
+            if (!ivp_soft_boxes_meet(box, qb->prim_boxes + (size_t)j * IVP_SOFT_BOX_STRIDE)) continue;
+            if (*count == cap) return false;
+            out[(*count)++] = qb->prim_indices[j];
+        }
+    }
+    return true;
+}
+
+bool ivp_dqbvh_collect_at(const ivp_softbody_inst_t *sb, const float p[3],
+                          uint32_t *out, uint32_t cap, uint32_t *count)
+{
+    const float box[IVP_SOFT_BOX_STRIDE] = { p[0], p[1], p[2], 0.0f, p[0], p[1], p[2], 0.0f };
+    *count = 0u;
+    if (sb->qbvh.root_index < 0 || !dqbvh_collect_at(&sb->qbvh, sb->qbvh.root_index, box, out, cap, count)) return false;
+    /* Ascending, as in a walk over all triangles */
+    for (uint32_t i = 1u; i < *count; ++i) {
+        const uint32_t key = out[i];
+        uint32_t j = i;
+        for (; j > 0u && out[j - 1u] > key; --j) out[j] = out[j - 1u];
+        out[j] = key;
+    }
+    return true;
+}
+
 void ivp_dqbvh_refit_substep(ivp_softbody_inst_t *sb, float margin)
 {
     const ivp_real_t *const from[3] = {
