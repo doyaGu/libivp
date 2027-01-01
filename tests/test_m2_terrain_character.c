@@ -934,6 +934,64 @@ IVP_TEST(terrain_long_sweep_preserves_nearest_hit)
     ivp_world_destroy(w);
 }
 
+/* Welded sheets are smooth from both sides: a box that slides without friction neither
+ * hops nor slows down, whichever way gravity points. */
+IVP_TEST(thin_heightfields_are_welded_on_both_sides)
+{
+    enum { TX = 6, N = 9 };
+    for (int c = 0; c < 8; ++c) {
+        const double up = (c & 1) ? 1.0 : -1.0, speed = 3.0 + 2.0 * (c >> 1);
+        ivp_world_config_t cfg;
+        ivp_world_config_init(&cfg);
+        cfg.gravity = ivp_vec3r(0, (ivp_real_t)(-9.81 * up), 0);
+        cfg.arena_capacity = (size_t)16u << 20;
+        ivp_world_t *w = ivp_world_create(&cfg, NULL);
+        ivp_result_t rc = IVP_OK;
+        ivp_terrain_desc_t td;
+        ivp_terrain_desc_init(&td);
+        td.client_id = 1;
+        td.tiles_x = TX;
+        td.tiles_z = 2;
+        td.tile_size[0] = td.tile_size[1] = td.tile_size[2] = 4.0f;
+        td.origin_os[2] = -4.0f;
+        td.material.friction = td.material.elasticity = 0;
+        const ivp_terrain_h_t terrain = ivp_world_create_terrain(w, &td, &rc);
+        IVP_ASSERT_EQ(rc, IVP_OK);
+        for (int t = 0; t < 2 * TX; ++t) {
+            static const float k_flat[N * N];
+            const float origin[3] = { 4.0f * (float)(t % TX), 0.0f, 4.0f * (float)(t / TX - 1) };
+            ivp_terrain_tile_asset_t *tile = ivp_terrain_tile_build_from_heightfield(
+                k_flat, N, N, IVP_REAL(0.5), IVP_REAL(0.5), origin, 0, true, &rc);
+            IVP_ASSERT_NOT_NULL(tile);
+            IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, terrain, (uint32_t)(t % TX), 0, (uint32_t)(t / TX), tile, NULL), IVP_OK);
+            ivp_terrain_tile_release(tile);
+        }
+        ivp_shape_t *shape = make_box_shape(0.9, 0.4, 0.9);
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.client_id = 2;
+        bd.shape = shape;
+        bd.mass = 10;
+        bd.material.friction = bd.material.elasticity = 0;
+        bd.speed_damp_factor = 0;
+        bd.position = ivp_vec3r(IVP_REAL(1.5), (ivp_real_t)(0.42 * up), IVP_REAL(0.13));
+        const ivp_body_h_t body = ivp_world_create_body(w, &bd, &rc);
+        for (int i = 0; i < 20; ++i) ivp_world_step_psi(w);
+        ivp_vec3r_t v = ivp_vec3r((ivp_real_t)speed, 0, IVP_REAL(0.1));
+        ivp_vec3f_t spin = ivp_vec3f(0, 0, 0);
+        IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, body, &v, &spin), IVP_OK);
+        for (int i = 0; i < (int)(66.0 * 20.0 / speed); ++i) {
+            ivp_world_step_psi(w);
+            IVP_ASSERT_EQ(ivp_world_body_get_velocity(w, body, &v, &spin), IVP_OK);
+            IVP_ASSERT_TRUE((double)v.k[1] * up < 0.4);
+            IVP_ASSERT_NEAR(v.k[0], speed, 0.05);
+            IVP_ASSERT_NEAR(v.k[2], 0.1, 0.05);
+        }
+        ivp_world_destroy(w);
+        ivp_shape_release(shape);
+    }
+}
+
 IVP_TEST(voxel_heightfield_queries_and_cross_tile_seam_welding)
 {
     /* 0. Heightfield overflow/ledge-limit pre-check MUST reject BEFORE scanning heights_zx! */
@@ -3658,6 +3716,7 @@ int main(void)
 #endif
     IVP_REGISTER(terrain_builder_can_grow_body_table);
     IVP_REGISTER(terrain_long_sweep_preserves_nearest_hit);
+    IVP_REGISTER(thin_heightfields_are_welded_on_both_sides);
     IVP_REGISTER(voxel_heightfield_queries_and_cross_tile_seam_welding);
     IVP_REGISTER(surgical_invalidation_tower_isolation_and_tall_peak_wake);
     IVP_REGISTER(terrain_cow_snapshot_mixed_world_and_threaded_restore);

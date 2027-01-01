@@ -88,6 +88,7 @@ typedef struct ew_tri_entry {
     uint32_t                      ledge_first;   /* first triangle of its ledge */
     uint32_t                      first_edge;    /* its edges in the edge table */
     uint32_t                      n_edges;
+    uint32_t                      tri_count_of_ledge;
     uint32_t                      tri_offset;
     double                        p[3][3];
     double                        n[3];
@@ -665,8 +666,9 @@ static bool ew_point_is_occluded(const ew_near_t *near, const ew_tri_entry_t *t,
 /* May every contact at the surface point `p` use the normal `n`? Only if no
  * exposed face around the point falls away below the plane, and the faces
  * in the plane do not end there. Seams also run into real corners and rims,
- * whose contacts must keep their own direction. */
-static bool ew_vertex_is_flat(const ew_near_t *near, const double p[3], const double n[3])
+ * whose contacts must keep their own direction. `above` -1 asks for the back of a
+ * sheet, where faces must not rise above the plane. */
+static bool ew_vertex_is_flat(const ew_near_t *near, const double p[3], const double n[3], double above)
 {
     enum { SAMPLES = 16 };
     uint32_t n_near;
@@ -694,7 +696,7 @@ static bool ew_vertex_is_flat(const ew_near_t *near, const double p[3], const do
                     d[c] = ca * from[c] + sa * turned[c];
                     q[c] = p[c] + reach * d[c];
                 }
-                if (ivp_v3d_dot(d, n) < -0.02 &&
+                if (above * ivp_v3d_dot(d, n) < -0.02 &&
                     !ew_point_is_occluded(near, t, q)) {
                     return false;
                 }
@@ -807,6 +809,7 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
             te->ledge_id = li;
             te->ledge_first = ledge_first;
             te->first_edge = edge_count;
+            te->tri_count_of_ledge = (uint32_t)nt;
             te->is_primary = is_prim;
             te->tri_offset = is_prim ? (uint32_t)((const char *)&ft[ti] - surf_base) : 0u;
             te->is_two_tri_back = (nt == 2 && ti == 1);
@@ -1086,11 +1089,14 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
                 (uint16_t)ivp_edge_get_start_point_index(ivp_edge_get_next(ce))
             };
             for (int k = 0; k < 2; ++k) {
-                if (!ew_vertex_is_flat(&near, k ? ea->b : ea->a, own_n)) continue;
+                if (!ew_vertex_is_flat(&near, k ? ea->b : ea->a, own_n, 1.0)) continue;
                 ivp_welded_vertex_record_t *vr = &out_verts[n_out_verts++];
                 vr->ledge_offset = ledge_off;
                 vr->point_index = pids[k];
                 vr->flags = (uint16_t)IVP_WELD_FLAG_COPLANAR;
+                if (ta->tri_count_of_ledge == 2u && ew_vertex_is_flat(&near, k ? ea->b : ea->a, own_n, -1.0)) {
+                    vr->flags |= (uint16_t)IVP_WELD_FLAG_FLAT_BEHIND;
+                }
                 vr->normal[0] = rec->n_a[0];
                 vr->normal[1] = rec->n_a[1];
                 vr->normal[2] = rec->n_a[2];
@@ -1142,6 +1148,7 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
                                   out_verts[end].normal[1] * out_verts[idx].normal[1] +
                                   out_verts[end].normal[2] * out_verts[idx].normal[2];
                 if (dot < 0.99f) consistent = false;
+                out_verts[idx].flags &= out_verts[end].flags;
                 end++;
             }
             if (consistent) {
@@ -1318,6 +1325,21 @@ static const ivp_welded_face_record_t *ew_find_face(const ivp_edge_weld_t *weld,
     return NULL;
 }
 
+/* A ledge of two triangles is a sheet which is touched from both sides, but its
+ * records describe only the front. */
+static bool ew_behind_sheet(const ivp_compact_edge_t *edge,
+                            const ivp_welded_edge_record_t *rec,
+                            const double n[3])
+{
+    if (ivp_ledge_get_n_triangles(ivp_tri_get_compact_ledge(ivp_edge_get_triangle(edge))) != 2) return false;
+    double front[3] = {
+        (double)rec->n_a[0] + (double)rec->n_b[0],
+        (double)rec->n_a[1] + (double)rec->n_b[1],
+        (double)rec->n_a[2] + (double)rec->n_b[2]
+    };
+    return ivp_v3d_norm(front) && ivp_v3d_dot(n, front) < -0.25;
+}
+
 bool ivp_edge_weld_clamp_edge_normal(const ivp_edge_weld_t *weld,
                                      const ivp_compact_edge_t *edge,
                                      const float in_normal_os[3],
@@ -1332,17 +1354,28 @@ bool ivp_edge_weld_clamp_edge_normal(const ivp_edge_weld_t *weld,
     if (!rec) return false;
 
     const double n[3] = { (double)in_normal_os[0], (double)in_normal_os[1], (double)in_normal_os[2] };
-    const double na[3] = { (double)rec->n_a[0], (double)rec->n_a[1], (double)rec->n_a[2] };
-    const double nb[3] = { (double)rec->n_b[0], (double)rec->n_b[1], (double)rec->n_b[2] };
+    float fa[3], fb[3];
+    uint32_t flags = rec->flags;
+    const double side = ew_behind_sheet(edge, rec, n) ? -1.0 : 1.0;
+    for (int k = 0; k < 3; ++k) {
+        fa[k] = ivp_v3d_canon_f((float)(side * (double)rec->n_a[k]));
+        fb[k] = ivp_v3d_canon_f((float)(side * (double)rec->n_b[k]));
+    }
+    if (side < 0.0) {   /* from there a ridge is a valley */
+        if (flags & IVP_WELD_FLAG_CONVEX) flags = IVP_WELD_FLAG_CONCAVE;
+        else if (flags & IVP_WELD_FLAG_CONCAVE) flags = IVP_WELD_FLAG_CONVEX;
+    }
+    const double na[3] = { (double)fa[0], (double)fa[1], (double)fa[2] };
+    const double nb[3] = { (double)fb[0], (double)fb[1], (double)fb[2] };
 
     /* Coplanar and concave internal edges have no exterior Voronoi fan: snap
      * any tilted ghost edge normal onto the owning exterior face normal n_a. */
-    if ((rec->flags & (IVP_WELD_FLAG_COPLANAR | IVP_WELD_FLAG_CONCAVE)) != 0u) {
+    if ((flags & (IVP_WELD_FLAG_COPLANAR | IVP_WELD_FLAG_CONCAVE)) != 0u) {
         const double d = ivp_v3d_dot(n, na);
         if (d > 0.9999999 || d < -0.25) return false;
-        out_normal_os[0] = rec->n_a[0];
-        out_normal_os[1] = rec->n_a[1];
-        out_normal_os[2] = rec->n_a[2];
+        out_normal_os[0] = fa[0];
+        out_normal_os[1] = fa[1];
+        out_normal_os[2] = fa[2];
         return true;
     }
 
@@ -1351,9 +1384,9 @@ bool ivp_edge_weld_clamp_edge_normal(const ivp_edge_weld_t *weld,
     const double dn = ivp_v3d_dot(n, ed);
     double np[3] = { n[0] - dn * ed[0], n[1] - dn * ed[1], n[2] - dn * ed[2] };
     if (!ivp_v3d_norm(np)) {
-        out_normal_os[0] = rec->n_a[0];
-        out_normal_os[1] = rec->n_a[1];
-        out_normal_os[2] = rec->n_a[2];
+        out_normal_os[0] = fa[0];
+        out_normal_os[1] = fa[1];
+        out_normal_os[2] = fa[2];
         return true;
     }
 
@@ -1372,13 +1405,13 @@ bool ivp_edge_weld_clamp_edge_normal(const ivp_edge_weld_t *weld,
 
     /* Outside active convex Voronoi cone: clamp to nearer exterior face normal */
     if (ivp_v3d_dot(np, na) >= ivp_v3d_dot(np, nb)) {
-        out_normal_os[0] = rec->n_a[0];
-        out_normal_os[1] = rec->n_a[1];
-        out_normal_os[2] = rec->n_a[2];
+        out_normal_os[0] = fa[0];
+        out_normal_os[1] = fa[1];
+        out_normal_os[2] = fa[2];
     } else {
-        out_normal_os[0] = rec->n_b[0];
-        out_normal_os[1] = rec->n_b[1];
-        out_normal_os[2] = rec->n_b[2];
+        out_normal_os[0] = fb[0];
+        out_normal_os[1] = fb[1];
+        out_normal_os[2] = fb[2];
     }
     return true;
 }
@@ -1403,10 +1436,12 @@ bool ivp_edge_weld_clamp_vertex_normal(const ivp_edge_weld_t *weld,
     const float dot = in_normal_os[0] * vr->normal[0] +
                       in_normal_os[1] * vr->normal[1] +
                       in_normal_os[2] * vr->normal[2];
-    if (dot > 0.9999999f || dot < -0.25f) return false;
-    out_normal_os[0] = vr->normal[0];
-    out_normal_os[1] = vr->normal[1];
-    out_normal_os[2] = vr->normal[2];
+    if (dot > 0.9999999f || dot < -0.9999999f) return false;
+    const bool behind = dot < -0.25f;
+    if (behind && (vr->flags & IVP_WELD_FLAG_FLAT_BEHIND) == 0u) return false;
+    for (int k = 0; k < 3; ++k) {
+        out_normal_os[k] = ivp_v3d_canon_f(behind ? -vr->normal[k] : vr->normal[k]);
+    }
     return true;
 }
 
@@ -1592,7 +1627,7 @@ ivp_edge_weld_t *ivp_edge_weld_read_le(const ivp_compact_surface_t *surface,
         verts[i].flags = ivp_le_read_u16(r);
         for (int k = 0; k < 3; ++k) verts[i].normal[k] = ivp_le_read_f32(r);
         if (!ivp_span_in_bounds((size_t)verts[i].ledge_offset, sizeof(ivp_compact_ledge_t), surf_bytes) ||
-            ((uint32_t)verts[i].flags & ~all_flags) != 0u) {
+            ((uint32_t)verts[i].flags & ~(all_flags | IVP_WELD_FLAG_FLAT_BEHIND)) != 0u) {
             ok = false;
         }
         for (int k = 0; k < 3; ++k) {

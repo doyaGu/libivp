@@ -121,7 +121,7 @@ Feature modules: 71 of 99 headers are used by at least one example; the 28 other
 | `ivp_compact_poly_point.h` | 1/4 | `cut` |
 | `ivp_compact_surface.h` | 3/9 | `3ds_import`, `concave`, `cut`, `ring`, `shapes`, `terrain`, `workshop` |
 | `ivp_compact_triangle.h` | 0/14 | - (reading triangles: for tools) |
-| `ivp_edge_weld.h` | 0/23 | - |
+| `ivp_edge_weld.h` | 0/24 | - |
 | `ivp_ledgetree.h` | 0/12 | - (the bounding volume hierarchy: for tools) |
 | `ivp_qbvh.h` | 0/6 | - |
 | `ivp_surman.h` | 1/38 | `3ds_import`, `concave` |

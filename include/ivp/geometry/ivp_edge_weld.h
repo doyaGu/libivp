@@ -34,7 +34,8 @@ typedef enum ivp_weld_edge_flags {
     IVP_WELD_FLAG_CONCAVE          = 1u << 1, /* valley seam between exterior faces */
     IVP_WELD_FLAG_CONVEX           = 1u << 2, /* convex ridge with bounded active cone */
     IVP_WELD_FLAG_INTERNAL         = 1u << 3, /* 100% occluded hidden internal face */
-    IVP_WELD_FLAG_PARTIAL_INTERNAL = 1u << 4  /* partially occluded face (e.g. cliff/step) */
+    IVP_WELD_FLAG_PARTIAL_INTERNAL = 1u << 4, /* partially occluded face (e.g. cliff/step) */
+    IVP_WELD_FLAG_FLAT_BEHIND      = 1u << 5  /* vertex of a sheet that is flat from behind too */
 } ivp_weld_edge_flags_t;
 
 typedef struct ivp_welded_edge_record {
@@ -96,7 +97,8 @@ const ivp_welded_vertex_record_t *ivp_edge_weld_vertices(const ivp_edge_weld_t *
 const ivp_welded_face_record_t   *ivp_edge_weld_faces(const ivp_edge_weld_t *weld);
 
 /* Clamp an outward object-space contact normal reported on an edge, vertex, or
- * face of the welded surface into its active Voronoi normal cone.
+ * face of the welded surface into its active Voronoi normal cone. Sheets (ledges
+ * of two triangles) are welded on the side which the normal points to.
  * Returns true if the normal was modified. */
 bool ivp_edge_weld_clamp_edge_normal(const ivp_edge_weld_t *weld,
                                      const ivp_compact_edge_t *edge,
