@@ -4333,6 +4333,7 @@ ivp_result_t ivp_world_terrain_update_region(ivp_world_t *world,
 
     /* Phase A: filter in ID order. Geometry can extend beyond its grid cell. */
     size_t num_dirty = 0;
+    size_t failures_before = 0;
     const world_tile_build_t build = { rec, world->tile_build };
     for (size_t idx = 0; idx < capacity; ++idx) {
         const uint32_t tx = ids[idx] % rec->surman.tiles_x;
@@ -4379,7 +4380,7 @@ ivp_result_t ivp_world_terrain_update_region(ivp_world_t *world,
 
     const ivp_dirty_region_t region = { &pose, boxes, num_dirty };
 
-    const size_t failures_before = ivp_world_arena_failures(world->arena);
+    failures_before = ivp_world_arena_failures(world->arena);
 
     /* Phase B: Atomic surgical invalidation -> batch swap & QBVH refit -> batch seam weld -> selective wake */
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);

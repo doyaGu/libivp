@@ -215,7 +215,8 @@ static double sc_limit_to_rest(const ivp_softbody_inst_t *sb, const uint32_t id[
     double r[4][3];
     sc_contact_t ct;
     for (int i = 0; i < 4; ++i) sc_rest(sb, id[i], r[i]);
-    double rest = edges ? sc_edge_edge_contact(r, &ct) : sc_node_tri_contact(r, &ct);
+    double rest = edges ? sc_edge_edge_contact((const double (*)[3])r, &ct)
+                        : sc_node_tri_contact((const double (*)[3])r, &ct);
     if (rest < 0.0 && edges) {
         /* The nearest point is an end of an edge. */
         rest = dist;
@@ -1100,8 +1101,8 @@ static void sc_solve_found_pairs(ivp_softbody_inst_t *sb, const ivp_soft_tri_pai
         if (sc_tag_pair(sb, &pair)) wings[wing_count++] = pair;
         else near[near_count++] = pair;
     }
-    sc_solve_pairs((const sc_ctx_t *)user, near, near_count);
-    sc_solve_wings((const sc_ctx_t *)user, wings, wing_count);
+    if (near_count) sc_solve_pairs((const sc_ctx_t *)user, near, near_count);
+    if (wing_count) sc_solve_wings((const sc_ctx_t *)user, wings, wing_count);
 }
 
 /* Between two bodies */

@@ -1199,7 +1199,7 @@ static bool kcc_step_onto_tread(const ivp_environment_t *env,
                                        (ivp_real_t)(-n->up_dir_ws[1]),
                                        (ivp_real_t)(-n->up_dir_ws[2]));
     ivp_transform_r_t pose;
-    ivp_shapecast_hit_t dn_hit;
+    ivp_shapecast_hit_t dn_hit = {0};
     bool walkable = false;
     for (int probe = 0; probe < 3 && !walkable; ++probe) {
         const double d = fwd_d * (1.0 - 0.25 * probe);

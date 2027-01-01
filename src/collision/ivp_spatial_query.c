@@ -646,7 +646,7 @@ static bool sq_epa_expand_simplex(const sq_convex_t *a, const sq_convex_t *b, sq
         if (!sq_norm3(dirs[0])) return false;
         sq_cross3(ab, dirs[0], dirs[1]);
         if (!sq_norm3(dirs[1])) return false;
-        if (sq_epa_far_support(a, b, s, dirs, 2, &s->v[2]) <= SQ_EPA_MIN_EXTENT) return false;
+        if (sq_epa_far_support(a, b, s, (const double (*)[3])dirs, 2, &s->v[2]) <= SQ_EPA_MIN_EXTENT) return false;
         s->count = 3;
     }
     if (s->count == 3) {
@@ -657,7 +657,7 @@ static bool sq_epa_expand_simplex(const sq_convex_t *a, const sq_convex_t *b, sq
         }
         sq_cross3(ab, ac, n[0]);
         if (!sq_norm3(n[0])) return false;
-        if (sq_epa_far_support(a, b, s, n, 1, &s->v[3]) <= SQ_EPA_MIN_EXTENT) return false;
+        if (sq_epa_far_support(a, b, s, (const double (*)[3])n, 1, &s->v[3]) <= SQ_EPA_MIN_EXTENT) return false;
         s->count = 4;
     }
     return true;
