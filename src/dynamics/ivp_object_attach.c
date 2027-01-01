@@ -63,6 +63,11 @@ void ivp_object_attach_object(ivp_object_t *parent, ivp_object_t *attached_objec
     }
 
     /* exchange cores */
+    /* The reference keeps the contact points, whose friction system then uses
+     * a deleted core. */
+    if (old_core != ncore && ivp_core_n_objects(old_core) == 1 && attached_object->fr_synapses) {
+        ivp_object_unlink_contact_points(attached_object, true);
+    }
     if (old_core != ncore) ivp_env_object_leaves_core(env, attached_object);
     ivp_core_unlink_obj_from_core_and_maybe_destroy(old_core, attached_object);
     attached_object->physical_core = ncore;

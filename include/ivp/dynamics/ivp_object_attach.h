@@ -6,11 +6,13 @@
  * original_core), the merged entity keeps the physical values of the
  * parent (mass, rot_inertia, speed, rot_speed ...).
  *
- * Reference limits (libivp does exactly what the reference does):
- *   - attach_object does not remove the attached object's contact points; if
- *     its old core is deleted (it was the core's only object) while friction
- *     systems still use that core, the reference keeps dangling pointers.
- *     Attach objects without contact points;
+ * Limits (as in the reference, unless noted):
+ *   - attach_object keeps the attached object's contact points when its old
+ *     core has other objects.  When the old core is deleted (it was the core's
+ *     only object) libivp removes them; the reference keeps them with dangling
+ *     pointers to the core;
+ *   - the objects of one core must not collide with each other: give them a
+ *     common collision group (or filter) before attaching them;
  *   - attached, the object leaves its old core.  When the core has no other
  *     object it is deleted, and it leaves every set of cores (force fields,
  *     ivp_attacher_to_cores_t, phantoms).  The parent's core does not take
