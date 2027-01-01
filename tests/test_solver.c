@@ -128,6 +128,50 @@ IVP_TEST(matrix_singular) {
     ivp_great_matrix_destroy(&m, NULL);
 }
 
+/* A column without a pivot leaves its unknown free; the rows below it still
+ * have to hold. */
+IVP_TEST(matrix_singular_keeps_later_rows) {
+    static const double A[2][3][3] = {
+        { { 0, 3, 0 }, { 0, -4, -2 }, { 0, -4, -2 } },
+        { { 1, 0, 1 }, { 1, 0, 1 }, { 0, 0, 2 } },
+    };
+    static const double b[2][3] = { { 0, -2, -2 }, { 3, 3, 4 } };
+    for (int c = 0; c < 2; c++) {
+        ivp_great_matrix_t m;
+        IVP_ASSERT_EQ(ivp_great_matrix_init(&m, 3, NULL), IVP_OK);
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) ivp_great_matrix_set(&m, i, j, (ivp_real_t)A[c][i][j]);
+            ivp_great_matrix_set_rhs(&m, i, (ivp_real_t)b[c][i]);
+        }
+        ivp_real_t x[3], det = IVP_REAL(1.0);
+        IVP_ASSERT_EQ(ivp_great_matrix_solve_det(&m, x, &det), IVP_OK);
+        IVP_ASSERT_TRUE(det == IVP_REAL(0.0));
+        for (int i = 0; i < 3; i++) {
+            double left = 0.0;
+            for (int j = 0; j < 3; j++) left += A[c][i][j] * (double)x[j];
+            IVP_ASSERT_NEAR(left, b[c][i], 1e-5);
+        }
+        ivp_great_matrix_destroy(&m, NULL);
+    }
+}
+
+/* The solver scales the matrix; the determinant is that of the caller's. */
+IVP_TEST(matrix_solve_returns_the_determinant) {
+    ivp_great_matrix_t m;
+    IVP_ASSERT_EQ(ivp_great_matrix_init(&m, 2, NULL), IVP_OK);
+    ivp_great_matrix_set(&m, 0, 1, IVP_REAL(2.0));
+    ivp_great_matrix_set(&m, 1, 0, IVP_REAL(3.0));
+    ivp_great_matrix_set(&m, 1, 1, IVP_REAL(4.0));
+    ivp_great_matrix_set_rhs(&m, 0, IVP_REAL(2.0));
+    ivp_great_matrix_set_rhs(&m, 1, IVP_REAL(7.0));
+    ivp_real_t x[2], det = IVP_REAL(0.0);
+    IVP_ASSERT_EQ(ivp_great_matrix_solve_det(&m, x, &det), IVP_OK);
+    IVP_ASSERT_NEAR(x[0], 1.0, 1e-5);
+    IVP_ASSERT_NEAR(x[1], 1.0, 1e-5);
+    IVP_ASSERT_NEAR(det, -6.0, 1e-4);
+    ivp_great_matrix_destroy(&m, NULL);
+}
+
 /* Determinant computation */
 IVP_TEST(matrix_determinant) {
     ivp_great_matrix_t m;
@@ -393,6 +437,8 @@ int main(void) {
     IVP_REGISTER(matrix_2x2);
     IVP_REGISTER(matrix_3x3_pivot);
     IVP_REGISTER(matrix_singular);
+    IVP_REGISTER(matrix_singular_keeps_later_rows);
+    IVP_REGISTER(matrix_solve_returns_the_determinant);
     IVP_REGISTER(matrix_determinant);
     IVP_REGISTER(matrix_identity);
 

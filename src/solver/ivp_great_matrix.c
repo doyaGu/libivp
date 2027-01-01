@@ -128,9 +128,11 @@ static int find_pivot(const ivp_great_matrix_t *m, int col, int start_row)
 /* Reference alignment: normize_constraint_equ (ivp_friction_gaps.cxx ~L93).
  * Normalizes matrix by largest diagonal and RHS by largest element,
  * storing a correction factor to rescale results afterward.
- * This dramatically improves condition number for friction matrices. */
-static ivp_gm_real_t normalize_matrix(ivp_great_matrix_t *m)
+ * This dramatically improves condition number for friction matrices.
+ * *matrix_scale is the factor that the matrix was multiplied with. */
+static ivp_gm_real_t normalize_matrix(ivp_great_matrix_t *m, ivp_gm_real_t *matrix_scale)
 {
+    *matrix_scale = 1.0;
     int n = m->n;
     int cols = m->capacity;
 
@@ -153,6 +155,7 @@ static ivp_gm_real_t normalize_matrix(ivp_great_matrix_t *m)
     }
 
     ivp_gm_real_t a_norm = 1.0 / max_diag;
+    *matrix_scale = a_norm;
     ivp_gm_real_t b_norm = 1.0 / max_rhs;
     ivp_gm_real_t correct_x_factor = a_norm * max_rhs;  /* = max_rhs / max_diag */
 
@@ -184,58 +187,64 @@ ivp_result_t ivp_great_matrix_solve_det(ivp_great_matrix_t *m,
     int cols = m->capacity;
 
     /* Reference alignment: normalize matrix before solving */
-    ivp_gm_real_t correct_x_factor = normalize_matrix(m);
+    ivp_gm_real_t matrix_scale;
+    ivp_gm_real_t correct_x_factor = normalize_matrix(m, &matrix_scale);
 
     ivp_gm_real_t det = 1.0;
     int swaps = 0;
 
-    /* Forward elimination with partial pivoting */
+    /* Forward elimination with partial pivoting.  A column without a pivot
+     * below the rows used so far leaves its unknown free; the row stays for
+     * the next column. */
+    int pivot_col[IVP_MAX_GREAT_MATRIX_SIZE];
+    int rank = 0;
     for (int j = 0; j < n; j++) {
-        /* Find pivot in column j */
-        int pivot_row = find_pivot(m, j, j);
-        if (pivot_row != j) {
-            swap_rows(m, j, pivot_row);
+        int pivot_row = rank < n ? find_pivot(m, j, rank) : n;
+        if (pivot_row == n ||
+            fabs(m->data[pivot_row * cols + j]) < (ivp_gm_real_t)IVP_SOLVER_MATRIX_EPS) {
+            det = 0.0;
+            continue;
+        }
+        if (pivot_row != rank) {
+            swap_rows(m, rank, pivot_row);
             swaps++;
         }
-
-        ivp_gm_real_t diag = m->data[j * cols + j];
+        ivp_gm_real_t diag = m->data[rank * cols + j];
         det *= diag;
-
-        /* Reference alignment: graceful singular row handling
-         * (ivp_great_matrix.cxx solve_lower_null_matrix ~L619).
-         * If both diagonal and RHS are near-zero, set x[i] = 0
-         * instead of failing. Only fail if truly inconsistent. */
-        if (fabs(diag) < (ivp_gm_real_t)IVP_SOLVER_MATRIX_EPS) {
-            ivp_gm_real_t rhs = m->data[j * cols + n];
-            if (fabs(rhs) < (ivp_gm_real_t)IVP_SOLVER_MATRIX_EPS * 1000.0) {
-                /* Degenerate row: set result to 0 */
-                m->data[j * cols + n] = 0.0;
-                m->data[j * cols + j] = 1.0;  /* prevent div-by-zero */
-                continue;
-            }
-            if (det_out) *det_out = (ivp_real_t)0.0;
-            return IVP_ERR_SINGULAR_MATRIX;
-        }
+        pivot_col[rank] = j;
 
         /* Eliminate below */
         ivp_gm_real_t inv_diag = 1.0 / diag;
-        for (int i = j + 1; i < n; i++) {
+        for (int i = rank + 1; i < n; i++) {
             ivp_gm_real_t factor = m->data[i * cols + j] * inv_diag;
             m->data[i * cols + j] = 0.0;
             for (int k = j + 1; k < cols; k++) {
-                m->data[i * cols + k] -= factor * m->data[j * cols + k];
+                m->data[i * cols + k] -= factor * m->data[rank * cols + k];
             }
+        }
+        rank++;
+    }
+
+    /* The rows left over have no unknowns: their right side must vanish.
+     * Tolerance of the reference's solve_lower_null_matrix. */
+    for (int i = rank; i < n; i++) {
+        if (!(fabs(m->data[i * cols + n]) < (ivp_gm_real_t)IVP_SOLVER_MATRIX_EPS * 1000.0)) {
+            if (det_out) *det_out = (ivp_real_t)0.0;
+            return IVP_ERR_SINGULAR_MATRIX;
         }
     }
 
-    /* Back substitution, kept in solver precision until the final store */
+    /* Back substitution, kept in solver precision until the final store;
+     * free unknowns are 0, as in the reference. */
     ivp_gm_real_t xd[IVP_MAX_GREAT_MATRIX_SIZE];
-    for (int i = n - 1; i >= 0; i--) {
+    for (int i = 0; i < n; i++) xd[i] = 0.0;
+    for (int i = rank - 1; i >= 0; i--) {
+        const int col = pivot_col[i];
         ivp_gm_real_t sum = m->data[i * cols + n]; /* RHS */
-        for (int j = i + 1; j < n; j++) {
+        for (int j = col + 1; j < n; j++) {
             sum -= m->data[i * cols + j] * xd[j];
         }
-        xd[i] = sum / m->data[i * cols + i];
+        xd[col] = sum / m->data[i * cols + col];
     }
 
     /* Reference alignment: rescale results by correct_x_factor */
@@ -244,6 +253,7 @@ ivp_result_t ivp_great_matrix_solve_det(ivp_great_matrix_t *m,
     }
 
     if (det_out) {
+        for (int i = 0; i < n; i++) det /= matrix_scale;
         *det_out = (ivp_real_t)((swaps & 1) ? -det : det);
     }
     return IVP_OK;
