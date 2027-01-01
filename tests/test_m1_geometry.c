@@ -15,6 +15,7 @@
 #include <ivp/builder/ivp_build_ledge.h>
 #include <ivp/builder/ivp_build_ledge_soup.h>
 #include <ivp/builder/ivp_build_surface.h>
+#include <ivp/collision/ivp_hull_mgr.h>
 #include <ivp/collision/ivp_spatial_query.h>
 #include <ivp/diagnostics/ivp_statistic_manager.h>
 #include <ivp/dynamics/ivp_environment.h>
@@ -22,12 +23,12 @@
 #include <ivp/geometry/ivp_edge_weld.h>
 #include <ivp/geometry/ivp_compact_ledge_geom.h>
 #include <ivp/serialize/ivp_serialize.h>
+#include "collision/ivp_mindist_region_internal.h"
 #if IVP_ENABLE_SOFTBODY
 #include "softbody/ivp_soft_internal.h"
 #endif
 #if IVP_ENABLE_SOFTBODY
 #include <ivp/softbody/ivp_softbody.h>
-#include "collision/ivp_mindist_region_internal.h"
 #endif
 
 #include <math.h>
