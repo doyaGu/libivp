@@ -77,6 +77,13 @@ void ivp_softbody_desc_init(ivp_softbody_desc_t *desc)
     desc->two_way_rigid = true;
 }
 
+/* A tear gives a corner of an element its own node, so a body never has more
+ * nodes than the mesh has nodes and element corners. */
+static size_t soft_useful_node_capacity(size_t nodes, size_t tets, size_t tris, size_t edges)
+{
+    return nodes + tets * 4u + tris * 3u + edges * 2u;
+}
+
 /* ── Deterministic greedy graph coloring ────────────────────────────────── */
 
 static bool soft_build_color_table(const ivp_allocator_t *alloc,
@@ -698,6 +705,20 @@ ivp_soft_mesh_t *ivp_soft_mesh_create(const ivp_soft_mesh_desc_t *desc,
         return NULL;
     }
 
+    size_t capacity = (size_t)desc->node_count + (size_t)desc->node_count / 2u + 16u;
+    if (desc->max_tear_extra_nodes != 0u) {
+        const size_t useful = soft_useful_node_capacity(
+            desc->node_count, desc->tet_count, desc->tri_count, desc->edge_count);
+        const size_t room = (useful > capacity ? useful : capacity) - (size_t)desc->node_count;
+        const size_t extra = (size_t)desc->max_tear_extra_nodes;
+        capacity = (size_t)desc->node_count + (extra < room ? extra : room);
+    }
+    capacity = ivp_soft_align_up(capacity, 8u);
+    if (capacity > (size_t)UINT32_MAX) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return NULL;
+    }
+
     const ivp_allocator_t *alloc = ivp_default_allocator();
     ivp_soft_mesh_t *mesh = (ivp_soft_mesh_t *)soft_aligned64_alloc(sizeof(*mesh));
     if (!mesh) {
@@ -708,12 +729,7 @@ ivp_soft_mesh_t *ivp_soft_mesh_create(const ivp_soft_mesh_desc_t *desc,
     mesh->kind = desc->kind;
     mesh->node_count = desc->node_count;
 
-    uint32_t extra_nodes = desc->max_tear_extra_nodes;
-    if (extra_nodes == 0u) {
-        extra_nodes = desc->node_count / 2u + 16u;
-    }
-    mesh->max_node_capacity = (uint32_t)ivp_soft_align_up(
-        (size_t)desc->node_count + (size_t)extra_nodes, 8u);
+    mesh->max_node_capacity = (uint32_t)capacity;
 
     const size_t nc = (size_t)desc->node_count;
     mesh->rest_pos_x = (ivp_real_t *)ivp_alloc(alloc, nc * sizeof(ivp_real_t));
@@ -1394,6 +1410,208 @@ static bool soft_read_color_table_le(ivp_le_reader_t *r,
     return true;
 }
 
+/* The elements of a color are solved at the same time: they must not share a
+ * vertex.  verts: verts_per_elem indices < domain, stride words apart. */
+static bool soft_colors_independent(const ivp_allocator_t *alloc,
+                                    const ivp_soft_color_table_t *tbl,
+                                    const uint32_t *verts, uint32_t verts_per_elem,
+                                    size_t stride, uint32_t domain)
+{
+    uint32_t *last_color = (uint32_t *)ivp_alloc(alloc, (size_t)domain * sizeof(uint32_t));
+    if (!last_color) return false;
+    memset(last_color, 0, (size_t)domain * sizeof(uint32_t));
+    bool ok = true;
+    for (uint32_t c = 0u; ok && c < tbl->color_count; ++c) {
+        for (uint32_t i = tbl->offsets[c]; ok && i < tbl->offsets[c + 1u]; ++i) {
+            const uint32_t *v = verts + (size_t)tbl->order[i] * stride;
+            for (uint32_t k = 0u; k < verts_per_elem; ++k) {
+                if (last_color[v[k]] == c + 1u) ok = false;
+            }
+            for (uint32_t k = 0u; k < verts_per_elem; ++k) last_color[v[k]] = c + 1u;
+        }
+    }
+    ivp_free(alloc, last_color, (size_t)domain * sizeof(uint32_t));
+    return ok;
+}
+
+static bool soft_indices_distinct(const uint32_t *v, uint32_t count)
+{
+    for (uint32_t i = 1u; i < count; ++i) {
+        for (uint32_t k = 0u; k < i; ++k) {
+            if (v[i] == v[k]) return false;
+        }
+    }
+    return true;
+}
+
+/* rest lengths, areas and volumes: the solver divides by them */
+static bool soft_rest_size_ok(float v)
+{
+    return ivp_is_finite_float(v) && v > 0.0f;
+}
+
+static bool soft_unit_quat_ok(const float q[4])
+{
+    double n = 0.0;
+    for (int k = 0; k < 4; ++k) n += (double)q[k] * (double)q[k];
+    return fabs(n - 1.0) < 1.0e-3;   /* false for NaN */
+}
+
+/* ── Rest data against the node positions ───────────────────────────────── */
+
+/* Position beyond this: no soft body at a usable float resolution. */
+#define SOFT_REST_MAX_COORD 1.0e7
+
+static void soft_rest_edge(const ivp_soft_mesh_t *m, uint32_t a, uint32_t b, double out[3])
+{
+    out[0] = (double)m->rest_pos_x[b] - (double)m->rest_pos_x[a];
+    out[1] = (double)m->rest_pos_y[b] - (double)m->rest_pos_y[a];
+    out[2] = (double)m->rest_pos_z[b] - (double)m->rest_pos_z[a];
+}
+
+/* What rounding the positions to float (a file from a double build read by a
+ * float build) can change in an edge at this node. */
+static double soft_rest_edge_error(const ivp_soft_mesh_t *m, uint32_t node)
+{
+    return 4.0 * (double)FLT_EPSILON * (fabs((double)m->rest_pos_x[node]) +
+                                        fabs((double)m->rest_pos_y[node]) +
+                                        fabs((double)m->rest_pos_z[node]));
+}
+
+static bool soft_rest_near(float stored, double expected, double error)
+{
+    return fabs((double)stored - expected) <= 1.0e-3 * fabs(expected) + error;
+}
+
+static bool soft_rest_len_ok(const ivp_soft_mesh_t *m, uint32_t a, uint32_t b, float len)
+{
+    double e[3];
+    soft_rest_edge(m, a, b, e);
+    return soft_rest_near(len, sqrt(soft_dot3d(e, e)),
+                          soft_rest_edge_error(m, a) + soft_rest_edge_error(m, b));
+}
+
+/* inverse * matrix (both column-major n x n) is the identity */
+static bool soft_rest_inverse_ok(const float *inv, const double *mat, int n, double edge_error)
+{
+    for (int row = 0; row < n; ++row) {
+        for (int col = 0; col < n; ++col) {
+            double sum = 0.0, bound = 0.0;
+            for (int k = 0; k < n; ++k) {
+                const double a = (double)inv[k * n + row], b = mat[col * n + k];
+                sum += a * b;
+                bound += fabs(a) * (8.0 * (double)FLT_EPSILON * fabs(b) + edge_error);
+            }
+            if (!(fabs(sum - (row == col ? 1.0 : 0.0)) <= 1.0e-3 + bound)) return false;
+        }
+    }
+    return true;
+}
+
+static bool soft_rest_tet_ok(const ivp_soft_mesh_t *m, uint32_t t)
+{
+    const uint32_t *v = m->tet_indices + (size_t)t * 4u;
+    double dm[9], cr[3], size2 = 0.0, error = soft_rest_edge_error(m, v[0]);
+    for (int c = 0; c < 3; ++c) {
+        soft_rest_edge(m, v[0], v[c + 1], dm + c * 3);
+        size2 += soft_dot3d(dm + c * 3, dm + c * 3);
+        error += soft_rest_edge_error(m, v[c + 1]);
+    }
+    soft_cross3d(dm, dm + 3, cr);
+    return soft_rest_near(m->tet_rest_vol[t], soft_dot3d(cr, dm + 6) / 6.0, error * size2) &&
+           soft_rest_inverse_ok(m->tet_dm_inv + (size_t)t * 9u, dm, 3, error);
+}
+
+static bool soft_rest_cloth_tri_ok(const ivp_soft_mesh_t *m, uint32_t t)
+{
+    const uint32_t *v = m->tri_indices + (size_t)t * 3u;
+    const float *len = m->tri_rest_edge_len + (size_t)t * 3u;
+    double e1[3], e2[3], cr[3];
+    soft_rest_edge(m, v[0], v[1], e1);
+    soft_rest_edge(m, v[0], v[2], e2);
+    soft_cross3d(e1, e2, cr);
+    const double area2 = sqrt(soft_dot3d(cr, cr));
+    const double l01 = sqrt(soft_dot3d(e1, e1)), l20 = sqrt(soft_dot3d(e2, e2));
+    const double error = soft_rest_edge_error(m, v[0]) + soft_rest_edge_error(m, v[1]) +
+                         soft_rest_edge_error(m, v[2]);
+    if (!(l01 > 0.0)) return false;
+    const double frame[4] = { l01, 0.0, soft_dot3d(e1, e2) / l01, area2 / l01 };
+    return soft_rest_near(m->tri_rest_area[t], 0.5 * area2, error * (l01 + l20)) &&
+           soft_rest_len_ok(m, v[0], v[1], len[0]) && soft_rest_len_ok(m, v[1], v[2], len[1]) &&
+           soft_rest_len_ok(m, v[2], v[0], len[2]) &&
+           /* the height of a thin triangle depends on both edges */
+           soft_rest_inverse_ok(m->tri_rest_inv + (size_t)t * 4u, frame, 2,
+                                error * (1.0 + 2.0 * l20 / l01));
+}
+
+/* The element shares that ivp_soft_mesh_create adds up; a node without
+ * elements has the average. */
+static bool soft_rest_masses_ok(const ivp_allocator_t *alloc, const ivp_soft_mesh_t *m)
+{
+    const size_t bytes = (size_t)m->node_count * sizeof(double);
+    double *sum = (double *)ivp_alloc(alloc, bytes);
+    if (!sum) return false;
+    memset(sum, 0, bytes);
+    for (size_t i = 0u; i < (size_t)m->tet_count * 4u; ++i) {
+        sum[m->tet_indices[i]] += 0.25 * (double)m->tet_rest_vol[i / 4u];
+    }
+    if (m->kind == IVP_SOFTBODY_CLOTH_SHELL) {
+        for (size_t i = 0u; i < (size_t)m->tri_count * 3u; ++i) {
+            sum[m->tri_indices[i]] += (double)m->tri_rest_area[i / 3u] / 3.0;
+        }
+    }
+    for (size_t i = 0u; i < (size_t)m->edge_count * 2u; ++i) {
+        sum[m->edge_indices[i]] += 0.5 * (double)m->edge_rest_len[i / 2u];
+    }
+    double total = 0.0;
+    uint32_t used = 0u;
+    for (uint32_t i = 0u; i < m->node_count; ++i) {
+        total += sum[i];
+        if (sum[i] > 0.0) used++;
+    }
+    bool ok = used > 0u;
+    for (uint32_t i = 0u; ok && i < m->node_count; ++i) {
+        ok = soft_rest_near(m->unit_mass[i], sum[i] > 0.0 ? sum[i] : total / (double)used, 0.0);
+    }
+    ivp_free(alloc, sum, bytes);
+    return ok;
+}
+
+/* The solver trusts the rest data; a file whose data does not belong to its
+ * node positions can send the body to infinity. */
+static bool soft_rest_data_ok(const ivp_allocator_t *alloc, const ivp_soft_mesh_t *m)
+{
+    for (uint32_t i = 0u; i < m->node_count; ++i) {
+        if (!(fabs((double)m->rest_pos_x[i]) <= SOFT_REST_MAX_COORD) ||
+            !(fabs((double)m->rest_pos_y[i]) <= SOFT_REST_MAX_COORD) ||
+            !(fabs((double)m->rest_pos_z[i]) <= SOFT_REST_MAX_COORD)) return false;
+    }
+    for (uint32_t t = 0u; t < m->tet_count; ++t) {
+        if (!soft_rest_tet_ok(m, t)) return false;
+    }
+    if (m->kind == IVP_SOFTBODY_CLOTH_SHELL) {
+        for (uint32_t t = 0u; t < m->tri_count; ++t) {
+            if (!soft_rest_cloth_tri_ok(m, t)) return false;
+        }
+    }
+    for (uint32_t i = 0u; i < m->bend_count; ++i) {
+        const ivp_soft_bend_pair_t *bp = &m->bends[i];
+        if (!soft_rest_len_ok(m, bp->v0, bp->v1, bp->edge_len) ||
+            fabsf(bp->rest_angle) > 3.1416f) return false;
+    }
+    for (uint32_t e = 0u; e < m->edge_count; ++e) {
+        if (!soft_rest_len_ok(m, m->edge_indices[(size_t)e * 2u],
+                              m->edge_indices[(size_t)e * 2u + 1u], m->edge_rest_len[e])) return false;
+    }
+    for (uint32_t i = 0u; i < m->rod_bend_count; ++i) {
+        const ivp_soft_rod_bend_t *rb = &m->rod_bends[i];
+        const double mean = 0.5 * ((double)m->edge_rest_len[rb->seg0] +
+                                   (double)m->edge_rest_len[rb->seg1]);
+        if (!soft_rest_near(rb->mean_len, mean, 0.0)) return false;
+    }
+    return soft_rest_masses_ok(alloc, m);
+}
+
 static bool soft_add_section_bytes(size_t *acc, uint32_t count, size_t per_elem, size_t fixed)
 {
     size_t prod = 0u, sum = 0u;
@@ -1529,7 +1747,7 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
     const uint32_t kind_u = ivp_le_read_u32(r);
     const uint32_t opt_flags = ivp_le_read_u32(r);
     const uint32_t nc = ivp_le_read_u32(r);
-    const uint32_t max_cap = ivp_le_read_u32(r);
+    uint32_t max_cap = ivp_le_read_u32(r);
     const uint32_t tc = ivp_le_read_u32(r);
     const uint32_t trc = ivp_le_read_u32(r);
     const uint32_t bc = ivp_le_read_u32(r);
@@ -1586,6 +1804,16 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
         }
+    }
+
+    /* Slots that no tear can fill only cost memory.  Files written before the
+     * limit in ivp_soft_mesh_create may ask for them. */
+    {
+        size_t useful = soft_useful_node_capacity(nc, tc, trc, ec);
+        const size_t standard = (size_t)nc + (size_t)nc / 2u + 16u;
+        if (useful < standard) useful = standard;
+        useful = ivp_soft_align_up(useful, 8u);
+        if ((size_t)max_cap > useful) max_cap = (uint32_t)useful;
     }
 
     /* Pre-validate overflow-checked minimum remaining payload bytes BEFORE allocating. */
@@ -1667,7 +1895,7 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         const uint8_t pin = ivp_le_read_u8(r);
         const float um = ivp_le_read_f32(r);
         if (r->failed || !ivp_is_finite_double(x) || !ivp_is_finite_double(y) ||
-            !ivp_is_finite_double(z) || !ivp_is_finite_float(um) || um < 0.0f) {
+            !ivp_is_finite_double(z) || !soft_rest_size_ok(um)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -1701,7 +1929,8 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         }
         for (uint32_t i = 0u; i < tc; ++i) {
             m->tet_rest_vol[i] = ivp_le_read_f32(r);
-            if (!ivp_is_finite_float(m->tet_rest_vol[i]) || m->tet_rest_vol[i] < 0.0f) {
+            if (!soft_rest_size_ok(m->tet_rest_vol[i]) ||
+                !soft_indices_distinct(m->tet_indices + (size_t)i * 4u, 4u)) {
                 r->failed = true;
             }
         }
@@ -1710,7 +1939,8 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
             if (nb < -1 || (nb >= 0 && (uint32_t)nb >= tc)) r->failed = true;
             m->tet_neighbors[i] = nb;
         }
-        if (r->failed || !soft_read_color_table_le(r, alloc, tc, true, &m->tet_colors, &total_bytes)) {
+        if (r->failed || !soft_read_color_table_le(r, alloc, tc, true, &m->tet_colors, &total_bytes) ||
+            !soft_colors_independent(alloc, &m->tet_colors, m->tet_indices, 4u, 4u, nc)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -1750,6 +1980,9 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
             m->tri_indices[i] = ivp_le_read_u32(r);
             if (m->tri_indices[i] >= nc) r->failed = true;
         }
+        for (uint32_t i = 0u; i < trc; ++i) {
+            if (!soft_indices_distinct(m->tri_indices + (size_t)i * 3u, 3u)) r->failed = true;
+        }
         if (m->tri_owner_tet) {
             for (uint32_t i = 0u; i < trc; ++i) {
                 m->tri_owner_tet[i] = ivp_le_read_u32(r);
@@ -1759,9 +1992,7 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         if (m->tri_rest_area) {
             for (uint32_t i = 0u; i < trc; ++i) {
                 m->tri_rest_area[i] = ivp_le_read_f32(r);
-                if (!ivp_is_finite_float(m->tri_rest_area[i]) || m->tri_rest_area[i] < 0.0f) {
-                    r->failed = true;
-                }
+                if (!soft_rest_size_ok(m->tri_rest_area[i])) r->failed = true;
             }
         }
         if (m->tri_rest_inv) {
@@ -1773,14 +2004,14 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         if (m->tri_rest_edge_len) {
             for (uint32_t i = 0u; i < trc * 3u; ++i) {
                 m->tri_rest_edge_len[i] = ivp_le_read_f32(r);
-                if (!ivp_is_finite_float(m->tri_rest_edge_len[i]) || m->tri_rest_edge_len[i] < 0.0f) {
-                    r->failed = true;
-                }
+                if (!soft_rest_size_ok(m->tri_rest_edge_len[i])) r->failed = true;
             }
         }
         const bool need_tri_colors = (kind == IVP_SOFTBODY_CLOTH_SHELL);
         if (r->failed || !soft_read_color_table_le(r, alloc, trc, need_tri_colors,
-                                                   &m->tri_colors, &total_bytes)) {
+                                                   &m->tri_colors, &total_bytes) ||
+            (need_tri_colors && !soft_colors_independent(alloc, &m->tri_colors, m->tri_indices,
+                                                         3u, 3u, nc))) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -1806,13 +2037,18 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
             bp->rest_angle = ivp_le_read_f32(r);
             bp->edge_len = ivp_le_read_f32(r);
             if (bp->v0 >= nc || bp->v1 >= nc || bp->v2 >= nc || bp->v3 >= nc ||
-                bp->tri_a >= trc || bp->tri_b >= trc ||
-                !ivp_is_finite_float(bp->rest_angle) || !ivp_is_finite_float(bp->edge_len)) {
+                bp->tri_a >= trc || bp->tri_b >= trc || bp->tri_a == bp->tri_b ||
+                /* v2 == v3: two triangles on the same nodes */
+                bp->v0 == bp->v1 || bp->v2 == bp->v0 || bp->v2 == bp->v1 ||
+                bp->v3 == bp->v0 || bp->v3 == bp->v1 ||
+                !ivp_is_finite_float(bp->rest_angle) || !soft_rest_size_ok(bp->edge_len)) {
                 r->failed = true;
             }
         }
         if (r->failed || !soft_read_color_table_le(r, alloc, bc, true,
-                                                   &m->bend_colors, &total_bytes)) {
+                                                   &m->bend_colors, &total_bytes) ||
+            !soft_colors_independent(alloc, &m->bend_colors, (const uint32_t *)m->bends, 4u,
+                                     sizeof(ivp_soft_bend_pair_t) / sizeof(uint32_t), nc)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -1835,7 +2071,8 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         }
         for (uint32_t i = 0u; i < ec; ++i) {
             m->edge_rest_len[i] = ivp_le_read_f32(r);
-            if (!ivp_is_finite_float(m->edge_rest_len[i]) || m->edge_rest_len[i] < 0.0f) {
+            if (!soft_rest_size_ok(m->edge_rest_len[i]) ||
+                m->edge_indices[(size_t)i * 2u] == m->edge_indices[(size_t)i * 2u + 1u]) {
                 r->failed = true;
             }
         }
@@ -1843,8 +2080,12 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
             m->edge_rest_q[i] = ivp_le_read_f32(r);
             if (!ivp_is_finite_float(m->edge_rest_q[i])) r->failed = true;
         }
+        for (uint32_t i = 0u; i < ec; ++i) {
+            if (!soft_unit_quat_ok(m->edge_rest_q + (size_t)i * 4u)) r->failed = true;
+        }
         if (r->failed || !soft_read_color_table_le(r, alloc, ec, true,
-                                                   &m->edge_colors, &total_bytes)) {
+                                                   &m->edge_colors, &total_bytes) ||
+            !soft_colors_independent(alloc, &m->edge_colors, m->edge_indices, 2u, 2u, nc)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -1868,13 +2109,15 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
                 if (!ivp_is_finite_float(rb->rest_darboux[k])) r->failed = true;
             }
             rb->mean_len = ivp_le_read_f32(r);
-            if (rb->seg0 >= ec || rb->seg1 >= ec ||
-                !ivp_is_finite_float(rb->mean_len) || rb->mean_len < 0.0f) {
+            if (rb->seg0 >= ec || rb->seg1 >= ec || rb->seg0 == rb->seg1 ||
+                !soft_unit_quat_ok(rb->rest_darboux) || !soft_rest_size_ok(rb->mean_len)) {
                 r->failed = true;
             }
         }
         if (r->failed || !soft_read_color_table_le(r, alloc, rbc, true,
-                                                   &m->rod_bend_colors, &total_bytes)) {
+                                                   &m->rod_bend_colors, &total_bytes) ||
+            !soft_colors_independent(alloc, &m->rod_bend_colors, (const uint32_t *)m->rod_bends, 2u,
+                                     sizeof(ivp_soft_rod_bend_t) / sizeof(uint32_t), ec)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -1919,7 +2162,7 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         }
     }
 
-    if (r->failed || r->pos != r->len) {
+    if (r->failed || r->pos != r->len || !soft_rest_data_ok(alloc, m)) {
         soft_mesh_destroy_now(m);
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;

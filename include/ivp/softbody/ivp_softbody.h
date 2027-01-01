@@ -89,7 +89,7 @@ typedef struct ivp_soft_mesh_desc {
     uint32_t            node_count;
     const ivp_real_t   *rest_positions_os;     /* 3 * node_count */
     const uint8_t      *node_pinned_flags;     /* optional: 1 = initially pinned */
-    uint32_t            max_tear_extra_nodes;  /* extra node slots for tearing (0 = auto) */
+    uint32_t            max_tear_extra_nodes;  /* extra node slots for tearing (0 = auto; at most what the mesh can use) */
 
     uint32_t            tet_count;
     const uint32_t     *tet_indices;           /* 4 * tet_count */

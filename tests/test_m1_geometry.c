@@ -23,6 +23,9 @@
 #include <ivp/geometry/ivp_compact_ledge_geom.h>
 #include <ivp/serialize/ivp_serialize.h>
 #if IVP_ENABLE_SOFTBODY
+#include "softbody/ivp_soft_internal.h"
+#endif
+#if IVP_ENABLE_SOFTBODY
 #include <ivp/softbody/ivp_softbody.h>
 #include "collision/ivp_mindist_region_internal.h"
 #endif
@@ -2175,6 +2178,94 @@ IVP_TEST(ivpasset_rejects_unusable_numbers)
     ivp_shape_release(box);
 }
 
+#if IVP_ENABLE_SOFTBODY
+/* Damages a mesh, writes it with a valid checksum and reads it back. */
+static ivp_soft_mesh_t *reread_soft_mesh(ivp_soft_mesh_t *m, ivp_result_t *rc)
+{
+    size_t size = 0u;
+    if (ivp_asset_serialize_soft_mesh(m, NULL, 0u, &size) != IVP_OK) return NULL;
+    uint8_t *blob = (uint8_t *)malloc(size);
+    if (!blob) return NULL;
+    ivp_soft_mesh_t *back = NULL;
+    if (ivp_asset_serialize_soft_mesh(m, blob, size, &size) == IVP_OK) {
+        back = ivp_asset_deserialize_soft_mesh(blob, size, rc);
+    }
+    free(blob);
+    return back;
+}
+
+static void put_all_in_one_color(ivp_soft_color_table_t *t)
+{
+    /* only the last color keeps its elements; the offsets stay monotonic */
+    for (uint32_t c = 1u; c < t->color_count; ++c) t->offsets[c] = 0u;
+}
+
+IVP_TEST(ivpasset_rejects_unusable_soft_meshes)
+{
+    for (int damage = 0; damage <= 17; ++damage) {
+        ivp_soft_mesh_t *m = damage < 7 ? make_test_tet_embedded_mesh()
+                           : damage < 13 ? make_test_cloth_mesh() : make_test_rod_mesh();
+        IVP_ASSERT_TRUE(m != NULL);
+        switch (damage) {
+        case 0: m->tet_rest_vol[0] = 0.0f; break;
+        case 1: m->tet_rest_vol[0] *= 2.0f; break;
+        case 2: m->tet_dm_inv[0] = 1.0e30f; break;
+        case 3: m->tri_indices[1] = m->tri_indices[0]; break;
+        case 4: m->tet_indices[1] = m->tet_indices[0]; break;
+        case 5: put_all_in_one_color(&m->tet_colors); break;
+        case 6: m->unit_mass[0] = 0.0f; break;
+        case 7: m->tri_rest_area[0] = 0.0f; break;
+        case 8: m->tri_rest_edge_len[1] = 1.0e-20f; break;
+        case 9: m->tri_rest_inv[0] = 0.0f; break;
+        case 10: put_all_in_one_color(&m->tri_colors); break;
+        case 11: put_all_in_one_color(&m->bend_colors); break;
+        case 12: m->bends[0].v2 = m->bends[0].v0; break;
+        case 13: m->edge_rest_len[0] = 0.0f; break;
+        case 14: m->edge_rest_q[0] = m->edge_rest_q[1] = m->edge_rest_q[2] = m->edge_rest_q[3] = 0.0f; break;
+        case 15: put_all_in_one_color(&m->edge_colors); break;
+        case 16: m->rod_bends[0].mean_len = 0.0f; break;
+        default: m->rest_pos_x[2] = IVP_REAL(1.0e20); break;
+        }
+        ivp_result_t rc = IVP_OK;
+        ivp_soft_mesh_t *back = reread_soft_mesh(m, &rc);
+        if (back) printf("  damage %d was accepted\n", damage);
+        IVP_ASSERT_TRUE(back == NULL);
+        IVP_ASSERT_EQ(rc, IVP_ERR_INVALID_ARG);
+        ivp_soft_mesh_release(m);
+    }
+}
+
+/* Room for more nodes than tearing can make is not reserved: neither the
+ * 32-bit sum may wrap nor a small file ask for gigabytes. */
+IVP_TEST(soft_mesh_node_room_is_limited_by_its_elements)
+{
+    static const ivp_real_t pos[4 * 3] = {
+        IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0),
+        IVP_REAL(0.0), IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(1.0)
+    };
+    static const uint32_t edges[3 * 2] = { 0u, 1u, 1u, 2u, 2u, 3u };
+    ivp_soft_mesh_desc_t desc;
+    ivp_soft_mesh_desc_init(&desc);
+    desc.kind = IVP_SOFTBODY_COSSERAT_ROD;
+    desc.node_count = 4u;
+    desc.rest_positions_os = pos;
+    desc.edge_count = 3u;
+    desc.edge_indices = edges;
+    desc.max_tear_extra_nodes = 0xFFFFFFF8u;
+    ivp_result_t rc = IVP_OK;
+    ivp_soft_mesh_t *m = ivp_soft_mesh_create(&desc, &rc);
+    IVP_ASSERT_TRUE(m != NULL);
+    IVP_ASSERT_TRUE(m->max_node_capacity >= 4u + 3u * 2u && m->max_node_capacity <= 64u);
+    const uint32_t capacity = m->max_node_capacity;
+    m->max_node_capacity = 1u << 23;
+    ivp_soft_mesh_t *back = reread_soft_mesh(m, &rc);
+    IVP_ASSERT_TRUE(back != NULL);
+    IVP_ASSERT_EQ(back->max_node_capacity, capacity);
+    ivp_soft_mesh_release(back);
+    ivp_soft_mesh_release(m);
+}
+#endif
+
 #if IVP_ENABLE_TERRAIN
 /* Out of memory can keep the watcher of a body out of the list of its hull
  * manager.  A terrain edit then knows nothing about the body's next scan: it
@@ -2355,6 +2446,10 @@ int main(void)
     IVP_REGISTER(ivpasset_rejects_unusable_numbers);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(region_refreshes_a_watcher_that_is_in_no_list);
+#endif
+#if IVP_ENABLE_SOFTBODY
+    IVP_REGISTER(ivpasset_rejects_unusable_soft_meshes);
+    IVP_REGISTER(soft_mesh_node_room_is_limited_by_its_elements);
 #endif
     IVP_REGISTER(analytic_core_intrusion_follows_signed_distance);
     IVP_REGISTER(analytic_wedged_slot_no_zeno_storm);
