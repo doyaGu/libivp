@@ -1120,8 +1120,9 @@ void ivp_contact_pt_recalc_friction_s_vals(ivp_contact_pt_t *cp)
     struct ivp_environment *env = syn0->l_obj->owner;
     ivp_impact_solver_lt_t *info =
         (ivp_impact_solver_lt_t *)ivp_env_sim_mem_alloc(env, sizeof(ivp_impact_solver_lt_t));
-    ivp_impact_solver_lt_init_tmp(info);
     cp->tmp_contact_info = info;
+    if (!info) return;   /* out of memory */
+    ivp_impact_solver_lt_init_tmp(info);
 
     /* statistic counter, every build (ivp_mindist_friction.cxx:361) */
     ivp_env_get_statistic_manager(env)->processed_fmindists++;

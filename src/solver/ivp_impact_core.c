@@ -782,6 +782,7 @@ static void isys_check_start_pair(impact_system_t *is, ivp_fr_core_pair_t *start
         if (mdfr != my_dist) {
             ivp_contact_pt_recalc_friction_s_vals(my_dist);
             ivp_impact_solver_lt_t *info = my_dist->tmp_contact_info;
+            if (!info) continue;   /* out of memory, here and below */
             ivp_contact_pt_read_materials_for_contact_situation(my_dist, info);
             if (info->friction_is_broken) ivp_fr_system_delete_friction_distance(is->associated_fs_system, my_dist);
         }
@@ -794,7 +795,7 @@ static void isys_invalidate_impact_mindists(impact_system_t *is, ivp_core_t *my_
     if (!my_info) return;
     for (int i = ivp_pvec_len(&my_info->friction_springs) - 1; i >= 0; i--) {
         ivp_contact_pt_t *my_dist = (ivp_contact_pt_t *)ivp_pvec_at(&my_info->friction_springs, i);
-        my_dist->tmp_contact_info->coll_time_is_valid = false;
+        if (my_dist->tmp_contact_info) my_dist->tmp_contact_info->coll_time_is_valid = false;
     }
 }
 
@@ -816,6 +817,7 @@ static bool isys_test_loop_all_pairs(impact_system_t *is)
         if (unmov0 & unmov1) continue;
         for (int k = ivp_pvec_len(&my_pair->fr_dists) - 1; k >= 0; k--) {
             ivp_contact_pt_t *my_fr = (ivp_contact_pt_t *)ivp_pvec_at(&my_pair->fr_dists, k);
+            if (!my_fr->tmp_contact_info) continue;
             if (my_fr->tmp_contact_info->coll_time_is_valid) {
                 IVP_IF(ivp_env_get_debug_manager(is->l_environment)->debug_imp_sys) {
                     ivp_debug_printf("did_not_test %u\n", (unsigned)((uintptr_t)my_fr & 0x0000ffffU));
@@ -919,6 +921,7 @@ static void isys_debug_check_all_dists_at_end(impact_system_t *is)
     ivp_fr_system_t *fs = is->associated_fs_system;
     for (ivp_contact_pt_t *my_dist = fs->first_friction_dist; my_dist; my_dist = my_dist->next_dist_in_friction) {
         ivp_contact_pt_recalc_friction_s_vals(my_dist);
+        if (!my_dist->tmp_contact_info) continue;
         ivp_contact_pt_calc_coll_distance(my_dist);
         my_dist->tmp_contact_info->coll_time_is_valid = false;
         if (my_dist->tmp_contact_info->impact.distance_reached_in_time <
@@ -935,35 +938,40 @@ static void isys_debug_check_all_dists_at_end(impact_system_t *is)
     }
 }
 
-/* Deletes start_mindist when the system runs into its push limit. */
-static void isys_init_and_solve(ivp_mindist_t *start_mindist, ivp_fr_system_t *fs_system,
-                                ivp_fr_core_pair_t *start_pair, ivp_contact_pt_t *start_fr_dist)
+static void isys_clear(impact_system_t *is)
 {
-    if (!fs_system || !start_pair || !start_fr_dist || !start_pair->objs[0] || !start_pair->objs[1]) {
-        IVP_ASSERT(fs_system && start_pair && start_fr_dist && start_pair->objs[0] && start_pair->objs[1]);
-        return;
-    }
-    impact_system_t is;
-    memset(&is, 0, sizeof(is));
-    is.l_environment = ivp_core_env(start_pair->objs[0]);
-    const ivp_allocator_t *allocator = ivp_env_get_allocator(is.l_environment);
-    ivp_pvec_init_with_allocator(&is.i_s_pushed_cores, allocator);
-    ivp_pvec_init_with_allocator(&is.i_s_known_cores, allocator);
-    ivp_pvec_init_with_allocator(&is.i_s_pairs, allocator);
-    /* Every core and pair visited by an impact system already belongs to the
-     * friction system.  Reserve those hard upper bounds before synchronizing
-     * a core or applying an impulse, so allocation failure cannot leave an
-     * untracked pushed core. */
+    ivp_pvec_clear(&is->i_s_pushed_cores);
+    ivp_pvec_clear(&is->i_s_known_cores);
+    ivp_pvec_clear(&is->i_s_pairs);
+}
+
+/* Every core and pair visited by an impact system already belongs to the
+ * friction system.  Reserve those hard upper bounds before applying the first
+ * impulse, so allocation failure cannot leave an untracked pushed core. */
+static bool isys_reserve(impact_system_t *is, struct ivp_environment *env, const ivp_fr_system_t *fs_system)
+{
+    memset(is, 0, sizeof(*is));
+    is->l_environment = env;
+    const ivp_allocator_t *allocator = ivp_env_get_allocator(env);
+    ivp_pvec_init_with_allocator(&is->i_s_pushed_cores, allocator);
+    ivp_pvec_init_with_allocator(&is->i_s_known_cores, allocator);
+    ivp_pvec_init_with_allocator(&is->i_s_pairs, allocator);
     int core_count = ivp_pvec_len(&fs_system->cores_of_friction_system);
     int pair_count = ivp_pvec_len(&fs_system->fr_pairs_of_objs);
-    if (!ivp_pvec_reserve(&is.i_s_pushed_cores, core_count) ||
-        !ivp_pvec_reserve(&is.i_s_known_cores, core_count) ||
-        !ivp_pvec_reserve(&is.i_s_pairs, pair_count)) {
-        ivp_pvec_clear(&is.i_s_pushed_cores);
-        ivp_pvec_clear(&is.i_s_known_cores);
-        ivp_pvec_clear(&is.i_s_pairs);
-        return;
+    if (ivp_pvec_reserve(&is->i_s_pushed_cores, core_count) &&
+        ivp_pvec_reserve(&is->i_s_known_cores, core_count) &&
+        ivp_pvec_reserve(&is->i_s_pairs, pair_count)) {
+        return true;
     }
+    isys_clear(is);
+    return false;
+}
+
+/* Deletes start_mindist when the system runs into its push limit. */
+static void isys_init_and_solve(impact_system_t *reserved, ivp_mindist_t *start_mindist, ivp_fr_system_t *fs_system,
+                                ivp_fr_core_pair_t *start_pair, ivp_contact_pt_t *start_fr_dist)
+{
+    impact_system_t is = *reserved;
     ivp_core_t *start_core0 = start_fr_dist->synapse[0].l_obj->physical_core;
     ivp_core_t *start_core1 = start_fr_dist->synapse[1].l_obj->physical_core;
     is.sum_of_pushes = 0;
@@ -1026,9 +1034,7 @@ static void isys_init_and_solve(ivp_mindist_t *start_mindist, ivp_fr_system_t *f
         dm->debug_imp_sys = false;
         fprintf(dm->out_deb_file, "\n");
     }
-    ivp_pvec_clear(&is.i_s_pushed_cores);
-    ivp_pvec_clear(&is.i_s_known_cores);
-    ivp_pvec_clear(&is.i_s_pairs);
+    isys_clear(&is);
 }
 
 /* ── IVP_Impact_Solver_Long_Term::do_impact_of_two_objects ─────────────── */
@@ -1047,15 +1053,9 @@ void ivp_impact_lt_do_impact_of_two_objects(ivp_mindist_t *mindist, ivp_object_t
     }
     ivp_contact_pt_t *my_fr_dist = ivp_mindist_try_to_generate_managed_friction(mindist, &affected_friction_system,
                                                                                 &having_new_dist, sim_u, true);
-    if (!my_fr_dist || !affected_friction_system) {
-        IVP_ASSERT(my_fr_dist && affected_friction_system);
-        return;
-    }
+    if (!my_fr_dist || !affected_friction_system) return;   /* out of memory */
     ivp_impact_solver_lt_t *imp_solve = my_fr_dist->tmp_contact_info;
-    if (!imp_solve) {
-        IVP_ASSERT(imp_solve);
-        return;
-    }
+    if (!imp_solve) return;
     ivp_fr_core_pair_t *pair = ivp_fr_system_find_pair_of_cores(affected_friction_system, core0, core1);
     if (!pair) {
         IVP_ASSERT(pair);
@@ -1069,12 +1069,14 @@ void ivp_impact_lt_do_impact_of_two_objects(ivp_mindist_t *mindist, ivp_object_t
     double d_time_since_last = ivp_time_diff(now_time, last_time);
     ivp_env_fire_pre_collision(env, imp_solve, d_time_since_last);
     if (ivp_env_object_deletion_is_deferred(env, obj0) || ivp_env_object_deletion_is_deferred(env, obj1)) return;
+    impact_system_t is;
+    if (!isys_reserve(&is, env, affected_friction_system)) return;
     ivp_core_t *impacteers[2];
     ivp_impact_lt_do_impact_long_term(imp_solve, impacteers, rescue_val_addon, my_fr_dist);
     ivp_vec3f_t speed_for_callback = imp_solve->speed;
     if (core1->physical_unmoveable) lvf_mult(&speed_for_callback, -1.0f);
     /* may delete mindist */
-    isys_init_and_solve(mindist, affected_friction_system, pair, my_fr_dist);
+    isys_init_and_solve(&is, mindist, affected_friction_system, pair, my_fr_dist);
     imp_solve->speed = speed_for_callback;
     ivp_env_fire_post_collision(env, imp_solve, d_time_since_last);
 }
@@ -1143,6 +1145,7 @@ ivp_contact_pt_t *ivp_mindist_try_to_generate_managed_friction(ivp_mindist_t *my
     ivp_fr_info_for_core_t *fr_info0 = ivp_core_moveable_core_has_friction_info(core0);
     ivp_fr_info_for_core_t *fr_info1;
     struct ivp_environment *my_env = ivp_core_env(core0);
+    bool fused_systems = false;
     bool gen_success;
     *associated_fs = NULL;
     *having_new = false;
@@ -1157,12 +1160,18 @@ ivp_contact_pt_t *ivp_mindist_try_to_generate_managed_friction(ivp_mindist_t *my
         *having_new = false;
         if (call_recalc_svals) {
             ivp_contact_pt_recalc_friction_s_vals(friction_dist);
+            if (!friction_dist->tmp_contact_info) return NULL;
             ivp_contact_pt_read_materials_for_contact_situation(friction_dist, friction_dist->tmp_contact_info);
         }
         return friction_dist;
     }
     if (call_recalc_svals) {
         ivp_contact_pt_recalc_friction_s_vals(friction_dist);
+        if (!friction_dist->tmp_contact_info) {
+            ivp_env_fire_friction_created(obj0->owner, friction_dist);   /* as its deletion is reported */
+            ivp_contact_pt_destroy(friction_dist);
+            return NULL;
+        }
         ivp_contact_pt_read_materials_for_contact_situation(friction_dist, friction_dist->tmp_contact_info);
     }
     ivp_env_fire_friction_created(obj0->owner, friction_dist);
@@ -1183,6 +1192,7 @@ ivp_contact_pt_t *ivp_mindist_try_to_generate_managed_friction(ivp_mindist_t *my
                             fr_sys0, fr_info1->l_friction_system)) {
                         goto allocation_failed;
                     }
+                    fused_systems = true;
                     fr_info1 = ivp_core_get_friction_info(core1, fr_sys0);
                     if (!fr_info1) goto allocation_failed;
                 }
@@ -1315,6 +1325,7 @@ ivp_contact_pt_t *ivp_mindist_try_to_generate_managed_friction(ivp_mindist_t *my
     return friction_dist;
 
 allocation_failed:
+    if (fused_systems) rollback.system->union_find_necessary = true;   /* no contact joins them */
     friction_attach_rollback(&rollback);
     *associated_fs = NULL;
     *having_new = false;
@@ -1345,15 +1356,24 @@ static void mindist_base_do_impact(ivp_mindist_t *md)
         return;
     }
     ivp_env_sim_mem_begin(env);
+    bool synchronized = true;
     for (int j = 0; j < 2; j++) {
         ivp_core_t *core = objects[j]->physical_core;
         if (IVP_MTIS_SIMULATED(core->movement_state) && !core->pinned) {
             ivp_core_synchronize_with_rot_z(core);
+            if (!core->old_sync_rot) synchronized = false;   /* out of memory */
         }
     }
     ivp_env_inc_mindist_event_timestamp_reference(env);
     ivp_env_begin_deferred_deletion(env);
-    ivp_impact_lt_do_impact_of_two_objects(md, objects[0], objects[1]);
+    if (synchronized) ivp_impact_lt_do_impact_of_two_objects(md, objects[0], objects[1]);
+    /* An impact that was given up (an object deleted by a listener, out of
+     * memory) leaves its cores synchronized; the reference lets them keep a
+     * pointer into the memory released here. */
+    for (int j = 0; j < 2; j++) {
+        ivp_core_t *core = objects[j]->physical_core;
+        if (core->old_sync_rot) ivp_core_undo_synchronize_rot_z(core);
+    }
     ivp_env_sim_mem_end(env);
     bool delete_current = ivp_env_get_defer_delete_mindist(env);
     ivp_env_set_current_mindist(env, previous_mindist);

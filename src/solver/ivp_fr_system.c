@@ -749,6 +749,7 @@ int ivp_fr_core_pair_check_all_fr_mindists_to_be_valid(ivp_fr_core_pair_t *pair,
         ivp_contact_pt_t *my_dist = cp_at(&pair->fr_dists, k);
         ivp_contact_pt_recalc_friction_s_vals(my_dist);
         ivp_impact_solver_lt_t *info = my_dist->tmp_contact_info;
+        if (!info) continue;   /* out of memory */
         ivp_contact_pt_read_materials_for_contact_situation(my_dist, info);
         if (info->friction_is_broken) {
             total_number_remaining--;
@@ -1784,6 +1785,7 @@ static void fs_split_friction_system(ivp_fr_system_t *fr_sys, ivp_core_t *split_
     return;
 
 prepare_failed:
+    fr_sys->union_find_necessary = true;   /* try again in the next PSI */
     while (ivp_pvec_len(&new_fr_sys->cores_of_friction_system) > 0) {
         ivp_core_t *added_core = core_at(
             &new_fr_sys->cores_of_friction_system,

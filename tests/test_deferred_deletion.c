@@ -7,6 +7,7 @@
  * object being deleted is a no-op.
  */
 #include "ivp_test.h"
+#include "ivp_test_fault_allocator.h"
 
 #include <ivp/controllers/ivp_actuator_check_dist.h>
 #include <ivp/controllers/ivp_actuator_spring.h>
@@ -416,6 +417,54 @@ IVP_TEST(controller_joins_and_splits_units_of_the_running_psi)
     }
 }
 
+static void count_assert(const char *expr, const char *file, int line, const char *func, const char *msg, void *ctx)
+{
+    (void)expr; (void)file; (void)line; (void)func; (void)msg;
+    ++*(int *)ctx;
+}
+
+/* An impact that runs out of memory is given up as a whole.  Debug builds
+ * report the lost memory with assertions. */
+IVP_TEST(impacts_survive_failed_allocations)
+{
+    int asserts = 0;
+    ivp_set_assert_handler(count_assert, &asserts);
+    for (int fail_at = 1;; fail_at++) {
+        ivp_test_fault_allocator_t fault;
+        ivp_test_fault_allocator_init(&fault, NULL);
+        ivp_environment_config_t cfg;
+        ivp_environment_config_init(&cfg);
+        cfg.allocator = &fault.allocator;
+        ivp_environment_t *env = ivp_environment_create(&cfg);
+        IVP_ASSERT_NOT_NULL(env);
+        ivp_object_t *o[4];
+        for (int i = 0; i < 4; i++) {
+            o[i] = make_ball(env, IVP_REAL(1.02) * (ivp_real_t)i);
+            IVP_ASSERT_NOT_NULL(o[i]);
+            ivp_object_enable_collision_detection(o[i], true);
+            const ivp_vec3r_t v = ivp_vec3r(IVP_REAL(3.0) - IVP_REAL(2.0) * (ivp_real_t)i,
+                                            IVP_REAL(0.1) * (ivp_real_t)i, IVP_REAL(0.0));
+            ivp_object_async_add_speed_ws(o[i], &v);
+        }
+        ivp_test_fault_allocator_reset(&fault, fail_at);
+        for (int step = 0; step < 20; step++) {
+            ivp_environment_simulate_one_psi(env);
+            for (int i = 0; i < 4; i++) {
+                IVP_ASSERT_NULL(o[i]->physical_core->old_sync_rot);
+                IVP_ASSERT_TRUE(isfinite((double)o[i]->physical_core->speed.k[0]));
+            }
+        }
+        const bool done = fault.attempts < fail_at;
+        ivp_test_fault_allocator_reset(&fault, INT_MAX);
+        ivp_environment_destroy(env);
+        if (done) {
+            IVP_ASSERT_TRUE(fail_at > 10);
+            break;
+        }
+    }
+    ivp_set_assert_handler(NULL, NULL);
+}
+
 int main(void)
 {
     IVP_REGISTER(deferred_deletion_callback_deletes_queued_object);
@@ -428,5 +477,6 @@ int main(void)
     IVP_REGISTER(listener_deletes_its_object_when_it_wakes_up);
     IVP_REGISTER(check_distance_event_deletes_an_object);
     IVP_REGISTER(controller_joins_and_splits_units_of_the_running_psi);
+    IVP_REGISTER(impacts_survive_failed_allocations);
     IVP_RUN_ALL();
 }

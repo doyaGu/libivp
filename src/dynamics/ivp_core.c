@@ -718,6 +718,7 @@ void ivp_core_synchronize_with_rot_z(ivp_core_t *core)
     IVP_ASSERT(core->old_sync_rot == NULL);
     ivp_old_sync_rot_t *info = (ivp_old_sync_rot_t *)ivp_env_sim_mem_alloc(env, sizeof(ivp_old_sync_rot_t));
     core->old_sync_rot = info;
+    if (!info) return;
     info->was_pushed_during_i_s = false;
     ivp_time_t current_time = ivp_env_get_current_time(env);
     IVP_IF(1)
