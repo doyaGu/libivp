@@ -85,6 +85,9 @@ typedef struct ew_tri_entry {
     const ivp_compact_ledge_t    *ledge;
     const ivp_compact_triangle_t *tri;
     uint32_t                      ledge_id;
+    uint32_t                      ledge_first;   /* first triangle of its ledge */
+    uint32_t                      first_edge;    /* its edges in the edge table */
+    uint32_t                      n_edges;
     uint32_t                      tri_offset;
     double                        p[3][3];
     double                        n[3];
@@ -162,6 +165,154 @@ static bool ew_aabb_overlap(const double amin[3], const double amax[3],
     return amin[0] <= bmax[0] + eps && amax[0] + eps >= bmin[0] &&
            amin[1] <= bmax[1] + eps && amax[1] + eps >= bmin[1] &&
            amin[2] <= bmax[2] + eps && amax[2] + eps >= bmin[2];
+}
+
+/* ── Finding triangles near a place ─────────────────────────────────────── */
+
+/* A median tree over the boxes of the triangles. What it finds comes in the order of
+ * the triangle table, so the result of the build does not depend on the tree. */
+typedef struct ew_near_item {
+    uint32_t key;
+    uint32_t tri;
+} ew_near_item_t;
+
+typedef struct ew_near_node {
+    double bmin[3];
+    double bmax[3];
+} ew_near_node_t;
+
+typedef struct ew_near {
+    const ew_tri_entry_t *tris;
+    uint32_t              count;
+    uint32_t              leaves;   /* power of two; node 1 is the root */
+    ew_near_item_t       *items;
+    ew_near_node_t       *nodes;
+    uint32_t             *hits;     /* three lists of `count` */
+} ew_near_t;
+
+enum { EW_NEAR_FACES, EW_NEAR_POINT, EW_NEAR_SAMPLE, EW_NEAR_LISTS };
+#define EW_NEAR_LEAF 4u
+#define EW_NEAR_MARGIN 2.0e-3   /* more than every tolerance of the exact tests */
+
+static int ew_cmp_near_item(const void *a, const void *b)
+{
+    const ew_near_item_t *ia = (const ew_near_item_t *)a, *ib = (const ew_near_item_t *)b;
+    if (ia->key != ib->key) return ia->key < ib->key ? -1 : 1;
+    return (ia->tri > ib->tri) - (ia->tri < ib->tri);
+}
+
+static int ew_cmp_u32(const void *a, const void *b)
+{
+    const uint32_t ua = *(const uint32_t *)a, ub = *(const uint32_t *)b;
+    return (ua > ub) - (ua < ub);
+}
+
+static uint32_t ew_spread_bits(uint32_t v)   /* of 10 */
+{
+    v = (v | (v << 16)) & 0x030000FFu;
+    v = (v | (v << 8)) & 0x0300F00Fu;
+    v = (v | (v << 4)) & 0x030C30C3u;
+    return (v | (v << 2)) & 0x09249249u;
+}
+
+static void ew_near_destroy(ew_near_t *near, const ivp_allocator_t *alloc)
+{
+    if (near->items) ivp_free(alloc, near->items, (size_t)near->count * sizeof(*near->items));
+    if (near->nodes) ivp_free(alloc, near->nodes, (size_t)near->leaves * 2u * sizeof(*near->nodes));
+    if (near->hits) {
+        ivp_free(alloc, near->hits, (size_t)near->count * (size_t)EW_NEAR_LISTS * sizeof(*near->hits));
+    }
+    memset(near, 0, sizeof(*near));
+}
+
+static bool ew_near_build(ew_near_t *near, const ew_tri_entry_t *tris, uint32_t count,
+                          const ivp_allocator_t *alloc)
+{
+    memset(near, 0, sizeof(*near));
+    near->tris = tris;
+    near->count = count;
+    near->leaves = 1u;
+    while ((uint64_t)near->leaves * EW_NEAR_LEAF < count) near->leaves *= 2u;
+    near->items = (ew_near_item_t *)ivp_alloc(alloc, (size_t)count * sizeof(*near->items));
+    near->nodes = (ew_near_node_t *)ivp_alloc(alloc, (size_t)near->leaves * 2u * sizeof(*near->nodes));
+    near->hits = (uint32_t *)ivp_alloc(alloc, (size_t)count * (size_t)EW_NEAR_LISTS * sizeof(*near->hits));
+    if (!near->items || !near->nodes || !near->hits) {
+        ew_near_destroy(near, alloc);
+        return false;
+    }
+
+    double lo[3] = { 1.0e300, 1.0e300, 1.0e300 }, hi[3] = { -1.0e300, -1.0e300, -1.0e300 };
+    for (uint32_t i = 0u; i < count; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            if (tris[i].bmin[c] < lo[c]) lo[c] = tris[i].bmin[c];
+            if (tris[i].bmax[c] > hi[c]) hi[c] = tris[i].bmax[c];
+        }
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t key = 0u;
+        for (int c = 0; c < 3; ++c) {
+            const double size = hi[c] - lo[c];
+            const double at = size > 0.0 ? (0.5 * (tris[i].bmin[c] + tris[i].bmax[c]) - lo[c]) / size : 0.0;
+            key |= ew_spread_bits((uint32_t)(at * 1023.0)) << c;
+        }
+        near->items[i].key = key;
+        near->items[i].tri = i;
+    }
+    qsort(near->items, (size_t)count, sizeof(*near->items), ew_cmp_near_item);
+
+    for (uint32_t n = 2u * near->leaves; n-- > 1u;) {
+        ew_near_node_t *node = &near->nodes[n];
+        for (int c = 0; c < 3; ++c) {
+            node->bmin[c] = 1.0e300;
+            node->bmax[c] = -1.0e300;
+        }
+        const uint32_t first = n >= near->leaves ? (n - near->leaves) * EW_NEAR_LEAF : 0u;
+        for (uint32_t k = 0u; k < (n >= near->leaves ? EW_NEAR_LEAF : 2u); ++k) {
+            const double *bmin, *bmax;
+            if (n < near->leaves) {
+                bmin = near->nodes[2u * n + k].bmin;
+                bmax = near->nodes[2u * n + k].bmax;
+            } else if (first + k < count) {
+                bmin = tris[near->items[first + k].tri].bmin;
+                bmax = tris[near->items[first + k].tri].bmax;
+            } else {
+                break;
+            }
+            for (int c = 0; c < 3; ++c) {
+                if (bmin[c] < node->bmin[c]) node->bmin[c] = bmin[c];
+                if (bmax[c] > node->bmax[c]) node->bmax[c] = bmax[c];
+            }
+        }
+    }
+    return true;
+}
+
+/* The triangles whose boxes touch the given one, ascending. Each `list` keeps its
+ * result until it is used again. */
+static const uint32_t *ew_near_find(const ew_near_t *near, int list, const double bmin[3],
+                                    const double bmax[3], uint32_t *out_count)
+{
+    uint32_t *out = near->hits + (size_t)list * near->count;
+    uint32_t stack[64], top = 0u, n = 0u;
+    stack[top++] = 1u;
+    while (top > 0u) {
+        const uint32_t at = stack[--top];
+        const ew_near_node_t *node = &near->nodes[at];
+        if (!ew_aabb_overlap(node->bmin, node->bmax, bmin, bmax, EW_NEAR_MARGIN)) continue;
+        if (at < near->leaves) {
+            stack[top++] = 2u * at;
+            stack[top++] = 2u * at + 1u;
+            continue;
+        }
+        const uint32_t first = (at - near->leaves) * EW_NEAR_LEAF;
+        for (uint32_t k = first; k < first + EW_NEAR_LEAF && k < near->count; ++k) {
+            const ew_tri_entry_t *t = &near->tris[near->items[k].tri];
+            if (ew_aabb_overlap(t->bmin, t->bmax, bmin, bmax, EW_NEAR_MARGIN)) out[n++] = near->items[k].tri;
+        }
+    }
+    qsort(out, (size_t)n, sizeof(*out), ew_cmp_u32);
+    *out_count = n;
+    return out;
 }
 
 /* Exact 2D polygon clip (Sutherland-Hodgman) of coplanar triangle `ta` against
@@ -285,12 +436,9 @@ static void ew_add_face_candidate_on_plane(ew_tri_entry_t *tris,
                                            const double cand_n[3],
                                            double cand_d)
 {
-    for (uint32_t ti = 0u; ti < tri_count; ++ti) {
+    for (uint32_t ti = ta->ledge_first; ti < tri_count && tris[ti].ledge_id == ta->ledge_id; ++ti) {
         ew_tri_entry_t *tw = &tris[ti];
-        if ((!tw->is_fully_internal && !tw->is_partially_internal) ||
-            tw->ledge_id != ta->ledge_id) {
-            continue;
-        }
+        if (!tw->is_fully_internal && !tw->is_partially_internal) continue;
         if (ivp_v3d_dot(tw->n, ta->n) < 0.999) continue;
         if (fabs(tw->plane_d - ta->plane_d) > 1.0e-3) continue;
         bool dup = false;
@@ -438,7 +586,8 @@ static bool ew_find_twin_exterior(const ew_tri_entry_t *tris,
     if (!ew_tri_outward_normal(ta->ledge, opp_tri, out_n, opp_p, NULL)) return false;
 
     const uint32_t opp_off = (uint32_t)((const char *)opp_tri - surf_base);
-    for (uint32_t ti = 0u; ti < primary_tri_count; ++ti) {
+    /* its twin is on the same ledge */
+    for (uint32_t ti = ta->ledge_first; ti < primary_tri_count && tris[ti].ledge_id == ta->ledge_id; ++ti) {
         if (tris[ti].tri_offset == opp_off) {
             return !tris[ti].is_fully_internal && !tris[ti].is_two_tri_back;
         }
@@ -499,11 +648,12 @@ static bool ew_tri_sector_at(const ew_tri_entry_t *t, const double p[3],
 
 /* Is `p`, a point of the plane of `t`, covered by a face of another ledge
  * which looks the other way? */
-static bool ew_point_is_occluded(const ew_tri_entry_t *tris, uint32_t tri_count,
-                                 const ew_tri_entry_t *t, const double p[3])
+static bool ew_point_is_occluded(const ew_near_t *near, const ew_tri_entry_t *t, const double p[3])
 {
-    for (uint32_t i = 0u; i < tri_count; ++i) {
-        const ew_tri_entry_t *o = &tris[i];
+    uint32_t n_near;
+    const uint32_t *list = ew_near_find(near, EW_NEAR_SAMPLE, p, p, &n_near);
+    for (uint32_t i = 0u; i < n_near; ++i) {
+        const ew_tri_entry_t *o = &near->tris[list[i]];
         double from[3], sweep;
         if (o->ledge_id == t->ledge_id || o->is_two_tri_back) continue;
         if (ivp_v3d_dot(o->n, t->n) > -0.999) continue;
@@ -516,12 +666,13 @@ static bool ew_point_is_occluded(const ew_tri_entry_t *tris, uint32_t tri_count,
  * exposed face around the point falls away below the plane, and the faces
  * in the plane do not end there. Seams also run into real corners and rims,
  * whose contacts must keep their own direction. */
-static bool ew_vertex_is_flat(const ew_tri_entry_t *tris, uint32_t tri_count,
-                              const double p[3], const double n[3])
+static bool ew_vertex_is_flat(const ew_near_t *near, const double p[3], const double n[3])
 {
     enum { SAMPLES = 16 };
-    for (uint32_t i = 0u; i < tri_count; ++i) {
-        const ew_tri_entry_t *t = &tris[i];
+    uint32_t n_near;
+    const uint32_t *list = ew_near_find(near, EW_NEAR_POINT, p, p, &n_near);
+    for (uint32_t i = 0u; i < n_near; ++i) {
+        const ew_tri_entry_t *t = &near->tris[list[i]];
         double from[3], turned[3], sweep;
         if (t->is_two_tri_back || t->is_fully_internal) continue;
         if (!ew_tri_sector_at(t, p, from, &sweep)) continue;
@@ -544,7 +695,7 @@ static bool ew_vertex_is_flat(const ew_tri_entry_t *tris, uint32_t tri_count,
                     q[c] = p[c] + reach * d[c];
                 }
                 if (ivp_v3d_dot(d, n) < -0.02 &&
-                    !ew_point_is_occluded(tris, tri_count, t, q)) {
+                    !ew_point_is_occluded(near, t, q)) {
                     return false;
                 }
             }
@@ -558,8 +709,8 @@ static bool ew_vertex_is_flat(const ew_tri_entry_t *tris, uint32_t tri_count,
             double d[3];
             for (int c = 0; c < 3; ++c) d[c] = cos(angle) * from[c] + sin(angle) * turned[c];
             bool continued = false;
-            for (uint32_t j = 0u; j < tri_count && !continued; ++j) {
-                const ew_tri_entry_t *o = &tris[j];
+            for (uint32_t j = 0u; j < n_near && !continued; ++j) {
+                const ew_tri_entry_t *o = &near->tris[list[j]];
                 double ofrom[3], oturned[3], osweep;
                 if (j == i || o->is_two_tri_back || o->is_fully_internal) continue;
                 if (!ew_tri_sector_at(o, p, ofrom, &osweep)) continue;
@@ -647,12 +798,15 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
         const ivp_compact_ledge_t *l = ledges.items[li];
         const int nt = ivp_ledge_get_n_triangles(l);
         const ivp_compact_triangle_t *ft = ivp_ledge_get_first_triangle(l);
+        const uint32_t ledge_first = tri_count;
         for (int ti = 0; ti < nt; ++ti) {
             ew_tri_entry_t *te = &tris[tri_count];
             memset(te, 0, sizeof(*te));
             te->ledge = l;
             te->tri = &ft[ti];
             te->ledge_id = li;
+            te->ledge_first = ledge_first;
+            te->first_edge = edge_count;
             te->is_primary = is_prim;
             te->tri_offset = is_prim ? (uint32_t)((const char *)&ft[ti] - surf_base) : 0u;
             te->is_two_tri_back = (nt == 2 && ti == 1);
@@ -705,6 +859,7 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
                     ee->dir[1] /= ee->len;
                     ee->dir[2] /= ee->len;
                     edge_count++;
+                    te->n_edges++;
                 }
             }
         }
@@ -721,12 +876,24 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
         return ivp_edge_weld_create_from_raw(surface, NULL, 0u, NULL, 0u, NULL, 0u, allocator, result);
     }
 
+    ew_near_t near;
+    if (!ew_near_build(&near, tris, tri_count, scratch)) {
+        ivp_free(scratch, tris, (size_t)total_tris * sizeof(*tris));
+        ivp_free(scratch, edges, (size_t)total_tris * 3u * sizeof(*edges));
+        ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
     /* Step 1: Compute exact 2D overlap area against opposing faces on different
      * ledges (including cross-tile neighbor ledges) to detect hidden internal
      * walls and partially occluded cliff/step faces. */
     for (uint32_t i = 0u; i < tri_count; ++i) {
         if (tris[i].is_two_tri_back) continue;
-        for (uint32_t j = 0u; j < tri_count; ++j) {
+        uint32_t n_near;
+        const uint32_t *list = ew_near_find(&near, EW_NEAR_FACES, tris[i].bmin, tris[i].bmax, &n_near);
+        for (uint32_t k = 0u; k < n_near; ++k) {
+            const uint32_t j = list[k];
             if (i == j || tris[j].is_two_tri_back || tris[i].ledge_id == tris[j].ledge_id) continue;
             if (ivp_v3d_dot(tris[i].n, tris[j].n) > -0.999) continue;
             if (fabs(tris[i].plane_d + tris[j].plane_d) > 1.0e-3) continue;
@@ -758,6 +925,7 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
         if (out_edges) ivp_free(scratch, out_edges, (size_t)primary_edge_count * sizeof(*out_edges));
         if (out_verts) ivp_free(scratch, out_verts, (size_t)primary_edge_count * 2u * sizeof(*out_verts));
         if (out_faces) ivp_free(scratch, out_faces, (size_t)primary_tri_count * sizeof(*out_faces));
+        ew_near_destroy(&near, scratch);
         ivp_free(scratch, tris, (size_t)total_tris * sizeof(*tris));
         ivp_free(scratch, edges, (size_t)total_tris * 3u * sizeof(*edges));
         ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
@@ -781,13 +949,15 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
             double twin_n[3];
             if (ew_find_twin_exterior(tris, primary_tri_count, ea, ta, surf_base, twin_n)) {
                 double best_coplanar_ov = 0.0;
-                for (uint32_t j = 0u; j < edge_count; ++j) {
-                    if (edges[j].ledge_id == ea->ledge_id) continue;
-                    const ew_tri_entry_t *tb = &tris[edges[j].tri_idx];
-                    if (tb->is_two_tri_back || tb->is_fully_internal) continue;
-                    double ov = 0.0;
-                    if (!ew_edges_collinear_overlap(ea, &edges[j], &ov)) continue;
-                    if (ivp_v3d_dot(twin_n, tb->n) >= 0.999) {
+                uint32_t n_near;
+                const uint32_t *list = ew_near_find(&near, EW_NEAR_FACES, ea->bmin, ea->bmax, &n_near);
+                for (uint32_t k = 0u; k < n_near; ++k) {
+                    const ew_tri_entry_t *tb = &tris[list[k]];
+                    if (tb->ledge_id == ea->ledge_id || tb->is_two_tri_back || tb->is_fully_internal) continue;
+                    if (ivp_v3d_dot(twin_n, tb->n) < 0.999) continue;
+                    for (uint32_t j = tb->first_edge; j < tb->first_edge + tb->n_edges; ++j) {
+                        double ov = 0.0;
+                        if (!ew_edges_collinear_overlap(ea, &edges[j], &ov)) continue;
                         if (ov > best_coplanar_ov) best_coplanar_ov = ov;
                     }
                 }
@@ -836,20 +1006,23 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
         double best_dot = -2.0;
         double best_ov = 0.0;
 
-        for (uint32_t j = 0u; j < edge_count; ++j) {
-            if (edges[j].ledge_id == ea->ledge_id) continue;
-            const ew_tri_entry_t *tb = &tris[edges[j].tri_idx];
-            if (tb->is_two_tri_back || tb->is_fully_internal) continue;
-            double ov = 0.0;
-            if (!ew_edges_collinear_overlap(ea, &edges[j], &ov)) continue;
-            const double d = ivp_v3d_dot(own_n, tb->n);
-            if (!found_nb || d > best_dot) {
-                found_nb = true;
-                best_dot = d;
-                best_ov = ov;
-                nb_n[0] = tb->n[0];
-                nb_n[1] = tb->n[1];
-                nb_n[2] = tb->n[2];
+        uint32_t n_near;
+        const uint32_t *list = ew_near_find(&near, EW_NEAR_FACES, ea->bmin, ea->bmax, &n_near);
+        for (uint32_t k = 0u; k < n_near; ++k) {
+            const ew_tri_entry_t *tb = &tris[list[k]];
+            if (tb->ledge_id == ea->ledge_id || tb->is_two_tri_back || tb->is_fully_internal) continue;
+            for (uint32_t j = tb->first_edge; j < tb->first_edge + tb->n_edges; ++j) {
+                double ov = 0.0;
+                if (!ew_edges_collinear_overlap(ea, &edges[j], &ov)) continue;
+                const double d = ivp_v3d_dot(own_n, tb->n);
+                if (!found_nb || d > best_dot) {
+                    found_nb = true;
+                    best_dot = d;
+                    best_ov = ov;
+                    nb_n[0] = tb->n[0];
+                    nb_n[1] = tb->n[1];
+                    nb_n[2] = tb->n[2];
+                }
             }
         }
         if (!found_nb) continue;
@@ -913,7 +1086,7 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
                 (uint16_t)ivp_edge_get_start_point_index(ivp_edge_get_next(ce))
             };
             for (int k = 0; k < 2; ++k) {
-                if (!ew_vertex_is_flat(tris, tri_count, k ? ea->b : ea->a, own_n)) continue;
+                if (!ew_vertex_is_flat(&near, k ? ea->b : ea->a, own_n)) continue;
                 ivp_welded_vertex_record_t *vr = &out_verts[n_out_verts++];
                 vr->ledge_offset = ledge_off;
                 vr->point_index = pids[k];
@@ -988,6 +1161,7 @@ static ivp_edge_weld_t *ew_build_impl(const ivp_compact_surface_t *surface,
     ivp_free(scratch, out_edges, (size_t)primary_edge_count * sizeof(*out_edges));
     ivp_free(scratch, out_verts, (size_t)primary_edge_count * 2u * sizeof(*out_verts));
     ivp_free(scratch, out_faces, (size_t)primary_tri_count * sizeof(*out_faces));
+    ew_near_destroy(&near, scratch);
     ivp_free(scratch, tris, (size_t)total_tris * sizeof(*tris));
     ivp_free(scratch, edges, (size_t)total_tris * 3u * sizeof(*edges));
     ivp_free(scratch, ledges.items, (size_t)ledges.cap * sizeof(*ledges.items));
