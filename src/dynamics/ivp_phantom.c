@@ -246,9 +246,80 @@ static void phantom_event_object_revived(ivp_listener_object_t *self, ivp_event_
     }
 }
 
+/* ── objects that change their core ────────────────────────────────────── */
+
+/* mindists of obj inside the phantom */
+static intptr_t phantom_count_mindists_of(const ivp_controller_phantom_t *c, const ivp_object_t *obj)
+{
+    intptr_t n = 0;
+    ivp_set_enumerator_t e;
+    ivp_set_enumerator_init(&e, &c->set_of_mindists.set);
+    const ivp_mindist_t *md;
+    while ((md = (const ivp_mindist_t *)ivp_set_enumerator_next(&e, &c->set_of_mindists.set)) != NULL) {
+        if (ivp_controller_phantom_get_other_object(c, md) == obj) n++;
+    }
+    return n;
+}
+
+void ivp_phantoms_object_leaves_core(ivp_environment_t *env, ivp_object_t *obj)
+{
+    ivp_core_t *core = obj->physical_core;
+    const bool core_dies = ivp_core_n_objects(core) <= 1;
+    for (ivp_controller_phantom_t *c = env->pl->phantoms_with_cores; c; c = c->next_with_cores) {
+        bool left = false;
+        if (c->set_of_sleeping_cores && ivp_set_find(c->set_of_sleeping_cores, core)) {
+            ivp_object_remove_listener_object(obj, ctrl_obj_listener(c));
+            if (core_dies) {
+                ivp_set_remove(c->set_of_sleeping_cores, core);
+                left = true;
+            }
+        }
+        const intptr_t x = (intptr_t)ivp_vhash_store_find(c->mindist_core_counter, core);
+        const intptr_t n = x ? phantom_count_mindists_of(c, obj) : 0;
+        if (n > 0 && x > n) {
+            ivp_vhash_store_change(c->mindist_core_counter, core, (void *)(x - n));
+        } else if (x && (n > 0 || core_dies)) {
+            (void)ivp_vhash_store_remove(c->mindist_core_counter, core);
+            ivp_set_active_remove(c->set_of_cores, core);
+            left = true;
+        }
+        if (left) fire_event_core_left(c, core);
+    }
+}
+
+void ivp_phantoms_object_entered_core(ivp_environment_t *env, ivp_object_t *obj)
+{
+    ivp_core_t *core = obj->physical_core;
+    for (ivp_controller_phantom_t *c = env->pl->phantoms_with_cores; c; c = c->next_with_cores) {
+        if (c->set_of_sleeping_cores && ivp_set_find(c->set_of_sleeping_cores, core)) {
+            ivp_object_add_listener_object(obj, ctrl_obj_listener(c));
+        }
+        const intptr_t n = phantom_count_mindists_of(c, obj);
+        if (n == 0) continue;
+        const intptr_t x = (intptr_t)ivp_vhash_store_find(c->mindist_core_counter, core);
+        if (x) {
+            ivp_vhash_store_change(c->mindist_core_counter, core, (void *)(x + n));
+            continue;
+        }
+        ivp_vhash_store_add(c->mindist_core_counter, core, (void *)n);
+        ivp_set_active_add(c->set_of_cores, core);
+        if (c->set_of_sleeping_cores && ivp_set_find(c->set_of_sleeping_cores, core)) {
+            ivp_controller_phantom_remove_sleeping_object(c, obj);
+        } else {
+            fire_event_core_entered(c, core);
+        }
+    }
+}
+
 static void controller_phantom_free_storage(ivp_controller_phantom_t *c)
 {
     const ivp_allocator_t *allocator = c->object->owner->allocator;
+    for (ivp_controller_phantom_t **link = &c->object->owner->pl->phantoms_with_cores; *link;
+         link = &(*link)->next_with_cores) {
+        if (*link != c) continue;
+        *link = c->next_with_cores;
+        break;
+    }
     if (c->mindist_core_counter) {
         ivp_vhash_store_destroy(c->mindist_core_counter);
         ivp_free(allocator, c->mindist_core_counter, sizeof(*c->mindist_core_counter));
@@ -323,6 +394,8 @@ static ivp_controller_phantom_t *controller_phantom_create(ivp_object_t *object,
             ivp_set_init(c->set_of_sleeping_cores, alloc, 16);
             if (!c->set_of_sleeping_cores->hash.elems) goto fail;
         }
+        c->next_with_cores = object->owner->pl->phantoms_with_cores;
+        object->owner->pl->phantoms_with_cores = c;
     }
 
     /* obj->controller_phantom is assigned after construction (as in

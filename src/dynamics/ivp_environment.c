@@ -70,6 +70,7 @@
 #include "controllers/ivp_character_internal.h"
 #endif
 #include "controllers/ivp_controller_system.h"
+#include "controllers/ivp_core_sets_internal.h"
 #include "events/ivp_event_system.h"
 #include "math/ivp_x87.h"
 #include "solver/ivp_friction_internal.h"
@@ -1681,6 +1682,61 @@ void ivp_env_reattach_controllers(ivp_environment_t *env, ivp_core_t *core)
     }
 }
 
+/* Independent controllers know their cores by an object of each.  When that
+ * object leaves a core that stays, another object of the core takes over. */
+static void env_slots_object_leaves_core(ivp_environment_t *env, const ivp_object_t *obj)
+{
+    const ivp_core_t *core = obj->physical_core;
+    const ivp_object_t *heir = NULL;
+    for (int i = 0; i < ivp_core_n_objects(core) && !heir; i++) {
+        if (ivp_core_object_at(core, i) != obj) heir = ivp_core_object_at(core, i);
+    }
+    if (!heir) return;
+    const ivp_object_handle_t old = ivp_environment_get_object_handle(obj);
+    ivp_controller_system_t *cs = env_controller_system(env);
+    ivp_object_system_t *os = env_object_system(env);
+    for (int i = 0; i < ivp_controller_system_count(cs); i++) {
+        ivp_controller_slot_t *slot = ivp_controller_system_get_at(cs, i);
+        if (!slot || slot->mode != IVP_CONTROLLER_INDEPENDENT || slot->run_for_all_cores) continue;
+        int index = -1;
+        bool has_other = false;
+        for (int k = 0; k < slot->associated_count; k++) {
+            const ivp_object_handle_t h = slot->associated_handles[k];
+            if (h.slot == old.slot && h.generation == old.generation) {
+                index = k;
+                continue;
+            }
+            const ivp_object_t *o = ivp_object_system_get_by_handle(os, h);
+            if (o && o->physical_core == core) has_other = true;
+        }
+        if (index < 0) continue;
+        if (has_other) (void)ivp_controller_slot_remove_associated_handle(slot, old);
+        else slot->associated_handles[index] = ivp_environment_get_object_handle(heir);
+    }
+}
+
+void ivp_env_object_leaves_core(ivp_environment_t *env, ivp_object_t *obj)
+{
+    ivp_phantoms_object_leaves_core(env, obj);
+    ivp_core_t *core = obj->physical_core;
+    if (ivp_core_n_objects(core) > 1) {
+        env_slots_object_leaves_core(env, obj);
+        return;
+    }
+    ivp_pvec_t *v = &env->pl->global_object_listeners;
+    for (int i = ivp_pvec_len(v) - 1; i >= 0; i--) {
+        if (i >= ivp_pvec_len(v)) continue;
+        ivp_listener_object_t *l = (ivp_listener_object_t *)ivp_pvec_at(v, i);
+        ivp_attacher_to_cores_core_replaced(l, core);
+        ivp_forcefield_core_replaced(l, core);
+    }
+}
+
+void ivp_env_object_entered_core(ivp_environment_t *env, ivp_object_t *obj)
+{
+    ivp_phantoms_object_entered_core(env, obj);
+}
+
 static bool slot_ctrl_set_all_cores(ivp_environment_t *env,
                                     ivp_controller_slot_t *slot)
 {
@@ -3260,6 +3316,8 @@ static void env_delete_object_now(ivp_environment_t *env, ivp_object_t *obj, boo
             (void)ivp_pvec_remove_if_present(
                 &slot->controlled_cores, obj->physical_core);
         }
+    } else if (obj->physical_core) {
+        env_slots_object_leaves_core(env, obj);
     }
     ivp_object_pipeline_destroy(env, obj);
     if (obj->parent_cluster) ivp_cluster_remove_child(obj->parent_cluster, obj); /* ~IVP_Object */

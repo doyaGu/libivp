@@ -14,6 +14,7 @@
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/dynamics/ivp_core.h>
+#include <ivp/dynamics/ivp_merge_core.h>
 #include <ivp/dynamics/ivp_object_attach.h>
 #include <ivp/controllers/ivp_attacher_to_cores.h>
 #include <ivp/controllers/ivp_forcefield.h>
@@ -518,6 +519,97 @@ IVP_TEST(buoyancy_attacher_more_than_64_cores) {
     ivp_environment_destroy(env);
 }
 
+/* ── objects that change their core ───────────────────────────────────── */
+
+IVP_TEST(core_sets_forget_replaced_cores) {
+    g_created = g_deleted = g_attacher_deleted = 0;
+    ivp_environment_t *env = make_env(false);
+    ivp_object_t *o[4];
+    ivp_set_active_t set;
+    ivp_set_active_init(&set, NULL, 16);
+    for (int i = 0; i < 4; i++) {
+        o[i] = make_ball(env, IVP_REAL(3.0) * (ivp_real_t)i, IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_set_active_add(&set, o[i]->physical_core);
+    }
+    ivp_attacher_to_cores_t a;
+    IVP_ASSERT_TRUE(ivp_attacher_to_cores_init(&a, env, &set, &cnt_class, NULL));
+    ivp_forcefield_state_t ff;
+    ivp_vec3r_t acc = ivp_vec3r(IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_forcefield_state_init(&ff, IVP_FORCEFIELD_CONSTANT, &acc);
+    IVP_ASSERT_TRUE(ivp_forcefield_attach_set(&ff, env, &set, false));
+
+    /* the core of o[1] is deleted */
+    ivp_object_attach_object(o[0], o[1], IVP_OBJECT_ATTACH_CURRENT_DISTANCE);
+    IVP_ASSERT_EQ(ivp_set_count(&set.set), 3);
+    IVP_ASSERT_EQ(ivp_attacher_to_cores_count(&a), 3);
+    IVP_ASSERT_EQ(ivp_pvec_len(&ff.attached_cores), 3);
+    IVP_ASSERT_EQ(g_deleted, 1);
+
+    /* the cores of o[2] and o[3] are deleted */
+    ivp_object_t *pair[2] = { o[2], o[3] };
+    IVP_ASSERT_TRUE(ivp_object_disable_simulation(o[2]));
+    IVP_ASSERT_TRUE(ivp_object_disable_simulation(o[3]));
+    IVP_ASSERT_TRUE(ivp_environment_merge_objects(env, pair, 2));
+    IVP_ASSERT_EQ(ivp_set_count(&set.set), 1);
+    IVP_ASSERT_EQ(ivp_attacher_to_cores_count(&a), 1);
+    IVP_ASSERT_EQ(ivp_pvec_len(&ff.attached_cores), 1);
+    IVP_ASSERT_EQ(g_deleted, 3);
+    step(env, 3);
+    IVP_ASSERT_NEAR(o[0]->physical_core->speed.k[0], DT60 * IVP_REAL(3.0), LTOL);
+    IVP_ASSERT_NEAR(o[2]->physical_core->speed.k[0], IVP_REAL(0.0), LTOL);
+
+    ivp_attacher_to_cores_destroy(&a);
+    ivp_forcefield_destroy(&ff);
+    IVP_ASSERT_EQ(g_created, g_deleted);
+    ivp_set_active_destroy(&set);
+    ivp_environment_destroy(env);
+}
+
+/* The set knows cores; the controller follows them by one object of each. */
+IVP_TEST(forcefield_outlives_an_object_of_a_shared_core) {
+    for (int leave = 0; leave < 2; leave++) {   /* deleted, detached */
+        ivp_environment_t *env = make_env(false);
+        ivp_object_t *a = make_ball(env, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_object_t *b = make_ball(env, IVP_REAL(3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_object_attach_object(a, b, IVP_OBJECT_ATTACH_CURRENT_DISTANCE);
+        ivp_core_t *core = a->physical_core;
+        ivp_set_active_t set;
+        ivp_set_active_init(&set, NULL, 16);
+        ivp_set_active_add(&set, core);
+        ivp_forcefield_state_t ff;
+        ivp_vec3r_t acc = ivp_vec3r(IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0));
+        ivp_forcefield_state_init(&ff, IVP_FORCEFIELD_CONSTANT, &acc);
+        IVP_ASSERT_TRUE(ivp_forcefield_attach_set(&ff, env, &set, false));
+
+        if (leave == 0) {
+            ivp_environment_destroy_object(env, a);
+        } else {
+            ivp_object_template_t t;
+            ivp_object_template_init(&t);
+            t.extra_radius = IVP_REAL(0.5);
+            ivp_object_detach_object(a, &t);
+        }
+        IVP_ASSERT_TRUE(b->physical_core == core);
+        ivp_object_change_unmovable(b, true);
+        step(env, 1);
+        ivp_object_change_unmovable(b, false);
+        ivp_vec3r_set_zero(&core->speed);
+        ivp_object_ensure_in_simulation(b);
+        step(env, 4);
+        const double v = (double)core->speed.k[0];
+        IVP_ASSERT_TRUE(v > 2.5 * (double)DT60);
+
+        /* the field lets go of the core */
+        ivp_set_active_remove(&set, core);
+        step(env, 3);
+        IVP_ASSERT_NEAR((double)core->speed.k[0], v, 1e-6);
+
+        ivp_forcefield_destroy(&ff);
+        ivp_set_active_destroy(&set);
+        ivp_environment_destroy(env);
+    }
+}
+
 IVP_TEST(more_than_64_cores_rejoin_their_controller) {
     ivp_environment_t *env = make_env(false);
     ivp_set_active_t set;
@@ -583,6 +675,8 @@ int main(void) {
     IVP_REGISTER(buoyancy_attacher_deleted_with_set);
     IVP_REGISTER(buoyancy_more_than_64_cores);
     IVP_REGISTER(buoyancy_attacher_more_than_64_cores);
+    IVP_REGISTER(core_sets_forget_replaced_cores);
+    IVP_REGISTER(forcefield_outlives_an_object_of_a_shared_core);
     IVP_REGISTER(more_than_64_cores_rejoin_their_controller);
     IVP_REGISTER(buoyancy_of_a_ball_without_radius_stays_finite);
     IVP_RUN_ALL();

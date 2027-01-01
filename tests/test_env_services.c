@@ -9,6 +9,8 @@
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/dynamics/ivp_phantom.h>
+#include <ivp/dynamics/ivp_merge_core.h>
+#include <ivp/dynamics/ivp_object_attach.h>
 #include <ivp/events/ivp_listener_object.h>
 #include <ivp/events/ivp_listener_collision.h>
 #include <ivp/dynamics/ivp_universe_manager.h>
@@ -148,6 +150,66 @@ IVP_TEST(phantom_reports_ball_passing_through)
     IVP_ASSERT_EQ(pc.deleted, 1);
     ivp_environment_destroy(env);
     ivp_compact_surface_free(NULL, surf);
+}
+
+IVP_TEST(phantom_follows_objects_to_another_core)
+{
+    for (int merge = 0; merge < 2; merge++) {
+        ivp_environment_t *env = make_env();
+        ivp_surman_polygon_t sm;
+        ivp_compact_surface_t *surf = NULL;
+        ivp_object_t *box = make_static_box(env, &sm, &surf);
+        ivp_template_phantom_t pt;
+        ivp_template_phantom_init(&pt);
+        pt.manage_intruding_cores = true;
+        pt.manage_sleeping_cores = true;
+        ivp_controller_phantom_t *ph = ivp_object_convert_to_phantom(box, &pt);
+        IVP_ASSERT_TRUE(ph != NULL);
+        phantom_counter_t pc;
+        phantom_counter_init(&pc);
+        ivp_controller_phantom_add_listener(ph, &pc.base);
+
+        ivp_object_t *a = make_ball(env, IVP_REAL(-0.6), IVP_REAL(0.0));
+        ivp_object_t *b = make_ball(env, IVP_REAL(0.6), IVP_REAL(0.0));
+        for (int i = 0; i < 5; i++) ivp_environment_simulate_one_psi(env);
+        const ivp_set_t *cores = &ivp_controller_phantom_get_intruding_cores(ph)->set;
+        IVP_ASSERT_EQ(ivp_set_count(cores), 2);
+        IVP_ASSERT_EQ(pc.core_entered, 2);
+
+        if (merge) {
+            ivp_object_t *pair[2] = { a, b };
+            IVP_ASSERT_TRUE(ivp_object_disable_simulation(a));
+            IVP_ASSERT_TRUE(ivp_object_disable_simulation(b));
+            IVP_ASSERT_TRUE(ivp_environment_merge_objects(env, pair, 2));
+            IVP_ASSERT_TRUE(a->physical_core == b->physical_core);
+        } else {
+            ivp_object_attach_object(a, b, IVP_OBJECT_ATTACH_CURRENT_DISTANCE);
+            IVP_ASSERT_EQ(ivp_set_count(cores), 1);
+            IVP_ASSERT_TRUE(ivp_set_find(cores, a->physical_core) != NULL);
+            IVP_ASSERT_EQ(pc.core_left, 1);
+            for (int i = 0; i < 5; i++) ivp_environment_simulate_one_psi(env);
+            ivp_object_template_t t;
+            ivp_object_template_init(&t);
+            t.extra_radius = IVP_REAL(0.5);
+            ivp_object_detach_object(b, &t);
+            IVP_ASSERT_TRUE(a->physical_core != b->physical_core);
+        }
+        for (int i = 0; i < 5; i++) ivp_environment_simulate_one_psi(env);
+        /* every core of the set is the core of one of the objects */
+        ivp_set_enumerator_t e;
+        ivp_set_enumerator_init(&e, cores);
+        const ivp_core_t *core;
+        while ((core = (const ivp_core_t *)ivp_set_enumerator_next(&e, cores)) != NULL) {
+            IVP_ASSERT_TRUE(core == a->physical_core || core == b->physical_core);
+        }
+
+        ivp_environment_destroy_object(env, box);
+        IVP_ASSERT_EQ(pc.core_entered, pc.core_left);
+        IVP_ASSERT_EQ(pc.deleted, 1);
+        for (int i = 0; i < 5; i++) ivp_environment_simulate_one_psi(env);
+        ivp_environment_destroy(env);
+        ivp_compact_surface_free(NULL, surf);
+    }
 }
 
 IVP_TEST(phantom_builds_all_optional_tracking_storage)
@@ -612,6 +674,7 @@ IVP_TEST(independent_controller_removal_preserves_actuator_order)
 int main(void)
 {
     IVP_REGISTER(phantom_reports_ball_passing_through);
+    IVP_REGISTER(phantom_follows_objects_to_another_core);
     IVP_REGISTER(phantom_builds_all_optional_tracking_storage);
     IVP_REGISTER(object_listeners_global_and_private);
     IVP_REGISTER(collision_listeners_unlimited_and_event_fields);

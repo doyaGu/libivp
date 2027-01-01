@@ -6,6 +6,7 @@
 #include <ivp/base/ivp_allocator.h>
 #include <ivp/base/ivp_assert.h>
 
+#include "controllers/ivp_core_sets_internal.h"
 #include "dynamics/ivp_env_internal.h"
 #include "dynamics/ivp_sim_internal.h"
 
@@ -215,8 +216,7 @@ static void attacher_pset_is_going_to_be_deleted(void *ctx, ivp_set_active_t *se
 }
 
 /* The last object's deletion retires its core.  Remove it from the active
- * set while it is still valid; explicit core replacement APIs still require
- * callers to update their core sets. */
+ * set while it is still valid. */
 static void attacher_object_deleted(ivp_listener_object_t *l, ivp_event_object_t *ev)
 {
     ivp_attacher_to_cores_t *a = attacher_of_listener(l);
@@ -224,6 +224,14 @@ static void attacher_object_deleted(ivp_listener_object_t *l, ivp_event_object_t
     ivp_core_t *core = ev->real_object->physical_core;
     if (!core || ivp_pvec_len(&core->objects) > 1) return;   /* the core outlives the object */
     attacher_remove_core_from_set(a, core);
+}
+
+/* The same when its last object moves to another core. */
+void ivp_attacher_to_cores_core_replaced(ivp_listener_object_t *l, ivp_core_t *core)
+{
+    if (l->event_object_deleted != attacher_object_deleted) return;
+    ivp_attacher_to_cores_t *a = attacher_of_listener(l);
+    if (a->environment) attacher_remove_core_from_set(a, core);
 }
 
 static void attacher_object_created(ivp_listener_object_t *l, ivp_event_object_t *ev)

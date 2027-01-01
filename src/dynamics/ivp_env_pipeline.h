@@ -155,6 +155,7 @@ typedef struct ivp_env_pipeline {
     ivp_draw_vector_debug_t *draw_vectors;
 
     bool                     discovery_all_anchors; /* see ivp_environment_discovery_reports_all_anchors */
+    struct ivp_controller_phantom *phantoms_with_cores; /* linked by next_with_cores */
 #if IVP_ENABLE_SOFTBODY
     /* Lazy native soft-body & priority-460 multiphysics coupling manager
      * (remains NULL until the first ivp_softbody_create call). */
@@ -202,5 +203,16 @@ bool ivp_env_attach_default_controllers(ivp_environment_t *env, ivp_core_t *core
 /* Gives a core that moves again the controllers it lost when it became
  * unmoveable. */
 void ivp_env_reattach_controllers(ivp_environment_t *env, ivp_core_t *core);
+
+/* attach_object, detach_object and merge_objects give an object another
+ * core.  The first is called while the object still has its old core, the
+ * second when it is linked to the new one.  Active sets of cores, phantoms
+ * and controllers follow the object, so none keeps a core that is deleted
+ * with its last object (the reference leaves it in them). */
+void ivp_env_object_leaves_core(ivp_environment_t *env, ivp_object_t *obj);
+void ivp_env_object_entered_core(ivp_environment_t *env, ivp_object_t *obj);
+/* the phantom part (ivp_phantom.c) */
+void ivp_phantoms_object_leaves_core(ivp_environment_t *env, ivp_object_t *obj);
+void ivp_phantoms_object_entered_core(ivp_environment_t *env, ivp_object_t *obj);
 
 #endif /* IVP_ENV_PIPELINE_H */

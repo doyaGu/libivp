@@ -422,8 +422,10 @@ bool ivp_environment_merge_objects(ivp_environment_t *env, ivp_object_t *const *
         ivp_core_delete(&merged_core_for_all->core);
         return false;
     }
+    ivp_env_begin_deferred_deletion(env);   /* listeners are called below */
     for (int i = 0; i < n_objs; i++) {
         my_obj = objs_to_merge[i];
+        ivp_env_object_leaves_core(env, my_obj);
         /* if (IVP_MTIS_SIMULATED(old_core->movement_state)): the reference has
          * the stop_physical_movement / remove_sim_core calls commented out */
         merge_all_objs.cores[i] = my_obj->physical_core;
@@ -444,9 +446,11 @@ bool ivp_environment_merge_objects(ivp_environment_t *env, ivp_object_t *const *
     IVP_ASSERT(!IVP_MTIS_SIMULATED(merge_all_objs.movement_type));
     ivp_core_calc_next_psi_matrix_zero_speed(&merged_core_for_all->core, &es);
 
+    for (int i = 0; i < n_objs; i++) ivp_env_object_entered_core(env, objs_to_merge[i]);
     for (int i = 0; i < n_objs; i++) ivp_core_delete(merge_all_objs.cores[i]);   /* delete cores[i] */
     ivp_free(env->allocator, merge_all_objs.cores,
              (size_t)n_objs * sizeof(ivp_core_t *));
+    ivp_env_end_deferred_deletion(env);
 
     return true;
 }

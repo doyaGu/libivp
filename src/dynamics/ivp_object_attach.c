@@ -28,6 +28,7 @@ void ivp_object_attach_object(ivp_object_t *parent, ivp_object_t *attached_objec
         if (n_objects == INT_MAX || !ivp_pvec_reserve(&ncore->objects, n_objects + 1)) return;
     }
     struct ivp_environment *env = parent->owner;
+    ivp_env_begin_deferred_deletion(env);   /* listeners are called below */
     D max_dist = (D)max_distance_attached_object_to_parent;
     if (max_dist < (D)0.0f) {
         /* take current distance */
@@ -62,20 +63,26 @@ void ivp_object_attach_object(ivp_object_t *parent, ivp_object_t *attached_objec
     }
 
     /* exchange cores */
+    if (old_core != ncore) ivp_env_object_leaves_core(env, attached_object);
     ivp_core_unlink_obj_from_core_and_maybe_destroy(old_core, attached_object);
     attached_object->physical_core = ncore;
     attached_object->friction_core = ncore;
     attached_object->original_core = ncore;
     bool linked = ivp_core_core_add_link_to_obj(ncore, attached_object);
     IVP_ASSERT(linked);
-    if (!linked) return;   /* capacity was reserved above (or released by unlinking this core) */
+    if (!linked) {   /* capacity was reserved above (or released by unlinking this core) */
+        ivp_env_end_deferred_deletion(env);
+        return;
+    }
     attached_object->object_movement_state = parent->object_movement_state;
+    if (old_core != ncore) ivp_env_object_entered_core(env, attached_object);
 
     /* position object */
     (void)ivp_object_reposition_object_Ros(NULL, attached_object, &q_world_f_object, &shift_world_f_object, false);
 
     /* now update radius */
     ivp_core_values_changed_recalc_redundants(ncore);
+    ivp_env_end_deferred_deletion(env);
 }
 
 void ivp_object_detach_object(ivp_object_t *attached_object, const ivp_object_template_t *t)
@@ -130,6 +137,7 @@ void ivp_object_detach_object(ivp_object_t *attached_object, const ivp_object_te
     }
     {   /* get rid of old core */
         int n_objs = ivp_core_n_objects(old_core);
+        ivp_env_object_leaves_core(env, attached_object);
         ivp_core_unlink_obj_from_core_and_maybe_destroy(old_core, attached_object);
         if (n_objs <= 1) old_core = NULL;   /* mark core as deleted */
         if (old_core) ivp_core_values_changed_recalc_redundants(old_core);
@@ -144,6 +152,7 @@ void ivp_object_detach_object(ivp_object_t *attached_object, const ivp_object_te
         if (t->client_data) attached_object->client_data = t->client_data;
         attached_object->extra_radius = (float)t->extra_radius;
         ivp_object_init_object_core(attached_object, t);
+        ivp_env_object_entered_core(env, attached_object);
     }
 
     /* set the new speed for next psi and wakeup object */

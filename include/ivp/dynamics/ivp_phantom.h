@@ -73,6 +73,7 @@ struct ivp_controller_phantom {
     ivp_set_t         *set_of_sleeping_cores;  /* NULL unless manage_sleeping_cores */
     void              *object_listener;        /* internal IVP_Listener_Object */
     void              *client_data;            /* for use by game code */
+    struct ivp_controller_phantom *next_with_cores; /* internal: phantoms of the environment that track cores */
 };
 
 /* IVP_Real_Object::convert_to_phantom (tmpl may be NULL = defaults) */

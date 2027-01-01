@@ -8,6 +8,7 @@
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/dynamics/ivp_environment.h>
 #include "controllers/ivp_controller_ref.h"
+#include "controllers/ivp_core_sets_internal.h"
 #include <string.h>
 
 #include "dynamics/ivp_env_internal.h"
@@ -138,6 +139,13 @@ static void ff_object_deleted(ivp_listener_object_t *l, ivp_event_object_t *ev)
     ivp_core_t *core = ev->real_object->physical_core;
     if (!core || ivp_pvec_len(&core->objects) > 1) return;   /* the core outlives the object */
     ff_core_is_going_to_be_deleted(state, core);
+}
+
+void ivp_forcefield_core_replaced(ivp_listener_object_t *l, ivp_core_t *core)
+{
+    if (l->event_object_deleted != ff_object_deleted) return;
+    ivp_forcefield_state_t *state = ff_of_listener(l);
+    if (state->environment) ff_core_is_going_to_be_deleted(state, core);
 }
 
 /* The environment deletes all its cores: handle them now, while the

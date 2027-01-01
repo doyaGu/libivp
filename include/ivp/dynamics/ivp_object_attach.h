@@ -10,7 +10,11 @@
  *   - attach_object does not remove the attached object's contact points; if
  *     its old core is deleted (it was the core's only object) while friction
  *     systems still use that core, the reference keeps dangling pointers.
- *     Attach objects without contact points.
+ *     Attach objects without contact points;
+ *   - attached, the object leaves its old core.  When the core has no other
+ *     object it is deleted, and it leaves every set of cores (force fields,
+ *     ivp_attacher_to_cores_t, phantoms).  The parent's core does not take
+ *     its place in the sets of the application;
  *   - detach_object sets extra_radius = tmpl->extra_radius, so a detached
  *     ball's collision radius becomes the template's extra radius (the ball
  *     radius is not added back as IVP_Ball's constructor does).
