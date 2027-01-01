@@ -2798,8 +2798,6 @@ ivp_environment_t *ivp_environment_create(const ivp_environment_config_t *config
     return env;
 }
 
-static void env_remove_controllers_of_object(ivp_environment_t *env, ivp_object_t *obj);
-
 /* IVP_Environment ctor: create a static ball (not in the object list) */
 static bool env_create_static_object(ivp_environment_t *env)
 {
@@ -3096,15 +3094,17 @@ ivp_object_handle_t ivp_environment_get_object_handle(const ivp_object_t *obj)
  * with an object it is anchored to (IVP_Anchor::object_is_going_to_be_deleted
  * -> anchor_will_be_deleted_event).  libivp controllers that act on a fixed
  * set of objects (dependent controllers) are unregistered when one of their
- * objects is deleted; their state structs belong to the caller. */
-static void env_remove_controllers_of_object(ivp_environment_t *env, ivp_object_t *obj)
+ * objects is deleted; their state structs belong to the caller.  Removes up
+ * to DOOMED_MAX of them; true when more may be left. */
+static bool env_remove_some_controllers_of_object(ivp_environment_t *env, ivp_object_t *obj)
 {
+    enum { DOOMED_MAX = 64 };
     ivp_controller_system_t *cs = env_controller_system(env);
     ivp_object_handle_t oh = ivp_environment_get_object_handle(obj);
-    ivp_controller_handle_t doomed[64];
+    ivp_controller_handle_t doomed[DOOMED_MAX];
     int n_doomed = 0;
     const bool core_dies = obj->physical_core && ivp_core_n_objects(obj->physical_core) <= 1;
-    for (int i = 0; i < ivp_controller_system_count(cs) && n_doomed < 64; i++) {
+    for (int i = 0; i < ivp_controller_system_count(cs) && n_doomed < DOOMED_MAX; i++) {
         ivp_controller_slot_t *slot = ivp_controller_system_get_at(cs, i);
         if (!slot || slot->mode != IVP_CONTROLLER_DEPENDENT) continue;
         /* the object's core is deleted with it (last object of the core) */
@@ -3127,7 +3127,11 @@ static void env_remove_controllers_of_object(ivp_environment_t *env, ivp_object_
         if (uses) doomed[n_doomed++] = slot->handle;
     }
     /* actuators / constraints remove themselves silently (ivp_actuator.cxx:209) */
-    for (int i = 0; i < n_doomed; i++) (void)ivp_environment_remove_dependent_controller(env, doomed[i], true);
+    int n_removed = 0;
+    for (int i = 0; i < n_doomed; i++) {
+        if (ivp_environment_remove_dependent_controller(env, doomed[i], true)) n_removed++;
+    }
+    return n_doomed == DOOMED_MAX && n_removed > 0;
 }
 
 bool ivp_environment_discovery_reports_all_anchors(const ivp_environment_t *env)
@@ -3152,9 +3156,8 @@ static void env_delete_object_now(ivp_environment_t *env, ivp_object_t *obj, boo
 #if IVP_ENABLE_CHARACTER
     if (env->pl->char_system) ivp_char_system_on_object_deleted(env, obj);
 #endif
-    env_remove_controllers_of_object(env, obj);
-    /* clear_internal_references: anchors of actuators that stay registered
-     * (more than 64 controllers of the object) leave the object */
+    while (env_remove_some_controllers_of_object(env, obj)) {}
+    /* clear_internal_references: any anchor still linked leaves the object */
     while (obj->anchors) ivp_anchor_unlink(obj->anchors);
     ivp_object_pipeline_clear_references(env, obj);
     fire_object_event_global(env, obj, OBJ_EV_DELETED);     /* global 'object deleted' */

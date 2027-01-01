@@ -365,6 +365,32 @@ IVP_TEST(actuator_anchor_unlinked_when_object_deleted) {
     ivp_environment_destroy(env);
 }
 
+/* Every actuator goes with its object, however many there are. */
+IVP_TEST(deleted_object_takes_all_its_controllers) {
+    enum { COUNT = 150 };
+    static ivp_spring_state_t springs[COUNT];
+    ivp_environment_t *env = create_test_env();
+    ivp_object_t *a = create_test_object(env, IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_object_t *b = create_test_object(env, IVP_REAL(3.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_vec3r_t zero = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    ivp_controller_handle_t handles[COUNT];
+    for (int i = 0; i < COUNT; i++) {
+        ivp_spring_state_setup(&springs[i], a, &zero, b, &zero, IVP_REAL(1.0), IVP_REAL(0.1), IVP_REAL(3.0));
+        handles[i] = ivp_environment_add_controller(env, 0, ivp_controller_spring, &springs[i]);
+        IVP_ASSERT_TRUE(ivp_controller_handle_is_valid(handles[i]));
+    }
+    ivp_environment_simulate_one_psi(env);
+    ivp_environment_destroy_object(env, a);
+    for (int i = 0; i < COUNT; i++) {
+        IVP_ASSERT_FALSE(ivp_environment_remove_controller(env, handles[i]));
+        IVP_ASSERT_FALSE(springs[i].anchors[0].linked || springs[i].anchors[1].linked);
+    }
+    IVP_ASSERT_TRUE(b->anchors == NULL);
+    IVP_ASSERT_EQ(ivp_pvec_len(&b->physical_core->controllers_of_core), 1); /* gravity */
+    for (int i = 0; i < 3; i++) ivp_environment_simulate_one_psi(env);
+    ivp_environment_destroy(env);
+}
+
 /* ========== environment teardown order (~IVP_Environment) ========== */
 
 typedef struct deleted_log {
@@ -520,6 +546,7 @@ int main(void) {
     IVP_REGISTER(merged_core_from_two_cores_has_valid_next_psi_quat);
     IVP_REGISTER(actuator_anchor_follows_reposition_and_detach);
     IVP_REGISTER(actuator_anchor_unlinked_when_object_deleted);
+    IVP_REGISTER(deleted_object_takes_all_its_controllers);
 
     /* ~IVP_Environment */
     IVP_REGISTER(environment_teardown_cluster_order);
