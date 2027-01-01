@@ -2430,6 +2430,28 @@ IVP_TEST(joints_follow_unmovable_and_deleted_bodies)
     ivp_shape_release(ball);
 }
 
+/* The largest raster of the broadphase takes whatever does not fit the others. */
+IVP_TEST(huge_bodies_stay_inside_the_broadphase_tables)
+{
+    static const double k_extra[3] = { 1e10, 1e13, 1e15 };
+    ivp_shape_t *ball = ivp_shape_create_ball(IVP_REAL(0.5), NULL);
+    for (int k = 0; k < 3; ++k) {
+        ivp_world_t *w = ivp_world_create(NULL, NULL);
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = ball;
+        bd.extra_radius = (ivp_real_t)k_extra[k];
+        const ivp_body_h_t h = ivp_world_create_body(w, &bd, NULL);
+        if (ivp_body_h_is_valid(h)) IVP_ASSERT_EQ(ivp_world_destroy_body(w, h), IVP_OK);
+        /* and far away */
+        bd.extra_radius = IVP_REAL(0.0);
+        bd.position = ivp_vec3r((ivp_real_t)k_extra[k], (ivp_real_t)-k_extra[k], IVP_REAL(0.0));
+        (void)ivp_world_create_body(w, &bd, NULL);
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(ball);
+}
+
 /* ── Test 13: A step that runs out of arena reports it ──────────────────── */
 
 /* With asserts, IVP stops on some failed allocations instead of going on. */
@@ -2508,6 +2530,7 @@ int main(void)
     IVP_REGISTER(checkpoint_contract_events_shapes_and_filters);
     IVP_REGISTER(event_ring_growth_failure_is_not_an_allocation_failure);
     IVP_REGISTER(joints_follow_unmovable_and_deleted_bodies);
+    IVP_REGISTER(huge_bodies_stay_inside_the_broadphase_tables);
 #ifndef IVP_ENABLE_ASSERTS
     IVP_REGISTER(step_reports_a_full_arena);
 #endif

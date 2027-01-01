@@ -390,8 +390,16 @@ static int ov_log_base2(double x)
 }
 
 /* reference non-LINUX builds: (int)floorf(x) / (int)ceilf(x) (float rounding) */
-static inline int ivp_int_floor(double x) { return (int)floorf((float)x); }
-static inline int ivp_int_ceil(double x) { return (int)ceilf((float)x); }
+/* Saturates: the conversion of what an int cannot hold is undefined. */
+static inline int ivp_int_of_float(float x)
+{
+    const float limit = 2147483520.0f;   /* the largest float below 2^31 */
+    if (x > limit) return (int)limit;
+    if (x < -limit) return (int)-limit;
+    return x == x ? (int)x : 0;
+}
+static inline int ivp_int_floor(double x) { return ivp_int_of_float(floorf((float)x)); }
+static inline int ivp_int_ceil(double x) { return ivp_int_of_float(ceilf((float)x)); }
 
 static double ivp_raster_scale(int rasterlevel_diff)
 {
@@ -421,6 +429,8 @@ static bool box_contains_box(const ivp_ov_node_data_t *master_data, const ivp_ov
     return true;
 }
 
+#define IVP_OV_MAX_SIZELEVEL 41   /* rasterlevel 40, the first entry of powerlist */
+
 static double calc_optimal_box(ivp_ov_tree_t *t, const ivp_ov_element_t *element,
                                double min_radius, double max_radius)
 {
@@ -434,6 +444,9 @@ static double calc_optimal_box(ivp_ov_tree_t *t, const ivp_ov_element_t *element
                              "2^-40 meters.\n");
         }
     }
+    /* Larger objects (and radii that are not finite) share the largest raster. The
+     * reference reads in front of powerlist for them. */
+    if (raster_level > IVP_OV_MAX_SIZELEVEL) raster_level = IVP_OV_MAX_SIZELEVEL;
 
     int x_min, x_max, y_min, y_max, z_min, z_max;
     for (;; raster_level++) {
@@ -441,13 +454,14 @@ static double calc_optimal_box(ivp_ov_tree_t *t, const ivp_ov_element_t *element
         double iraster_dist = ov_power2(t, -raster_points);
         x_min = ivp_int_floor(((double)element->center.k[0] - min_radius) * iraster_dist);
         x_max = ivp_int_ceil(((double)element->center.k[0] + min_radius) * iraster_dist);
-        if (x_max > x_min + 2) continue;
+        const bool largest = raster_level >= IVP_OV_MAX_SIZELEVEL;
+        if (x_max > x_min + 2 && !largest) continue;
         y_min = ivp_int_floor(((double)element->center.k[1] - min_radius) * iraster_dist);
         y_max = ivp_int_ceil(((double)element->center.k[1] + min_radius) * iraster_dist);
-        if (y_max > y_min + 2) continue;
+        if (y_max > y_min + 2 && !largest) continue;
         z_min = ivp_int_floor(((double)element->center.k[2] - min_radius) * iraster_dist);
         z_max = ivp_int_ceil(((double)element->center.k[2] + min_radius) * iraster_dist);
-        if (z_max > z_min + 2) continue;
+        if (z_max > z_min + 2 && !largest) continue;
         break;
     }
     t->search_node.data.x = x_min;
@@ -456,7 +470,7 @@ static double calc_optimal_box(ivp_ov_tree_t *t, const ivp_ov_element_t *element
     t->search_node.data.rasterlevel = raster_points;
     t->search_node.data.sizelevel = raster_level;
 
-    if (min_radius >= max_radius) return min_radius;
+    if (min_radius >= max_radius || raster_level >= IVP_OV_MAX_SIZELEVEL) return min_radius;
 
     raster_level++;
     raster_points = raster_level - 1;
