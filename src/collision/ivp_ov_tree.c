@@ -427,8 +427,8 @@ static double calc_optimal_box(ivp_ov_tree_t *t, const ivp_ov_element_t *element
     double raster_size = 2.0 * min_radius;
     int raster_level = ov_log_base2(raster_size) + 1;
     int raster_points;
-    if (raster_level < -40) {
-        raster_level = -40;
+    if (raster_level < -39) {
+        raster_level = -39;   /* rasterlevel -40: the last entry of powerlist (the reference reads past it) */
         IVP_IF(1) {   /* ivp_clustering_longrange.cxx:218 */
             ivp_debug_printf("IVP_OV_Tree_Manager - WARNING: Object too small! Adjusting raster size to "
                              "2^-40 meters.\n");

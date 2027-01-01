@@ -29,6 +29,9 @@
 #define IVP_ASSET_MAX_FILE_BYTES    (128u * 1024u * 1024u)
 #define IVP_ASSET_MAX_SURFACE_BYTES (16u * 1024u * 1024u)
 
+/* same limit as ivp_compact_surface_check */
+#define SHAPE_MAX_EXTENT 1.0e7
+
 #define SHAPE_FLAG_HAS_SURFACE   (1u << 0)
 #define SHAPE_FLAG_HAS_QBVH      (1u << 1)
 #define SHAPE_FLAG_HAS_EDGE_WELD (1u << 2)
@@ -248,7 +251,9 @@ ivp_shape_t *ivp_asset_deserialize_shape(const void *data,
         (sflags & ~(SHAPE_FLAG_HAS_SURFACE | SHAPE_FLAG_HAS_QBVH | SHAPE_FLAG_HAS_EDGE_WELD)) != 0u ||
         !ivp_is_finite_double(ball_radius) || !ivp_is_finite_double(analytic_r) ||
         !ivp_is_finite_double(analytic_hh) || !ivp_is_finite_double(convex_r) ||
-        ball_radius < 0.0 || analytic_r < 0.0 || analytic_hh < 0.0 || convex_r < 0.0) {
+        ball_radius < 0.0 || analytic_r < 0.0 || analytic_hh < 0.0 || convex_r < 0.0 ||
+        ball_radius > SHAPE_MAX_EXTENT || analytic_r > SHAPE_MAX_EXTENT ||
+        analytic_hh > SHAPE_MAX_EXTENT || convex_r > SHAPE_MAX_EXTENT) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }

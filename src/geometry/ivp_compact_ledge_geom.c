@@ -374,6 +374,15 @@ static bool range_ok(const surf_check_ctx_t *c, const void *p, size_t len)
     return off <= c->size && len <= c->size - off;
 }
 
+/* Coordinates and radii beyond this leave the range of the OV tree raster
+ * (2^40 m, int cells) when a body is made from the surface. */
+#define SURF_CHECK_MAX_EXTENT 1.0e7f
+
+static bool extent_ok(float v)
+{
+    return fabsf(v) <= SURF_CHECK_MAX_EXTENT;   /* false for NaN */
+}
+
 static bool check_ledge_in_buffer(const surf_check_ctx_t *c, const ivp_compact_ledge_t *l)
 {
     if (!range_ok(c, l, sizeof(ivp_compact_ledge_t))) return false;
@@ -385,6 +394,14 @@ static bool check_ledge_in_buffer(const surf_check_ctx_t *c, const ivp_compact_l
         return false;
     }
     const ivp_compact_poly_point_t *pa = ivp_ledge_get_point_array(l);
+    if (((uintptr_t)pa & 15u) != 0) return false;
+    /* The stored size gives the number of points.  It covers the header and
+     * the triangles, and the points unless they are merged. */
+    const int n_points = ivp_ledge_get_n_points(l);
+    if (n_points < 0 || !range_ok(c, l, (size_t)ivp_ledge_get_size(l)) ||
+        !range_ok(c, pa, (size_t)n_points * sizeof(ivp_compact_poly_point_t))) {
+        return false;
+    }
     int max_index = -1;
     const ivp_compact_triangle_t *tris = ivp_ledge_get_first_triangle(l);
     for (int t = 0; t < n_tri; t++) {
@@ -401,7 +418,7 @@ static bool check_ledge_in_buffer(const surf_check_ctx_t *c, const ivp_compact_l
     }
     for (int i = 0; i <= max_index; i++) {
         for (int k = 0; k < 3; k++) {
-            if (!isfinite(pa[i].k[k])) return false;
+            if (!extent_ok(pa[i].k[k])) return false;
         }
     }
     return ivp_compact_ledge_check(l);
@@ -410,8 +427,11 @@ static bool check_ledge_in_buffer(const surf_check_ctx_t *c, const ivp_compact_l
 static bool check_node(surf_check_ctx_t *c, const ivp_compact_ledgetree_node_t *n, int depth)
 {
     if (depth > 256 || --c->nodes_left < 0) return false;
-    if (!range_ok(c, n, sizeof(*n))) return false;
-    if (!(n->radius >= 0.0f) || !isfinite(n->radius)) return false;
+    if (!range_ok(c, n, sizeof(*n)) || ((uintptr_t)n & 3u) != 0) return false;
+    if (!(n->radius >= 0.0f) || !extent_ok(n->radius)) return false;
+    for (int k = 0; k < 3; k++) {
+        if (!extent_ok(n->center[k])) return false;
+    }
     if (ivp_ledgetree_is_terminal(n)) {
         if (n->offset_compact_ledge == 0) return false;
         const ivp_compact_ledge_t *l = ivp_ledgetree_get_compact_ledge(n);
@@ -439,11 +459,11 @@ bool ivp_compact_surface_check(const ivp_compact_surface_t *surface, size_t buff
     if (buffer_size == 0) buffer_size = (size_t)byte_size;
     if ((size_t)byte_size > buffer_size) return false;
     for (int i = 0; i < 3; i++) {
-        if (!isfinite(surface->mass_center[i]) || !isfinite(surface->rotation_inertia[i])) {
+        if (!extent_ok(surface->mass_center[i]) || !isfinite(surface->rotation_inertia[i])) {
             return false;
         }
     }
-    if (!isfinite(surface->upper_limit_radius) || surface->upper_limit_radius < 0.0f) return false;
+    if (!extent_ok(surface->upper_limit_radius) || surface->upper_limit_radius < 0.0f) return false;
     if (surface->offset_ledgetree_root < (int32_t)sizeof(ivp_compact_surface_t)) return false;
 
     surf_check_ctx_t c;

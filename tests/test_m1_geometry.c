@@ -2134,6 +2134,47 @@ IVP_TEST(ivpasset_rejects_inconsistent_structure)
 #endif
 }
 
+/* A file with a valid checksum whose numbers the engine cannot use */
+IVP_TEST(ivpasset_rejects_unusable_numbers)
+{
+    ivp_result_t rc = IVP_OK;
+    const double center[1][3] = { { 0.0, 0.0, 0.0 } }, half[1][3] = { { 0.5, 0.5, 0.5 } };
+    ivp_shape_t *box = ivp_shape_create_polygon(make_shifted_box_soup(center, half, 1), true, &rc);
+    IVP_ASSERT_TRUE(box != NULL);
+    size_t size = 0u;
+    uint8_t *blob = asset_blob(box, &size);
+    uint8_t *bad = (uint8_t *)malloc(size);
+    IVP_ASSERT_TRUE(blob != NULL && bad != NULL);
+    IVP_ASSERT_TRUE(!asset_is_rejected(blob, size));
+    const ivp_compact_surface_t *surf = ivp_shape_compact_surface(box);
+    const size_t surf_at = IVP_ASSET_HEADER_SIZE + 44u;
+    const size_t ledge_at = surf_at + (size_t)((const char *)ivp_surface_get_single_convex(surf) -
+                                               (const char *)surf);
+    /* ledge sizes (they give the number of points): too big, too small */
+    static const uint32_t k_sizes[2] = { 0xffffffu, 1u };
+    for (int i = 0; i < 2; ++i) {
+        memcpy(bad, blob, size);
+        store_le_u32(bad + ledge_at + 8u, (load_le_u32(blob + ledge_at + 8u) & 0xffu) | k_sizes[i] << 8);
+        IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+    }
+    /* points that are not aligned */
+    memcpy(bad, blob, size);
+    store_le_u32(bad + ledge_at, load_le_u32(blob + ledge_at) - 2u);
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+    /* lengths beyond the raster of the OV tree: mass center, rounding */
+    const float far_f = 1.0e29f;
+    memcpy(bad, blob, size);
+    memcpy(bad + surf_at, &far_f, sizeof(far_f));
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+    const double far_d = 1.0e13;
+    memcpy(bad, blob, size);
+    memcpy(bad + IVP_ASSET_HEADER_SIZE + 32u, &far_d, sizeof(far_d));
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+    free(bad);
+    free(blob);
+    ivp_shape_release(box);
+}
+
 #if IVP_ENABLE_TERRAIN
 /* Out of memory can keep the watcher of a body out of the list of its hull
  * manager.  A terrain edit then knows nothing about the body's next scan: it
@@ -2311,6 +2352,7 @@ int main(void)
 {
     IVP_REGISTER(analytic_capsule_cylinder_and_rounding);
     IVP_REGISTER(ivpasset_rejects_inconsistent_structure);
+    IVP_REGISTER(ivpasset_rejects_unusable_numbers);
 #if IVP_ENABLE_TERRAIN
     IVP_REGISTER(region_refreshes_a_watcher_that_is_in_no_list);
 #endif
