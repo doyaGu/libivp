@@ -753,6 +753,28 @@ endif ()
 if (IVP_BUILD_TESTS)
     enable_testing()
 
+    # Applications in C++ include the public headers too.
+    if (NOT MSVC)
+        include(CheckLanguage)
+        check_language(CXX)
+    endif ()
+    if (NOT MSVC AND CMAKE_CXX_COMPILER)
+        enable_language(CXX)
+        file(GLOB_RECURSE IVP_PUBLIC_HEADERS CONFIGURE_DEPENDS
+             RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include/ivp/*.h)
+        list(FILTER IVP_PUBLIC_HEADERS EXCLUDE REGEX "^ivp/render/")
+        if (NOT IVP_ENABLE_CHECKPOINTS)
+            list(REMOVE_ITEM IVP_PUBLIC_HEADERS ivp/base/ivp_memory_region.h ivp/dynamics/ivp_rewind.h)
+        endif ()
+        list(TRANSFORM IVP_PUBLIC_HEADERS REPLACE "(.+)" "#include <\\1>\n")
+        list(JOIN IVP_PUBLIC_HEADERS "" IVP_PUBLIC_HEADERS)
+        file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/ivp_public_headers.cpp
+             CONTENT "@IVP_PUBLIC_HEADERS@" @ONLY)
+        add_library(ivp_cxx_headers OBJECT ${CMAKE_CURRENT_BINARY_DIR}/ivp_public_headers.cpp)
+        target_link_libraries(ivp_cxx_headers PRIVATE ivp)
+        set_target_properties(ivp_cxx_headers PROPERTIES CXX_STANDARD 11 CXX_EXTENSIONS OFF)
+    endif ()
+
     find_package(Python3 COMPONENTS Interpreter)
     # Minimal test framework header is in tests/
     function(ivp_add_test TEST_NAME TEST_SOURCE)

@@ -38,6 +38,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <string.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -92,7 +94,8 @@ typedef struct ivp_query_shape {
 
 static inline ivp_query_shape_t ivp_query_shape_sphere(ivp_real_t radius)
 {
-    ivp_query_shape_t s = { 0 };
+    ivp_query_shape_t s;
+    memset(&s, 0, sizeof(s));
     s.kind = IVP_QUERY_SPHERE;
     s.radius = radius;
     return s;
@@ -101,7 +104,8 @@ static inline ivp_query_shape_t ivp_query_shape_sphere(ivp_real_t radius)
 static inline ivp_query_shape_t ivp_query_shape_capsule(ivp_real_t radius,
                                                         ivp_real_t half_height)
 {
-    ivp_query_shape_t s = { 0 };
+    ivp_query_shape_t s;
+    memset(&s, 0, sizeof(s));
     s.kind = IVP_QUERY_CAPSULE;
     s.radius = radius;
     s.half_height = half_height;
@@ -113,7 +117,8 @@ static inline ivp_query_shape_t ivp_query_shape_box(ivp_real_t hx,
                                                     ivp_real_t hz,
                                                     ivp_real_t convex_radius)
 {
-    ivp_query_shape_t s = { 0 };
+    ivp_query_shape_t s;
+    memset(&s, 0, sizeof(s));
     s.kind = IVP_QUERY_BOX;
     s.half_extents = ivp_vec3r(hx, hy, hz);
     s.convex_radius = convex_radius;
@@ -127,7 +132,8 @@ static inline ivp_query_shape_t ivp_query_shape_cylinder(ivp_real_t radius,
                                                          ivp_real_t half_height,
                                                          ivp_real_t convex_radius)
 {
-    ivp_query_shape_t s = { 0 };
+    ivp_query_shape_t s;
+    memset(&s, 0, sizeof(s));
     s.kind = IVP_QUERY_CYLINDER;
     s.radius = radius;
     s.half_height = half_height;
@@ -138,7 +144,8 @@ static inline ivp_query_shape_t ivp_query_shape_cylinder(ivp_real_t radius,
 static inline ivp_query_shape_t ivp_query_shape_ledge(const ivp_compact_ledge_t *ledge,
                                                       ivp_real_t convex_radius)
 {
-    ivp_query_shape_t s = { 0 };
+    ivp_query_shape_t s;
+    memset(&s, 0, sizeof(s));
     s.kind = IVP_QUERY_LEDGE;
     s.ledge = ledge;
     s.convex_radius = convex_radius;
