@@ -379,7 +379,9 @@ void ivp_environment_simulate_one_psi(ivp_environment_t *env);
  * controllers that merge the sim units of their objects, and are removed
  * when one of their objects is deleted.  Any other callback is a user
  * controller (IVP_Controller subclass) with the given priority (IVP_CP_*),
- * called for every simulated core.  Returns an invalid handle on failure. */
+ * called for every simulated core.  A dependent controller that is added in
+ * the callback of another one and connects objects of different sim units
+ * starts with the next PSI.  Returns an invalid handle on failure. */
 ivp_controller_handle_t ivp_environment_add_controller(ivp_environment_t *env,
                                                int priority,
                                                ivp_controller_fn_t fn,

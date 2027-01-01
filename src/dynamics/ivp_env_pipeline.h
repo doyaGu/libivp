@@ -105,6 +105,9 @@ typedef struct ivp_env_pipeline {
     struct ivp_object       *object_being_deleted;   /* its deletion is running */
     ivp_pvec_t               deferred_deletions;     /* ivp_object_t* */
 
+    /* controllers whose cores are still in several simulation units */
+    ivp_pvec_t               pending_ctrls;          /* ivp_sim_ctrl_t* */
+
     /* libivp controller slots attached to every core (run_for_all_cores) */
     ivp_pvec_t               all_core_ctrls;         /* ivp_sim_ctrl_t* */
     /* all controller slots with sim-unit attachment state */

@@ -66,11 +66,33 @@ void ivp_sim_unit_clean_sim_unit(ivp_sim_unit_t *su)
 void ivp_sim_unit_delete(ivp_sim_unit_t *su)
 {
     if (!su) return;
-    if (su->manager) ivp_sim_units_mgr_rem_sim_unit(su->manager, su);
+    ivp_sim_units_manager_t *manager = su->manager;
+    if (manager) ivp_sim_units_mgr_rem_sim_unit(manager, su);
     ivp_sim_unit_clean_sim_unit(su);
     ivp_pvec_clear(&su->controller_cores);
     ivp_pvec_clear(&su->sim_unit_cores);
+    if (manager && manager->simulating) {
+        /* next_sim_unit stays for a walk that has read this unit */
+        su->prev_sim_unit = manager->retired_units;
+        manager->retired_units = su;
+        return;
+    }
     ivp_free(su->allocator, su, sizeof(*su));
+}
+
+static void mgr_begin_walk(ivp_sim_units_manager_t *m)
+{
+    m->simulating = true;
+}
+
+static void mgr_end_walk(ivp_sim_units_manager_t *m)
+{
+    m->simulating = false;
+    while (m->retired_units) {
+        ivp_sim_unit_t *su = m->retired_units;
+        m->retired_units = su->prev_sim_unit;
+        ivp_free(su->allocator, su, sizeof(*su));
+    }
 }
 
 /* ── controller lists ──────────────────────────────────────────────────── */
@@ -270,7 +292,6 @@ void ivp_sim_unit_sim_unit_remove_core(ivp_sim_unit_t *su, ivp_core_t *del_core)
         if (ivp_pvec_len(&cl->cores_controlled_by) == 0) su_rem_sim_unit_controller(su, c);
     }
     if (ivp_pvec_len(&su->sim_unit_cores) == 0) {
-        ivp_sim_units_mgr_rem_sim_unit(ivp_env_get_sim_units_manager(ivp_core_env(del_core)), su);
         ivp_sim_unit_delete(su);
     }
 }
@@ -398,6 +419,8 @@ void ivp_sim_units_mgr_init(ivp_sim_units_manager_t *m, struct ivp_environment *
     m->sim_units_slot0 = NULL;
     m->still_slot = NULL;
     m->list_generation = 1u;
+    m->simulating = false;
+    m->retired_units = NULL;
 }
 
 static void mgr_add_unit_to_slot(ivp_sim_unit_t *sim_u, ivp_sim_unit_t **slot)
@@ -1290,6 +1313,7 @@ static void su_simulate_single_sim_unit_psi(ivp_sim_unit_t *su,
                                             ivp_sim_es_t *es,
                                             ivp_pvec_t *touched_cores)
 {
+    if (!su->manager) return;   /* a callback deleted it after it was read */
 #ifdef IVP_DEBUG_BUILD
     IVP_IF(1)
     {
@@ -1300,12 +1324,18 @@ static void su_simulate_single_sim_unit_psi(ivp_sim_unit_t *su,
     ivp_env_sim_mem_begin(env);
     bool check_movement_state =
         su_prepare_single_sim_unit_psi(su, es, false);
+    if (!su->manager) {   /* its own callbacks deleted it */
+        ivp_env_sim_mem_end(env);
+        return;
+    }
     su_finish_single_sim_unit_psi(su, env, touched_cores,
                                   check_movement_state);
     /* retail 0x12443..0x1244C splits before ending this unit's transaction;
      * the manager keeps its prefetched traversal, so units inserted by the
      * split get no further PSI step now */
-    if (su->union_find_needed_for_sim_unit) ivp_sim_unit_do_sim_unit_union_find(su);
+    if (su->union_find_needed_for_sim_unit && !ivp_pvec_len(&env->pl->pending_ctrls)) {
+        ivp_sim_unit_do_sim_unit_union_find(su);   /* else in the next PSI */
+    }
     ivp_env_sim_mem_end(env);
 }
 
@@ -1437,6 +1467,7 @@ static inline ivp_sim_unit_t *su_visit_at(const su_traversal_t *t, int i)
  * and have no pending invalid-mindist work in the per-island finish. */
 static bool su_is_parallel_island(const ivp_sim_unit_t *su)
 {
+    if (!su->manager) return false;   /* deleted, see su_simulate_single_sim_unit_psi */
     for (int i = ivp_pvec_len(&su->controller_cores) - 1; i >= 0; i--) {
         if (!ivp_env_sim_ctrl_is_parallel_safe(
                 su_cl_at(su, i)->l_controller)) return false;
@@ -1586,7 +1617,7 @@ static bool su_try_parallel_run(const su_traversal_t *t, int first,
         if (check_movement_state && su_calc_movement_state_only(su, t->env)) {
             su_freeze_sim_unit(su, t->env);
         }
-        if (su->union_find_needed_for_sim_unit) {
+        if (su->union_find_needed_for_sim_unit && !ivp_pvec_len(&t->env->pl->pending_ctrls)) {
             ivp_env_sim_mem_begin(t->env);
             ivp_sim_unit_do_sim_unit_union_find(su);
             ivp_env_sim_mem_end(t->env);
@@ -1680,7 +1711,9 @@ void ivp_sim_units_mgr_simulate_sim_units_psi(ivp_sim_units_manager_t *sman, ivp
     ivp_sim_es_init(&es, sman->l_environment);
     /* each unit splits at the end of its own step (retail); no deferred
      * scan of the unit lists */
+    mgr_begin_walk(sman);
     if (su_simulate_segmented_parallel_islands(sman, &es, touched_cores)) {
+        mgr_end_walk(sman);
         return;
     }
     ivp_sim_unit_t *s_u = sman->sim_units_slot0;
@@ -1688,6 +1721,7 @@ void ivp_sim_units_mgr_simulate_sim_units_psi(ivp_sim_units_manager_t *sman, ivp
     ivp_sim_unit_t *n1_su = n0_su ? n0_su->next_sim_unit : NULL;
     ivp_sim_unit_t *n2_su = n1_su ? n1_su->next_sim_unit : NULL;
     su_reference_walk(s_u, n0_su, n1_su, n2_su, &es, touched_cores);
+    mgr_end_walk(sman);
 }
 
 static void su_reset_time(ivp_sim_unit_t *su, double offset)
@@ -1735,7 +1769,7 @@ void ivp_ctrl_mgr_remove_controller_from_core(ivp_sim_ctrl_t *c, ivp_core_t *cor
 
 void ivp_ctrl_mgr_remove_controller_from_environment(struct ivp_environment *env, ivp_sim_ctrl_t *c, bool silently)
 {
-    IVP_UNUSED(env);
+    (void)ivp_pvec_remove_if_present(&env->pl->pending_ctrls, c);
     ivp_pvec_t *controlled_cores = c->vt->get_associated_controlled_cores(c);
     if (!controlled_cores) return;
     ivp_sim_unit_t *reference_unit = NULL;
@@ -1792,6 +1826,11 @@ void ivp_ctrl_mgr_core_becomes_unmoveable(ivp_core_t *core)
         ivp_pvec_t *controlled_cores = c->vt->get_associated_controlled_cores(c);
         if (controlled_cores && ivp_pvec_remove_if_present(controlled_cores, core)) was_joined = true;
     }
+    ivp_pvec_t *pending = &ivp_core_env(core)->pl->pending_ctrls;
+    for (int i = ivp_pvec_len(pending) - 1; i >= 0; i--) {
+        ivp_sim_ctrl_t *c = (ivp_sim_ctrl_t *)ivp_pvec_at(pending, i);
+        (void)ivp_pvec_remove_if_present(c->vt->get_associated_controlled_cores(c), core);
+    }
     /* what only this core held together comes apart */
     if (was_joined && core->sim_unit) ivp_sim_unit_request_union_find(core->sim_unit);
 }
@@ -1837,12 +1876,33 @@ static void ctrl_remove_cores_not_in(ivp_sim_ctrl_t *controller,
     }
 }
 
+static bool ctrl_cores_are_in_several_units(const ivp_pvec_t *cores)
+{
+    const ivp_sim_unit_t *first = NULL;
+    for (int i = ivp_pvec_len(cores) - 1; i >= 0; i--) {
+        const ivp_core_t *core = (const ivp_core_t *)ivp_pvec_at(cores, i);
+        if (!core || core->physical_unmoveable || !core->sim_unit) continue;
+        if (first && core->sim_unit != first) return true;
+        first = core->sim_unit;
+    }
+    return false;
+}
+
 static bool ctrl_commit_controller_cores(
     struct ivp_environment *env, ivp_sim_ctrl_t *c,
     const ivp_pvec_t *previous_cores)
 {
     ivp_pvec_t *controlled_cores = c->vt->get_associated_controlled_cores(c);
     if (!controlled_cores) return true;
+    if (ivp_env_get_sim_units_manager(env)->simulating &&
+        ctrl_cores_are_in_several_units(controlled_cores)) {
+        /* A callback joins units in the middle of a PSI.  Joined now, cores
+         * would be simulated twice or not at all in this PSI, and the walk
+         * still holds the units.  (The reference deletes them under it.) */
+        if (ivp_pvec_install(&env->pl->pending_ctrls, c) < 0) return false;
+        ctrl_remove_cores_not_in(c, previous_cores, controlled_cores);
+        return true;
+    }
     /* Keep fused source units intact until the rebuilt controller index
      * commits.  That makes every allocation failure below reversible. */
     ivp_pvec_t deferred_units;
@@ -1921,6 +1981,20 @@ static bool ctrl_commit_controller_cores(
         ivp_sim_unit_revive_for_simulation(reference_unit, env);
     }
     return success;
+}
+
+void ivp_ctrl_mgr_commit_pending_controllers(struct ivp_environment *env)
+{
+    ivp_pvec_t *pending = &env->pl->pending_ctrls;
+    while (ivp_pvec_len(pending) > 0) {
+        ivp_sim_ctrl_t *c = (ivp_sim_ctrl_t *)ivp_pvec_at(pending, 0);
+        ivp_pvec_remove_at(pending, 0);
+        /* out of memory: it stays registered without cores, like a
+         * controller that lost a core */
+        if (!ctrl_commit_controller_cores(env, c, NULL)) {
+            ivp_pvec_remove_all(c->vt->get_associated_controlled_cores(c));
+        }
+    }
 }
 
 bool ivp_ctrl_mgr_announce_controller_to_environment(

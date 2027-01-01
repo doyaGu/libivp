@@ -118,6 +118,12 @@ typedef struct ivp_sim_units_manager {
     /* Advances whenever either list's links change; lets the parallel
      * traversal reuse a recorded list order. */
     uint64_t        list_generation;
+    /* While simulate_sim_units_psi walks the lists, the callbacks of
+     * controllers can delete units and join them.  The walk reads units
+     * ahead, so deleted ones stay (empty, without manager, linked by
+     * prev_sim_unit) until it ends. */
+    bool            simulating;
+    ivp_sim_unit_t *retired_units;
 } ivp_sim_units_manager_t;
 
 ivp_sim_unit_t *ivp_sim_unit_new(const ivp_allocator_t *allocator);
@@ -154,6 +160,9 @@ bool ivp_sim_unit_add_controller_of_core(ivp_sim_unit_t *su, ivp_core_t *core, i
 void ivp_sim_unit_remove_controller_of_core(ivp_sim_unit_t *su, ivp_core_t *core, ivp_sim_ctrl_t *c);
 void ivp_sim_unit_clean_sim_unit(ivp_sim_unit_t *su);
 bool ivp_sim_unit_sim_unit_calc_redundants(ivp_sim_unit_t *su);
+/* Joins the units of controllers that callbacks announced during the walk. */
+void ivp_ctrl_mgr_commit_pending_controllers(struct ivp_environment *env);
+
 bool ivp_sim_unit_throw_cores_into_my_sim_unit(ivp_sim_unit_t *su, ivp_sim_unit_t *second);
 bool ivp_sim_unit_fusion_simulation_unities(ivp_sim_unit_t *su, ivp_sim_unit_t *second);
 void ivp_sim_unit_revive_for_simulation(ivp_sim_unit_t *su, struct ivp_environment *env);

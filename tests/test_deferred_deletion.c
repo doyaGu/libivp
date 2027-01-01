@@ -9,13 +9,16 @@
 #include "ivp_test.h"
 
 #include <ivp/controllers/ivp_actuator_check_dist.h>
+#include <ivp/controllers/ivp_actuator_spring.h>
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_object.h>
+#include <ivp/dynamics/ivp_object_attach.h>
 #include <ivp/events/ivp_listener_object.h>
 #include <ivp/math/ivp_quat.h>
 #include "dynamics/ivp_env_pipeline.h"
 #include "dynamics/ivp_sim_internal.h"
 
+#include <math.h>
 #include <string.h>
 
 typedef struct cascade {
@@ -323,6 +326,96 @@ IVP_TEST(check_distance_event_deletes_an_object)
     }
 }
 
+/* ── joining and splitting simulation units in a controller ────────────── */
+
+typedef enum unit_change {
+    UNIT_JOIN_OWN,            /* a spring between the running and another unit */
+    UNIT_JOIN_OTHERS,
+    UNIT_JOIN_AND_REMOVE,
+    UNIT_JOIN_AND_DELETE,     /* the partner is deleted in the same PSI */
+    UNIT_JOIN_AND_FIX,        /* ... or becomes unmovable */
+    UNIT_FIX_OWN,
+    UNIT_FIX_OTHER,
+    UNIT_ATTACH,              /* both objects on one core, the other core is deleted */
+    UNIT_CHANGE_COUNT
+} unit_change_t;
+
+typedef struct unit_changer {
+    ivp_object_t *o[6];
+    ivp_spring_state_t spring;
+    unit_change_t change;
+    int running;
+    int countdown;
+} unit_changer_t;
+
+static ivp_controller_handle_t add_test_spring(ivp_environment_t *env, unit_changer_t *u,
+                                               ivp_object_t *a, ivp_object_t *b)
+{
+    ivp_vec3r_t zero;
+    ivp_vec3r_set_zero(&zero);
+    ivp_spring_state_init(&u->spring);
+    ivp_spring_state_setup(&u->spring, a, &zero, b, &zero, IVP_REAL(1.0), IVP_REAL(50.0), IVP_REAL(1.0));
+    return ivp_environment_add_controller(env, 0, ivp_controller_spring, &u->spring);
+}
+
+static void change_units(const ivp_event_sim_t *es, ivp_object_t *obj, void *ctx)
+{
+    unit_changer_t *u = (unit_changer_t *)ctx;
+    ivp_object_t *own = u->o[u->running], *other = u->o[(u->running + 2) % 6];
+    if (obj != own || --u->countdown != 0) return;
+    ivp_environment_t *env = es->environment;
+    switch (u->change) {
+    case UNIT_JOIN_OWN: add_test_spring(env, u, own, other); break;
+    case UNIT_JOIN_OTHERS: add_test_spring(env, u, u->o[(u->running + 1) % 6], other); break;
+    case UNIT_JOIN_AND_REMOVE:
+        ivp_environment_remove_controller(env, add_test_spring(env, u, own, other));
+        break;
+    case UNIT_JOIN_AND_DELETE:
+        add_test_spring(env, u, own, other);
+        ivp_environment_destroy_object(env, other);
+        break;
+    case UNIT_JOIN_AND_FIX:
+        add_test_spring(env, u, own, other);
+        ivp_object_change_unmovable_flag(other, true);
+        break;
+    case UNIT_FIX_OWN: ivp_object_change_unmovable_flag(own, true); break;
+    case UNIT_FIX_OTHER: ivp_object_change_unmovable_flag(other, true); break;
+    default: ivp_object_attach_object(own, other, IVP_OBJECT_ATTACH_CURRENT_DISTANCE); break;
+    }
+}
+
+/* The walk over the simulation units has read some of them ahead. */
+IVP_TEST(controller_joins_and_splits_units_of_the_running_psi)
+{
+    for (int change = 0; change < UNIT_CHANGE_COUNT; change++) {
+        for (int running = 0; running < 6; running++) {
+            ivp_environment_t *env = make_weightless_env();
+            unit_changer_t u = { .change = (unit_change_t)change, .running = running, .countdown = 3 };
+            for (int i = 0; i < 6; i++) u.o[i] = make_ball(env, (ivp_real_t)(10 * i));
+            ivp_environment_add_controller(env, IVP_CP_MOTION, change_units, &u);
+            for (int i = 0; i < 20; i++) ivp_environment_simulate_dtime(env, IVP_REAL(1.0 / 66.0));
+            IVP_ASSERT_TRUE(u.countdown <= 0);
+            ivp_core_t *own = u.o[running]->physical_core;
+            if (change == UNIT_JOIN_OWN) {
+                /* joined, and the spring pulls */
+                ivp_core_t *other = u.o[(running + 2) % 6]->physical_core;
+                IVP_ASSERT_TRUE(own->sim_unit == other->sim_unit);
+                IVP_ASSERT_TRUE(fabs((double)own->speed.k[0]) > 0.1);
+                IVP_ASSERT_TRUE(fabs((double)other->speed.k[0]) > 0.1);
+            } else if (change == UNIT_JOIN_AND_REMOVE) {
+                IVP_ASSERT_TRUE(own->sim_unit !=
+                                u.o[(running + 2) % 6]->physical_core->sim_unit);
+                IVP_ASSERT_NEAR((double)own->speed.k[0], 0.0, 1e-9);
+            } else if (change == UNIT_FIX_OWN) {
+                IVP_ASSERT_TRUE(own->physical_unmoveable);
+            } else if (change == UNIT_ATTACH) {
+                IVP_ASSERT_TRUE(own == u.o[(running + 2) % 6]->physical_core);
+            }
+            ivp_environment_destroy(env);
+        }
+    }
+}
+
 int main(void)
 {
     IVP_REGISTER(deferred_deletion_callback_deletes_queued_object);
@@ -334,5 +427,6 @@ int main(void)
     IVP_REGISTER(listener_deletes_its_object_when_it_freezes);
     IVP_REGISTER(listener_deletes_its_object_when_it_wakes_up);
     IVP_REGISTER(check_distance_event_deletes_an_object);
+    IVP_REGISTER(controller_joins_and_splits_units_of_the_running_psi);
     IVP_RUN_ALL();
 }

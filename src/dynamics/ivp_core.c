@@ -126,6 +126,11 @@ void ivp_core_delete(ivp_core_t *core)
     struct ivp_environment *env = ivp_core_env(core);
     const size_t allocation_size = core->heap_allocation_size;
     ivp_env_remove_revive_core(env, core);
+    if (env->pl->sim_units_manager.simulating) {
+        /* a controller merges or attaches objects: the PSI must not
+         * integrate the old core */
+        (void)ivp_pvec_remove_if_present(&env->pl->touched_cores, core);
+    }
     if (!core->physical_unmoveable) {
         for (int i = ivp_pvec_len(&core->controllers_of_core) - 1; i >= 0; i--) {
             if (i >= ivp_pvec_len(&core->controllers_of_core)) continue;

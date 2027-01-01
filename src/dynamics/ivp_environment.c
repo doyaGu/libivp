@@ -2367,6 +2367,7 @@ static void env_simulate_psi(ivp_environment_t *env)
     ivp_env_pcount(env, IVP_PE_PSI_HULL);
     pl->state = IVP_ES_PSI_HULL;
     ivp_cnps_commit_all_hull_managers(env, &pl->active_hulls);
+    ivp_ctrl_mgr_commit_pending_controllers(env);
     ivp_env_end_deferred_deletion(env);
     env_emit_phase(env, IVP_PSI_PHASE_COLLISION_NARROWPHASE, dt);
     ivp_env_pcount(env, IVP_PE_PSI_SHORT_MINDISTS);
@@ -2735,6 +2736,7 @@ ivp_environment_t *ivp_environment_create(const ivp_environment_config_t *config
     ivp_pvec_init_with_allocator(&pl->sim_unit_visits, env->allocator);
     ivp_pvec_init_with_allocator(&pl->cnps_core_hulls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->deferred_deletions, env->allocator);
+    ivp_pvec_init_with_allocator(&pl->pending_ctrls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->all_core_ctrls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->slot_ctrls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->global_object_listeners, env->allocator);
@@ -3030,6 +3032,7 @@ void ivp_environment_destroy(ivp_environment_t *env)
         ivp_pvec_clear(&pl->cnps_core_hulls);
         ivp_sim_units_mgr_free_traversal(env);
         ivp_pvec_clear(&pl->deferred_deletions);
+        ivp_pvec_clear(&pl->pending_ctrls);
         ivp_pvec_clear(&pl->all_core_ctrls);
         ivp_pvec_clear(&pl->slot_ctrls);
         if (pl->active_value_manager && pl->owns_active_value_manager) ivp_active_value_manager_destroy(pl->active_value_manager);
