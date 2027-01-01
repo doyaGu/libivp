@@ -230,6 +230,7 @@ bool ivp_core_add_friction_info(ivp_core_t *core, struct ivp_fr_info_for_core *i
 void ivp_core_unlink_friction_info(ivp_core_t *core, struct ivp_fr_info_for_core *info);
 void ivp_core_delete_friction_info(ivp_core_t *core, struct ivp_fr_info_for_core *info);
 bool ivp_core_grow_friction_system(ivp_core_t *core);
+void ivp_core_commit_pending_growth(struct ivp_environment *env);
 
 ivp_core_t *ivp_core_union_find_get_father(ivp_core_t *core);
 

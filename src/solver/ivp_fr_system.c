@@ -2947,6 +2947,15 @@ bool ivp_core_grow_friction_system(ivp_core_t *core)
             float mindist_distance = ivp_mindist_get_length(my_mindist);
             if (mindist_distance <
                 ivp_env_get_mindist_settings(my_mindist->env)->max_distance_for_friction) {
+                if (!core->physical_unmoveable && core->sim_unit != other_core->sim_unit &&
+                    ivp_env_get_sim_units_manager(core_env)->simulating) {
+                    /* A controller revived the core in the middle of a PSI.
+                     * The contact joins two units, one of which may be
+                     * running (the reference deletes it).  Out of memory:
+                     * the contact forms in a later collision. */
+                    (void)ivp_pvec_install(&core_env->pl->pending_growth, core);
+                    continue;
+                }
                 struct ivp_fr_system *affected_friction_system;
                 bool having_new_dist;
                 struct ivp_environment *env = ivp_core_env(core);
@@ -2963,6 +2972,17 @@ bool ivp_core_grow_friction_system(ivp_core_t *core)
     }
     ivp_env_end_deferred_deletion(core_env);
     return grew_new_contact_point;
+}
+
+void ivp_core_commit_pending_growth(struct ivp_environment *env)
+{
+    ivp_pvec_t *pending = &env->pl->pending_growth;
+    while (ivp_pvec_len(pending) > 0) {
+        ivp_core_t *core = (ivp_core_t *)ivp_pvec_at(pending, 0);
+        ivp_pvec_remove_at(pending, 0);
+        if (core->physical_unmoveable || !IVP_MTIS_SIMULATED(core->movement_state)) continue;
+        if (ivp_core_grow_friction_system(core)) ivp_sim_unit_revive_for_simulation(core->sim_unit, env);
+    }
 }
 
 /* ── IVP_Friction_System debug methods ─────────────────────────────────── */

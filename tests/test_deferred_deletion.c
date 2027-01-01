@@ -418,6 +418,50 @@ IVP_TEST(controller_joins_and_splits_units_of_the_running_psi)
     }
 }
 
+typedef struct reviver {
+    ivp_object_t *running, *partner;
+    int countdown;
+} reviver_t;
+
+static void fix_and_free_partner(const ivp_event_sim_t *es, ivp_object_t *obj, void *ctx)
+{
+    (void)es;
+    reviver_t *r = (reviver_t *)ctx;
+    if (obj != r->running || --r->countdown != 0) return;
+    ivp_object_change_unmovable(r->partner, true);
+    ivp_object_change_unmovable(r->partner, false);
+}
+
+/* The freed partner touches the running unit: the contact must not join the
+ * units, and delete one of them, before the walk is over. */
+IVP_TEST(controller_revives_an_object_that_touches_its_own)
+{
+    for (int priority = 0; priority < 4; priority++) {
+        for (int running = 0; running < 2; running++) {
+            static const int priorities[4] = { 2500, 1500, 500, -5 };
+            ivp_environment_t *env = make_weightless_env();
+            ivp_object_t *o[2];
+            for (int i = 0; i < 2; i++) {
+                o[i] = make_ball(env, IVP_REAL(1.05) * (ivp_real_t)i);
+                ivp_object_enable_collision_detection(o[i], true);
+                const ivp_vec3r_t v = ivp_vec3r(i ? IVP_REAL(-1.0) : IVP_REAL(1.0), IVP_REAL(0.0), IVP_REAL(0.0));
+                ivp_object_async_add_speed_ws(o[i], &v);
+            }
+            for (int i = 0; i < 30 && !o[0]->fr_synapses; i++) ivp_environment_simulate_one_psi(env);
+            IVP_ASSERT_NOT_NULL(o[0]->fr_synapses);
+            reviver_t r = { .running = o[running], .partner = o[1 - running], .countdown = 1 };
+            ivp_environment_add_controller(env, priorities[priority], fix_and_free_partner, &r);
+            ivp_environment_simulate_one_psi(env);
+            IVP_ASSERT_TRUE(r.countdown <= 0);
+            /* joined once the controllers are done */
+            IVP_ASSERT_NOT_NULL(o[0]->fr_synapses);
+            IVP_ASSERT_TRUE(o[0]->physical_core->sim_unit == o[1]->physical_core->sim_unit);
+            for (int i = 0; i < 20; i++) ivp_environment_simulate_one_psi(env);
+            ivp_environment_destroy(env);
+        }
+    }
+}
+
 /* ── changes made by collision listeners ─────────────────────────────── */
 
 typedef enum contact_change {
@@ -574,6 +618,7 @@ int main(void)
     IVP_REGISTER(listener_deletes_its_object_when_it_wakes_up);
     IVP_REGISTER(check_distance_event_deletes_an_object);
     IVP_REGISTER(controller_joins_and_splits_units_of_the_running_psi);
+    IVP_REGISTER(controller_revives_an_object_that_touches_its_own);
     IVP_REGISTER(collision_listeners_change_the_colliding_objects);
     IVP_REGISTER(impacts_survive_failed_allocations);
     IVP_RUN_ALL();

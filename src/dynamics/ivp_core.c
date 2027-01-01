@@ -131,6 +131,7 @@ void ivp_core_delete(ivp_core_t *core)
          * integrate the old core */
         (void)ivp_pvec_remove_if_present(&env->pl->touched_cores, core);
     }
+    (void)ivp_pvec_remove_if_present(&env->pl->pending_growth, core);
     if (!core->physical_unmoveable) {
         for (int i = ivp_pvec_len(&core->controllers_of_core) - 1; i >= 0; i--) {
             if (i >= ivp_pvec_len(&core->controllers_of_core)) continue;

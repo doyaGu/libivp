@@ -111,6 +111,8 @@ typedef struct ivp_env_pipeline {
 
     /* controllers whose cores are still in several simulation units */
     ivp_pvec_t               pending_ctrls;          /* ivp_sim_ctrl_t* */
+    /* cores revived by a controller that touch another simulation unit */
+    ivp_pvec_t               pending_growth;         /* ivp_core_t* */
 
     /* libivp controller slots attached to every core (run_for_all_cores) */
     ivp_pvec_t               all_core_ctrls;         /* ivp_sim_ctrl_t* */
