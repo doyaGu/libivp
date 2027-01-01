@@ -12,6 +12,7 @@
 
 #include "collision/ivp_ov_query.h"
 #include "collision/ivp_spatial_query_internal.h"
+#include "math/ivp_finite.h"
 #include "dynamics/ivp_env_pipeline.h"
 #include "geometry/ivp_ledgetree_query_internal.h"
 #if IVP_ENABLE_TERRAIN
@@ -992,6 +993,18 @@ static bool sq_gjk_shapecast_internal(const sq_convex_t *a,
 
 /* ── Public pairwise wrappers ───────────────────────────────────────────── */
 
+static bool sq_finite_vec(const ivp_vec3r_t *v)
+{
+    return ivp_is_finite_double((double)v->k[0]) && ivp_is_finite_double((double)v->k[1]) &&
+           ivp_is_finite_double((double)v->k[2]);
+}
+
+static bool sq_finite_pose(const ivp_transform_r_t *pose)
+{
+    return sq_finite_vec(&pose->pos) && sq_finite_vec(&pose->rot.rows[0]) &&
+           sq_finite_vec(&pose->rot.rows[1]) && sq_finite_vec(&pose->rot.rows[2]);
+}
+
 bool ivp_convex_collide(const ivp_query_shape_t *shape_a,
                         const ivp_transform_r_t *pose_a,
                         const ivp_query_shape_t *shape_b,
@@ -999,6 +1012,10 @@ bool ivp_convex_collide(const ivp_query_shape_t *shape_a,
                         ivp_convex_collide_result_t *out)
 {
     if (!shape_a || !pose_a || !shape_b || !pose_b) return false;
+    if (!sq_finite_pose(pose_a) || !sq_finite_pose(pose_b)) {
+        if (out) memset(out, 0, sizeof(*out));
+        return false;
+    }
     sq_convex_t ca, cb;
     memset(&ca, 0, sizeof(ca));
     memset(&cb, 0, sizeof(cb));
@@ -1024,6 +1041,7 @@ bool ivp_convex_shapecast(const ivp_query_shape_t *shape_a,
                           ivp_convex_shapecast_result_t *out)
 {
     if (!shape_a || !pose_a || !delta_ws || !shape_b || !pose_b) return false;
+    if (!sq_finite_pose(pose_a) || !sq_finite_vec(delta_ws) || !sq_finite_pose(pose_b)) return false;
     sq_convex_t ca, cb;
     memset(&ca, 0, sizeof(ca));
     memset(&cb, 0, sizeof(cb));
@@ -2000,6 +2018,12 @@ typedef struct sq_ray_ctx {
 #endif
 } sq_ray_ctx_t;
 
+/* Products with an infinite distance are NaN. This is farther than any world reaches. */
+static double sq_finite_distance(ivp_real_t distance)
+{
+    return ivp_is_finite_double((double)distance) ? (double)distance : 1.0e15;
+}
+
 static bool sq_ray_obj_filter(void *opaque, ivp_object_t *obj)
 {
     const sq_ray_ctx_t *ctx = (const sq_ray_ctx_t *)opaque;
@@ -2264,7 +2288,7 @@ bool ivp_environment_raycast_at(const struct ivp_environment *env,
     ctx.rd[1] = (double)dir_unit_ws->k[1];
     ctx.rd[2] = (double)dir_unit_ws->k[2];
     if (!sq_norm3(ctx.rd)) return false;
-    ctx.max_d = (double)max_distance;
+    ctx.max_d = sq_finite_distance(max_distance);
     ctx.filter = &filter;
 
     for (int k = 0; k < 3; ++k) {
@@ -2528,6 +2552,37 @@ static void sq_sweep_test_soft_elem(sq_sweep_ctx_t *ctx,
 }
 #endif
 
+static bool sq_sweep_begin(sq_sweep_ctx_t *ctx,
+                           ivp_time_t at_time,
+                           const ivp_query_shape_t *shape,
+                           const ivp_transform_r_t *start_pose_ws,
+                           const ivp_vec3r_t *dir_unit_ws,
+                           ivp_real_t max_distance,
+                           const ivp_spatial_filter_t *filter)
+{
+    if (!shape || !start_pose_ws || !dir_unit_ws || !(max_distance >= IVP_REAL(0.0))) return false;
+    double d_unit[3] = { (double)dir_unit_ws->k[0], (double)dir_unit_ws->k[1], (double)dir_unit_ws->k[2] };
+    if (max_distance > IVP_REAL(0.0) && !sq_norm3(d_unit)) return false;
+
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->at_time = at_time;
+    ctx->query.shape = *shape;
+    ctx->query.pose = *start_pose_ws;
+    ctx->max_d = sq_finite_distance(max_distance);
+    ctx->filter = filter;
+
+    double qmin[3], qmax[3];
+    sq_convex_bounds_ws(&ctx->query, qmin, qmax);
+    for (int k = 0; k < 3; ++k) {
+        ctx->delta[k] = d_unit[k] * ctx->max_d;
+        const double e0 = qmin[k], e1 = qmin[k] + ctx->delta[k];
+        const double f0 = qmax[k], f1 = qmax[k] + ctx->delta[k];
+        ctx->box.bmin[k] = (e0 < e1 ? e0 : e1);
+        ctx->box.bmax[k] = (f0 > f1 ? f0 : f1);
+    }
+    return true;
+}
+
 bool ivp_environment_shapecast_at(const struct ivp_environment *env,
                                   ivp_time_t at_time,
                                   const ivp_query_shape_t *shape,
@@ -2537,34 +2592,12 @@ bool ivp_environment_shapecast_at(const struct ivp_environment *env,
                                   const ivp_spatial_filter_t *in_filter,
                                   ivp_shapecast_hit_t *out_hit)
 {
-    if (!env || !shape || !start_pose_ws || !dir_unit_ws || !(max_distance >= IVP_REAL(0.0))) {
-        return false;
-    }
     ivp_spatial_filter_t filter;
     if (in_filter) filter = *in_filter;
     else ivp_spatial_filter_init(&filter);
-
-    double d_unit[3] = { (double)dir_unit_ws->k[0], (double)dir_unit_ws->k[1], (double)dir_unit_ws->k[2] };
-    if (max_distance > IVP_REAL(0.0) && !sq_norm3(d_unit)) return false;
-
     sq_sweep_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.at_time = at_time;
-    ctx.query.shape = *shape;
-    ctx.query.pose = *start_pose_ws;
-    ctx.max_d = (double)max_distance;
-    ctx.delta[0] = d_unit[0] * ctx.max_d;
-    ctx.delta[1] = d_unit[1] * ctx.max_d;
-    ctx.delta[2] = d_unit[2] * ctx.max_d;
-    ctx.filter = &filter;
-
-    double qmin[3], qmax[3];
-    sq_convex_bounds_ws(&ctx.query, qmin, qmax);
-    for (int k = 0; k < 3; ++k) {
-        const double e0 = qmin[k], e1 = qmin[k] + ctx.delta[k];
-        const double f0 = qmax[k], f1 = qmax[k] + ctx.delta[k];
-        ctx.box.bmin[k] = (e0 < e1 ? e0 : e1);
-        ctx.box.bmax[k] = (f0 > f1 ? f0 : f1);
+    if (!env || !sq_sweep_begin(&ctx, at_time, shape, start_pose_ws, dir_unit_ws, max_distance, &filter)) {
+        return false;
     }
 
     if ((filter.flags & (IVP_SPATIAL_INCLUDE_RIGID_DYNAMIC |

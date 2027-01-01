@@ -266,7 +266,8 @@ typedef struct ivp_overlap_entry {
 
 /* Exact pairwise GJK distance and EPA penetration between two convex query
  * shapes at arbitrary world poses.  Returns true if overlapping (out->depth > 0),
- * or false if separated (out->depth <= 0 with -distance). */
+ * or false if separated (out->depth <= 0 with -distance). A pose that is not
+ * finite touches nothing, here and in ivp_convex_shapecast. */
 bool ivp_convex_collide(const ivp_query_shape_t *shape_a,
                         const ivp_transform_r_t *pose_a,
                         const ivp_query_shape_t *shape_b,
@@ -284,6 +285,8 @@ bool ivp_convex_shapecast(const ivp_query_shape_t *shape_a,
                           ivp_convex_shapecast_result_t *out);
 
 /* ── Environment-level strictly read-only AT-synchronized spatial queries ─ */
+
+/* The maximum distance of the queries below may be infinite. */
 
 /* Unified AT raycast against rigid bodies (including analytic Capsule/Cylinder
  * and Trimesh) and AT-interpolated softbodies (triangles and Cosserat rods). */

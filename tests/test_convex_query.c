@@ -462,6 +462,47 @@ IVP_TEST(sweeps_stop_at_first_contact)
     IVP_ASSERT_EQ(late, 0);
 }
 
+/* ── Distances and poses that are not finite ────────────────────────────── */
+
+IVP_TEST(queries_take_infinite_distances_but_no_nan)
+{
+    ivp_world_t *w = ivp_world_create(NULL, NULL);
+    IVP_ASSERT_NOT_NULL(w);
+    ivp_shape_t *shape = ivp_shape_create_polygon(ivp_build_box_surface(NULL, 20.0f, 0.5f, 20.0f), true, NULL);
+    ivp_body_desc_t bd;
+    ivp_body_desc_init(&bd);
+    bd.shape = shape;
+    bd.unmovable = true;
+    (void)ivp_world_create_body(w, &bd, NULL);
+
+    ivp_transform_r_t pose;
+    ivp_transform_identity(&pose);
+    pose.pos = ivp_vec3r(IVP_REAL(1.0), IVP_REAL(-4.0), IVP_REAL(2.0));
+    const ivp_vec3r_t down = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(1.0), IVP_REAL(0.0));
+    const ivp_query_shape_t sphere = ivp_query_shape_sphere(IVP_REAL(0.25));
+    const ivp_real_t k_max[2] = { IVP_REAL(10.0), (ivp_real_t)INFINITY };
+    for (int i = 0; i < 2; ++i) {
+        ivp_world_shapecast_hit_t h;
+        IVP_ASSERT_TRUE(ivp_world_shapecast_at(w, ivp_world_time(w), &sphere, &pose, &down, k_max[i], NULL, &h));
+        IVP_ASSERT_NEAR(h.distance, 3.25, 1e-3);
+        IVP_ASSERT_NEAR(h.hit_normal_ws.k[1], -1.0, 1e-4);
+        IVP_ASSERT_TRUE(ivp_world_raycast_at(w, ivp_world_time(w), &pose.pos, &down, k_max[i], NULL, &h));
+        IVP_ASSERT_NEAR(h.distance, 3.5, 1e-3);
+    }
+
+    ivp_transform_r_t at_origin, bad = pose;
+    ivp_transform_identity(&at_origin);
+    bad.pos.k[1] = (ivp_real_t)NAN;
+    ivp_convex_collide_result_t c;
+    IVP_ASSERT_FALSE(ivp_convex_collide(&sphere, &bad, &sphere, &at_origin, &c));
+    IVP_ASSERT_TRUE(c.depth <= IVP_REAL(0.0));
+    ivp_convex_shapecast_result_t s;
+    IVP_ASSERT_FALSE(ivp_convex_shapecast(&sphere, &bad, &down, &sphere, &at_origin, &s));
+    IVP_ASSERT_FALSE(ivp_convex_shapecast(&sphere, &pose, &bad.pos, &sphere, &at_origin, &s));
+    ivp_world_destroy(w);
+    ivp_shape_release(shape);
+}
+
 /* ── Rounded cylinders on a large floor ─────────────────────────────────── */
 
 IVP_TEST(rounded_cylinder_rests_on_large_floor)
@@ -513,6 +554,7 @@ int main(void)
     IVP_REGISTER(box_penetration_is_exact_down_to_touching);
     IVP_REGISTER(sphere_box_overlap_and_sweep_match_closed_form);
     IVP_REGISTER(sweeps_stop_at_first_contact);
+    IVP_REGISTER(queries_take_infinite_distances_but_no_nan);
     IVP_REGISTER(rounded_cylinder_rests_on_large_floor);
     IVP_RUN_ALL();
 }
