@@ -997,10 +997,10 @@ IVP_TEST(terrain_builders_reject_grids_beyond_float)
 {
     const uint8_t solid[8] = { 1, 0, 0, 1, 0, 1, 1, 0 };
     const float flat[9] = { 0 };
-    const float far[3] = { 1.0e7f, 0.0f, 0.0f }, zero[3] = { 0.0f, 0.0f, 0.0f };
+    const float far_off[3] = { 1.0e7f, 0.0f, 0.0f }, zero[3] = { 0.0f, 0.0f, 0.0f };
     static const double k_size[3] = { 3.0e38, 0.1, 0.5 };
     for (int i = 0; i < 3; ++i) {
-        const float *origin = i == 1 ? far : zero;
+        const float *origin = i == 1 ? far_off : zero;
         const double size = k_size[i];
         ivp_result_t rc = IVP_OK;
         ivp_terrain_tile_asset_t *t = ivp_terrain_tile_build_from_voxels(

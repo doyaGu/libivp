@@ -2435,7 +2435,7 @@ IVP_TEST(joints_follow_unmovable_and_deleted_bodies)
 
 IVP_TEST(psi_count_follows_steps_of_any_length)
 {
-    static const double k_dt[5] = { 1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0, 0.016, 1.0 / 66.0 };
+    const double k_dt[5] = { 1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0, 0.016, 1.0 / 66.0 };
     for (int k = 0; k < 5; ++k) {
         ivp_world_t *w = ivp_world_create(NULL, NULL);
         IVP_ASSERT_NOT_NULL(w);

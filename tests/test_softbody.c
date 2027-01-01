@@ -2583,7 +2583,7 @@ IVP_TEST(fast_soft_bodies_do_not_pass_through_thin_ones)
  * was pushed. */
 IVP_TEST(cloth_stops_fast_bodies_at_long_psis)
 {
-    static const double dts[] = { 1.0 / 66.0, 1.0 / 30.0, 1.0 / 20.0, 1.0 / 10.0 };
+    const double dts[] = { 1.0 / 66.0, 1.0 / 30.0, 1.0 / 20.0, 1.0 / 10.0 };
     ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(8, 8, IVP_REAL(0.1), IVP_REAL(0.1), true);
     for (int c = 0; c < 24; ++c) {
         ivp_environment_t *env = make_bare_env(0);
