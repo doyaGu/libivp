@@ -1003,6 +1003,10 @@ double ivp_gmmz_get_value(const ivp_gmmz_t *m, int col, int row)
 ivp_result_t ivp_gmmz_check_unequation_line(const ivp_gmmz_t *m, int linenum)
 {
     const double *dline = &m->matrix_values[m->aligned_row_len * linenum];
+#if IVP_X87_ARITHMETIC
+    return ivp_x87_dot_product_reaches(m->result_vector, dline, m->columns, m->desired_vector[linenum],
+                                       GM_STATIC_FRICTION_TEST_EPS) ? IVP_OK : IVP_GM_FAULT;
+#else
     double left_side = 0.0;
     if (m->columns > 0) {
         left_side = gm_reduce_add(left_side, m->result_vector, dline, m->columns);
@@ -1012,6 +1016,7 @@ ivp_result_t ivp_gmmz_check_unequation_line(const ivp_gmmz_t *m, int linenum)
         return IVP_OK;
     }
     return IVP_GM_FAULT;
+#endif
 }
 
 /* matrix_test_unequation: text out for visualizing */

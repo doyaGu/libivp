@@ -283,6 +283,16 @@ static void lcs_mult_active_x_for_accel(lcs_state_t *s)
 #endif
 }
 
+/* ivp_constraint_step (ivp_great_matrix.cxx) */
+static double lcs_step(double value, double delta)
+{
+#if IVP_X87_ARITHMETIC
+    return ivp_x87_divide_double(-value, delta);
+#else
+    return -value / delta;
+#endif
+}
+
 static void lcs_mult_x_with_full_A_minus_b(lcs_state_t *s)
 {
 #if IVP_X87_ARITHMETIC
@@ -1161,7 +1171,7 @@ static ivp_result_t lcs_solve_lc(lcs_state_t *s)
                 ivp_debug_printf("errror_accel_ignored_negativ\n");
             }
             if (-accel[ignored_full_index] < delta_accel[ignored_full_index] * s->MAX_STEP_LEN) {
-                smallest_step = -accel[ignored_full_index] / delta_accel[ignored_full_index];
+                smallest_step = lcs_step(accel[ignored_full_index], delta_accel[ignored_full_index]);
                 IVP_ASSERT(smallest_step > 0.0);
                 limiting_var = s->ignored_pos;
             } else {
@@ -1174,7 +1184,7 @@ static ivp_result_t lcs_solve_lc(lcs_state_t *s)
                 index = aii[i];
                 double del_f = delta_f[index];
                 if (del_f < -solver_eps) {
-                    double local_step = -full_x[index] / del_f;
+                    double local_step = lcs_step(full_x[index], del_f);
                     if ((fabs(local_step) < solver_eps) && (full_x[index] < solver_eps)) {
                         limiting_var = i;
                         smallest_step = local_step;
@@ -1193,7 +1203,7 @@ static ivp_result_t lcs_solve_lc(lcs_state_t *s)
                 index = aii[i];
                 double del_a = delta_accel[index];
                 if (del_a < -s->SOLVER_EPS) {
-                    double local_step = -accel[index] / del_a;
+                    double local_step = lcs_step(accel[index], del_a);
                     if (local_step < smallest_step - solver_eps) {
                         /* make it harder to move from inactive to active
                          * (reference condition is `... || 1`) */

@@ -942,6 +942,39 @@ IVP_TEST(incr_lu_retains_extended_products_and_reductions)
     ivp_incr_lu_add_neg_row_to_row(&lu, 0, 1, factor);
     IVP_ASSERT_EQ(upper[stride + 2], 0x1p-62);
 }
+
+/* The steps of the solver are quotients of extended values, stored once. */
+IVP_TEST(lcs_steps_divide_extended)
+{
+    uint32_t seed = 1u;
+    int rounded_twice = 0;
+    for (int i = 0; i < 20000; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const double A = 1.0 + (double)seed / 4294967296.0;
+        seed = seed * 1664525u + 1013904223u;
+        const double b = 1.0 + (double)seed / 4294967296.0;
+        double x = -1.0;
+        IVP_ASSERT_EQ(ivp_lcs_init_and_solve(&A, &b, &x, 1, 0, NULL), IVP_OK);
+        IVP_ASSERT_EQ(x, ivp_x87_divide_double(b, A));
+        if (x != b / A) ++rounded_twice;
+    }
+    IVP_ASSERT_TRUE(rounded_twice > 0);
+}
+
+/* (1 + 2^-30)(1 - 2^-30) - 1 is below 0, but not in binary64. */
+IVP_TEST(gmmz_check_unequation_line_stays_extended)
+{
+    const double A[4] = { 1.0 + 0x1p-30, -1.0, 0.0, 1.0 };
+    const double b[2] = { 0.0, 0.0 };
+    ivp_gmmz_t m;
+    IVP_ASSERT_EQ(ivp_gmmz_init(&m, 2, NULL), IVP_OK);
+    gmmz_fill(&m, A, b);
+    m.result_vector[0] = 1.0 - 0x1p-30;
+    m.result_vector[1] = 1.0;
+    IVP_ASSERT_EQ(ivp_gmmz_check_unequation_line(&m, 0), IVP_GM_FAULT);
+    IVP_ASSERT_EQ(ivp_gmmz_check_unequation_line(&m, 1), IVP_OK);
+    ivp_gmmz_destroy(&m, NULL);
+}
 #endif
 
 int main(void)
@@ -970,6 +1003,8 @@ int main(void)
     IVP_REGISTER(incr_lu_normalization_retains_pivot_reciprocal);
     IVP_REGISTER(incr_lu_retains_extended_products_and_reductions);
     IVP_REGISTER(gauss_back_substitution_retains_residual);
+    IVP_REGISTER(lcs_steps_divide_extended);
+    IVP_REGISTER(gmmz_check_unequation_line_stays_extended);
 #endif
     IVP_REGISTER(incr_lu_decompose_increment_decrement);
     IVP_REGISTER(incr_lu_singular_faults);

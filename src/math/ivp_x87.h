@@ -87,6 +87,7 @@ double ivp_x87_back_substitute_lu_row(double value, const double *upper, const d
 double ivp_x87_indexed_dot_product_with_bias(const double *left, const double *right,
                                              const int *indices, int count, double bias);
 double ivp_x87_dot_product_residual(const double *left, const double *right, int count, double desired);
+bool ivp_x87_dot_product_reaches(const double *left, const double *right, int count, double desired, double relative_eps);
 double ivp_x87_divide_double(double numerator, double denominator);
 double ivp_x87_multiply_double(double left, double right);
 bool ivp_x87_back_substitute_gauss_row(const double *upper, double *solution,

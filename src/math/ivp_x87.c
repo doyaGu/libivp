@@ -1774,6 +1774,19 @@ double ivp_x87_dot_product_residual(const double *left, const double *right, int
     return x87_to_f64(fp, x87_sub(fp, sum, x87_load(desired)));
 }
 
+/* The sum, the tolerance and the comparison all stay extended. */
+bool ivp_x87_dot_product_reaches(const double *left, const double *right, int count, double desired, double relative_eps)
+{
+    const x87_fp_t fp = ivp_x87_arithmetic_fp();
+    x87_t sum = x87_load(0.0);
+    for (int i = 0; i < count; ++i)
+        sum = x87_add(fp, sum, x87_mul(fp, x87_load(left[i]), x87_load(right[i])));
+    const x87_t wanted = x87_load(desired);
+    const x87_t eps = x87_abs(x87_mul(fp, wanted, x87_load(relative_eps)));
+    const x87_rel_t relation = x87_compare(x87_add(fp, sum, eps), wanted);
+    return relation == X87_GREATER || relation == X87_EQUAL;
+}
+
 double ivp_x87_divide_double(double numerator, double denominator)
 {
 #if IVP_X87_CERT_FAST
