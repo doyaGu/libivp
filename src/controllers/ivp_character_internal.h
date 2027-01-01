@@ -93,7 +93,8 @@ typedef struct ivp_char_numeric {
     double                       ground_velocity_ws[3];
     double                       ground_grip; /* 0..1: share of that velocity kept on leaving */
     double                       support_yaw_rate;
-    double                       support_local_pos[3];
+    double                       support_local_pos[3]; /* the contact point on it */
+    double                       support_arm_ws[3];    /* from there to the character */
     double                       support_prev_rot[9];
     double                       support_prev_pos[3];
     double                       support_carried_yaw; /* turned with the support since that pose */

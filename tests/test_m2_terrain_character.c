@@ -2490,6 +2490,137 @@ IVP_TEST(kcc_teleport_clears_support_and_handoff_retains_spin)
     ivp_world_destroy(w);
 }
 
+/* A ball that rolls against the feet moves slowly; the speed of its surface is not the
+ * speed of an impact, and must not knock the character over. */
+IVP_TEST(kcc_rolling_balls_at_the_feet_are_no_impact)
+{
+    static const double k_radius[4] = { 0.08, 0.1, 0.12, 0.15 }, k_mass[3] = { 3, 10, 30 };
+    static const double k_speed[3] = { 2, 4, 6 };
+    ivp_shape_t *floor = make_box_shape(90, 0.5, 90);
+    for (int c = 0; c < 36; ++c) {
+        const double radius = k_radius[c / 9], speed = k_speed[c % 3];
+        ivp_shape_t *ball = ivp_shape_create_ball((ivp_real_t)radius, NULL);
+        ivp_world_t *w = make_yup_world(8u);
+        add_box(w, floor, 1, 0, 0, 0, 1, true, 0.5);
+        const ivp_char_h_t ch = add_character(w, 0, 1.42, 0);
+        for (int i = 0; i < 20; ++i) ivp_world_step_psi(w);
+        const ivp_body_h_t body = add_box(w, ball, 3, -2, 0.52 + radius, 0.05, k_mass[c / 3 % 3], false, 0.5);
+        const ivp_vec3r_t v = ivp_vec3r((ivp_real_t)speed, 0, 0);
+        IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, body, &v, NULL), IVP_OK);
+        for (int i = 0; i < 200; ++i) {
+            ivp_world_step_psi(w);
+            const ivp_world_char_state_t st = rider_state(w, ch);
+            IVP_ASSERT_FALSE(st.ragdoll_recommended);
+            IVP_ASSERT_TRUE((double)st.peak_impact_speed < 2.0 * speed);
+        }
+        ivp_world_destroy(w);
+        ivp_shape_release(ball);
+    }
+    ivp_shape_release(floor);
+}
+
+/* A body that crosses the character within one step is an impact all the same. */
+IVP_TEST(kcc_fast_bodies_never_pass_unnoticed)
+{
+    static const double k_speed[3] = { 40, 80, 320 };
+    ivp_shape_t *floor = make_box_shape(40, 0.5, 40);
+    ivp_shape_t *ball = ivp_shape_create_ball(IVP_REAL(0.1), NULL);
+    for (int c = 0; c < 60; ++c) {
+        const double speed = k_speed[c / 20];
+        ivp_world_t *w = make_yup_world(8u);
+        add_box(w, floor, 1, 0, 0, 0, 1, true, 0.5);
+        const ivp_char_h_t ch = add_character(w, 0, 1.42, 0);
+        for (int i = 0; i < 20; ++i) ivp_world_step_psi(w);
+        const ivp_body_h_t body = add_box(w, ball, 3, -5 - (c % 20) * speed / 60.0 / 20.0, 1.42, 0, 10, false, 0.5);
+        const ivp_vec3r_t v = ivp_vec3r((ivp_real_t)speed, IVP_REAL(1.0), 0);
+        IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, body, &v, NULL), IVP_OK);
+        double peak = 0.0;
+        for (int i = 0; i < 14; ++i) {
+            ivp_world_step_psi(w);
+            peak = fmax(peak, (double)rider_state(w, ch).peak_impact_speed);
+        }
+        IVP_ASSERT_TRUE(peak > 0.5 * speed);
+        ivp_world_destroy(w);
+    }
+    ivp_shape_release(ball);
+    ivp_shape_release(floor);
+}
+
+IVP_TEST(kcc_teleport_can_keep_the_speed_of_a_platform)
+{
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_shape_t *shape = make_box_shape(20, 0.5, 20);
+    const ivp_body_h_t platform = add_box(w, shape, 1, 0, 0, 0, 1e6, false, 0.5);
+    const ivp_char_h_t ch = add_character(w, 0, 1.42, 0);
+    const ivp_vec3r_t v = ivp_vec3r(5, (ivp_real_t)(9.81 / 60.0), 0);
+    for (int i = 0; i < 90; ++i) {
+        IVP_ASSERT_EQ(ivp_world_body_set_velocity(w, platform, &v, NULL), IVP_OK);
+        ivp_world_step_psi(w);
+    }
+    IVP_ASSERT_TRUE(rider_state(w, ch).is_grounded);
+    for (int reset = 0; reset < 2; ++reset) {
+        const ivp_vec3r_t air = ivp_vec3r(0, 60, 100);
+        IVP_ASSERT_EQ(ivp_world_character_teleport(w, ch, &air, 0, reset != 0), IVP_OK);
+        ivp_world_step_psi(w);
+        IVP_ASSERT_NEAR(rider_state(w, ch).linear_velocity_ws.k[0], reset ? 0.0 : 5.0, 0.05);
+    }
+    ivp_world_destroy(w);
+    ivp_shape_release(shape);
+}
+
+IVP_TEST(kcc_needs_an_up_direction)
+{
+    ivp_world_t *w = make_yup_world(8u);
+    ivp_world_char_desc_t d;
+    ivp_world_char_desc_init(&d);
+    d.use_explicit_up = true;
+    d.up_dir_ws = ivp_vec3r(0, 0, 0);
+    ivp_result_t rc = IVP_OK;
+    (void)ivp_world_create_character(w, &d, &rc);
+    IVP_ASSERT_EQ(rc, IVP_ERR_INVALID_ARG);
+    ivp_world_destroy(w);
+}
+
+#if IVP_ENABLE_TERRAIN
+/* Ground raised around a standing character carries it up, next to a seam too. */
+IVP_TEST(kcc_raised_ground_lifts_the_character_out)
+{
+    enum { D = 8 };
+    static const double k_voxel[3] = { 0.25, 0.5, 1.0 }, k_off[5] = { 0, 0.01, 0.1, 0.3, 1 };
+    for (int c = 0; c < 15; ++c) {
+        const double vs = k_voxel[c / 5], seam = D * vs;
+        ivp_world_t *w = make_yup_world(16u);
+        ivp_result_t rc = IVP_OK;
+        ivp_terrain_desc_t td;
+        ivp_terrain_desc_init(&td);
+        td.client_id = 1;
+        td.tiles_x = 2;
+        td.tiles_y = td.tiles_z = 1;
+        td.tile_size[0] = td.tile_size[1] = td.tile_size[2] = (float)seam;
+        const ivp_terrain_h_t terrain = ivp_world_create_terrain(w, &td, &rc);
+        IVP_ASSERT_EQ(rc, IVP_OK);
+        ivp_char_h_t ch = add_character(w, seam + k_off[c % 5], 2 * vs + 0.95, seam / 2);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int t = 0; t < 2; ++t) {
+                uint8_t occ[D * D * D];
+                for (int i = 0; i < D * D * D; ++i) occ[i] = (uint8_t)(i / (D * D) < 2 + pass);
+                const float origin[3] = { (float)(t * seam), 0.0f, 0.0f };
+                ivp_terrain_tile_asset_t *tile =
+                    ivp_terrain_tile_build_from_voxels(occ, D, D, D, (ivp_real_t)vs, origin, true, &rc);
+                IVP_ASSERT_NOT_NULL(tile);
+                IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, terrain, (uint32_t)t, 0, 0, tile, NULL), IVP_OK);
+                ivp_terrain_tile_release(tile);
+            }
+            for (int i = 0; i < 60; ++i) ivp_world_step_psi(w);
+            const ivp_world_char_state_t st = rider_state(w, ch);
+            IVP_ASSERT_FALSE(st.is_crushed);
+            IVP_ASSERT_TRUE((double)st.position_ws.k[1] - 0.9 > (2 + pass) * vs - 0.05);
+        }
+        ivp_world_destroy(w);
+    }
+}
+#endif
+
 IVP_TEST(kcc_step_up_step_down_and_corner_crease)
 {
     ivp_world_t *w = make_yup_world(16u);
@@ -3564,6 +3695,13 @@ int main(void)
     IVP_REGISTER(kcc_inactive_pose_does_not_replay_last_step);
     IVP_REGISTER(kcc_wall_impact_applied_once);
     IVP_REGISTER(kcc_teleport_clears_support_and_handoff_retains_spin);
+    IVP_REGISTER(kcc_rolling_balls_at_the_feet_are_no_impact);
+    IVP_REGISTER(kcc_fast_bodies_never_pass_unnoticed);
+    IVP_REGISTER(kcc_teleport_can_keep_the_speed_of_a_platform);
+    IVP_REGISTER(kcc_needs_an_up_direction);
+#if IVP_ENABLE_TERRAIN
+    IVP_REGISTER(kcc_raised_ground_lifts_the_character_out);
+#endif
     IVP_REGISTER(kcc_step_up_step_down_and_corner_crease);
     IVP_REGISTER(kcc_slope_limit_and_steep_slide);
     IVP_REGISTER(kcc_up_vector_pole_crossing_zero_g_and_input_validation);

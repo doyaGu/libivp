@@ -41,6 +41,8 @@
 #define KCC_CONTACT_EPSILON   1.0e-5
 #define KCC_MAX_RIDE_PASSES   4
 #define KCC_EDGE_PROBE        0.01
+/* rad/s: the feet slip on a ground that rolls faster */
+#define KCC_MAX_TILT_SPEED    4.0
 #define KCC_PI                3.14159265358979323846
 
 /* ── Small deterministic double vector helpers ──────────────────────────── */
@@ -607,6 +609,22 @@ static bool kcc_probe_ground(const ivp_environment_t *env,
            !hit->initially_overlapping;
 }
 
+/* How fast a body tips or rolls, in rad/s. Turning about the up direction does not count. */
+static double kcc_tilt_speed(const ivp_core_t *core, const double up[3])
+{
+    if (core->physical_unmoveable) return 0.0;
+    double w2 = 0.0, w_up = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        double w = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            w += (double)core->m_world_f_core_last_psi.rot.rows[k].k[c] * (double)core->rot_speed.k[c];
+        }
+        w2 += w * w;
+        w_up += w * up[k];
+    }
+    return sqrt(fmax(0.0, w2 - w_up * w_up));
+}
+
 static void kcc_capture_rigid_support(ivp_char_inst_t *inst,
                                       const ivp_shapecast_hit_t *hit,
                                       ivp_time_t at_time)
@@ -633,9 +651,12 @@ static void kcc_capture_rigid_support(ivp_char_inst_t *inst,
     memset(inst->num.leave_ride_ws, 0, sizeof(inst->num.leave_ride_ws));
     ivp_transform_r_t pose;
     ivp_object_calc_at_matrix(obj, at_time, &pose);
-    ivp_vec3r_t p_ws = ivp_vec3r((ivp_real_t)inst->num.pos_ws[0],
-                                 (ivp_real_t)inst->num.pos_ws[1],
-                                 (ivp_real_t)inst->num.pos_ws[2]);
+    ivp_vec3r_t p_ws = ivp_vec3r((ivp_real_t)inst->num.ground_point_ws[0],
+                                 (ivp_real_t)inst->num.ground_point_ws[1],
+                                 (ivp_real_t)inst->num.ground_point_ws[2]);
+    for (int k = 0; k < 3; ++k) {
+        inst->num.support_arm_ws[k] = inst->num.pos_ws[k] - inst->num.ground_point_ws[k];
+    }
     ivp_vec3r_t p_os;
     ivp_transform_inv_point(&p_os, &pose, &p_ws);
     inst->num.support_local_pos[0] = (double)p_os.k[0];
@@ -651,6 +672,10 @@ static void kcc_capture_rigid_support(ivp_char_inst_t *inst,
      * the pose delta measured on the first substep. */
     if (!same_support || !obj->physical_core->physical_unmoveable)
         kcc_rigid_point_velocity(obj, inst->num.ground_point_ws, inst->num.ground_velocity_ws);
+    if (kcc_tilt_speed(core, inst->num.up_dir_ws) > KCC_MAX_TILT_SPEED) {
+        inst->num.has_support_pose = 0u;
+        memset(inst->num.ground_velocity_ws, 0, sizeof(inst->num.ground_velocity_ws));
+    }
 }
 
 #if IVP_ENABLE_SOFTBODY
@@ -777,7 +802,9 @@ static bool kcc_ride(const ivp_environment_t *env,
 }
 
 /* Take the character to its place on the rigid support at `at_time`, and measure
- * how the support moved since the pose recorded with the contact, one PSI ago. */
+ * how the support moved since the pose recorded with the contact, one PSI ago.
+ * The character goes with the point under its feet and turns with the support, but
+ * stays upright: it must not swing around a ball that rolls. */
 static bool kcc_follow_rigid_support(const ivp_environment_t *env,
                                      ivp_char_inst_t *inst,
                                      ivp_time_t at_time,
@@ -794,9 +821,8 @@ static bool kcc_follow_rigid_support(const ivp_environment_t *env,
     ivp_vec3r_t carried_ws;
     ivp_transform_point(&carried_ws, &cur_pose, &lp);
 
-    double delta_pos[3], moved[3];
+    double moved[3];
     for (int k = 0; k < 3; ++k) {
-        delta_pos[k] = (double)carried_ws.k[k] - n->pos_ws[k];
         moved[k] = (double)carried_ws.k[k] - n->support_prev_pos[k];
         for (int c = 0; c < 3; ++c) {
             moved[k] -= n->support_prev_rot[k * 3 + c] * n->support_local_pos[c];
@@ -840,6 +866,14 @@ static bool kcc_follow_rigid_support(const ivp_environment_t *env,
     n->yaw = kcc_wrap_angle(yaw + delta_yaw);
     n->support_carried_yaw = delta_yaw;
 
+    const double *arm = n->support_arm_ws;
+    const double rise = kcc_dot(arm, u_cur), cos_dy = ivp_cosd(delta_yaw), sin_dy = ivp_sind(delta_yaw);
+    double side[3], delta_pos[3];
+    kcc_cross(u_cur, arm, side);
+    for (int k = 0; k < 3; ++k) {
+        const double flat = arm[k] - rise * u_cur[k];
+        delta_pos[k] = (double)carried_ws.k[k] + rise * u_cur[k] + cos_dy * flat + sin_dy * side[k] - n->pos_ws[k];
+    }
     return kcc_ride(env, inst->support_obj, n, at_time, delta_pos, capsule, filter);
 }
 
@@ -975,6 +1009,16 @@ static bool kcc_shove_light_body(ivp_char_numeric_t *n,
     return true;
 }
 
+static const ivp_object_t *kcc_unmovable_target(const ivp_collide_shape_hit_t *hit)
+{
+    return hit->target == IVP_SPATIAL_HIT_RIGID && hit->rigid_object &&
+           hit->rigid_object->physical_core->physical_unmoveable ? hit->rigid_object : NULL;
+}
+
+static bool kcc_step_out(const ivp_environment_t *env, ivp_char_numeric_t *n, ivp_time_t at_time,
+                         const double from[3], const ivp_query_shape_t *capsule,
+                         const ivp_spatial_filter_t *filter);
+
 static void kcc_depenetrate(const ivp_environment_t *env,
                             ivp_char_inst_t *inst,
                             ivp_time_t at_time,
@@ -987,7 +1031,9 @@ static void kcc_depenetrate(const ivp_environment_t *env,
     n->is_crushed = 0u;
 
     double seen_normals[KCC_MAX_DEPEN_HITS][3];
+    const ivp_object_t *seen_unmovable[KCC_MAX_DEPEN_HITS]; /* NULL if it may move */
     uint32_t seen_count = 0u;
+    const double from[3] = { n->pos_ws[0], n->pos_ws[1], n->pos_ws[2] };
 
     for (int iter = 0; iter < KCC_MAX_DEPEN_ITERS; ++iter) {
         ivp_transform_r_t pose;
@@ -1029,6 +1075,7 @@ static void kcc_depenetrate(const ivp_environment_t *env,
                 seen_normals[seen_count][0] = hn[0];
                 seen_normals[seen_count][1] = hn[1];
                 seen_normals[seen_count][2] = hn[2];
+                seen_unmovable[seen_count] = kcc_unmovable_target(&hits[i]);
                 seen_count++;
             }
             if (d > max_depth) max_depth = d;
@@ -1073,22 +1120,63 @@ static void kcc_depenetrate(const ivp_environment_t *env,
             seen_normals[seen_count][0] = (double)rem_hits[i].normal_ws.k[0];
             seen_normals[seen_count][1] = (double)rem_hits[i].normal_ws.k[1];
             seen_normals[seen_count][2] = (double)rem_hits[i].normal_ws.k[2];
+            seen_unmovable[seen_count] = kcc_unmovable_target(&rem_hits[i]);
             seen_count++;
         }
     }
 
     if (residual_depth > n->radius * 0.02) {
-        for (uint32_t i = 0u; i < seen_count && !n->is_crushed; ++i) {
+        bool same_body = true;
+        for (uint32_t i = 0u; i < seen_count; ++i) {
             for (uint32_t j = i + 1u; j < seen_count; ++j) {
                 if (kcc_dot(seen_normals[i], seen_normals[j]) < -0.7) {
                     n->is_crushed = 1u;
-                    n->ground_state = IVP_CHAR_GROUND_CRUSHED;
-                    n->ragdoll_recommended = 1u;
-                    break;
+                    same_body &= seen_unmovable[i] && seen_unmovable[i] == seen_unmovable[j];
                 }
             }
         }
+        if (n->is_crushed && same_body && kcc_step_out(env, n, at_time, from, capsule, filter)) n->is_crushed = 0u;
+        if (n->is_crushed) {
+            n->ground_state = IVP_CHAR_GROUND_CRUSHED;
+            n->ragdoll_recommended = 1u;
+        }
     }
+}
+
+/* The pieces of one unmovable body cannot crush anything between them: its surface
+ * came up around the character, as where terrain is raised. Step onto it if the head
+ * is free and has room above. Returns false if there is no such way out. */
+static bool kcc_step_out(const ivp_environment_t *env, ivp_char_numeric_t *n, ivp_time_t at_time,
+                         const double from[3], const ivp_query_shape_t *capsule,
+                         const ivp_spatial_filter_t *filter)
+{
+    const double *u = n->up_dir_ws;
+    const double height = 2.0 * (n->half_height + n->radius);
+    const ivp_query_shape_t head = ivp_query_shape_sphere((ivp_real_t)(0.9 * n->radius));
+    const double head_pos[3] = { from[0] + n->half_height * u[0], from[1] + n->half_height * u[1], from[2] + n->half_height * u[2] };
+    const ivp_vec3r_t up = ivp_vec3r((ivp_real_t)u[0], (ivp_real_t)u[1], (ivp_real_t)u[2]);
+    const ivp_vec3r_t down = ivp_vec3r((ivp_real_t)-u[0], (ivp_real_t)-u[1], (ivp_real_t)-u[2]);
+    ivp_transform_r_t pose;
+    ivp_shapecast_hit_t hit;
+    kcc_build_pose(head_pos, u, n->basis_fwd_ws, n->yaw, &pose);
+    double room = height;
+    if (ivp_environment_shapecast_at(env, at_time, &head, &pose, &up, (ivp_real_t)height, filter, &hit)) {
+        if (hit.initially_overlapping) return false;
+        room = (double)hit.distance;
+    }
+    /* Down again from the highest place that is free, in steps */
+    for (double lift = room - n->skin_width; lift > 0.0; lift -= 0.25 * n->radius) {
+        const double at[3] = { from[0] + lift * u[0], from[1] + lift * u[1], from[2] + lift * u[2] };
+        kcc_build_pose(at, u, n->basis_fwd_ws, n->yaw, &pose);
+        if (ivp_environment_collide_shape_at(env, at_time, capsule, &pose, filter, NULL, 0u) != 0u) continue;
+        double drop = lift;
+        if (ivp_environment_shapecast_at(env, at_time, capsule, &pose, &down, (ivp_real_t)lift, filter, &hit)) {
+            drop = fmax(0.0, (double)hit.distance - n->skin_width);
+        }
+        for (int k = 0; k < 3; ++k) n->pos_ws[k] = at[k] - drop * u[k];
+        return true;
+    }
+    return false;
 }
 
 /* ── Auto-Step Up helper ────────────────────────────────────────────────── */
@@ -2433,6 +2521,62 @@ void ivp_char_system_post_sim_units(ivp_environment_t *env)
     }
 }
 
+/* A fast body can be in front of a character at the start of the PSI and behind it at
+ * the end. Sweep the character against it along their relative motion. */
+static void kcc_note_passing_body(ivp_environment_t *env, ivp_char_numeric_t *n, ivp_object_t *obj)
+{
+    ivp_transform_r_t before, after, pose;
+    ivp_object_calc_at_matrix(obj, env->pl->time_of_last_psi, &before);
+    ivp_object_calc_at_matrix(obj, env->pl->time_of_next_psi, &after);
+    double from[3], way[3];
+    for (int k = 0; k < 3; ++k) {
+        from[k] = n->prev_pos_ws[k] + (double)(after.pos.k[k] - before.pos.k[k]);
+        way[k] = n->pos_ws[k] - from[k];
+    }
+    const double dist = kcc_len(way);
+    if (!(dist > 0.5 * n->radius)) return;
+    const ivp_query_shape_t capsule =
+        ivp_query_shape_capsule((ivp_real_t)n->radius, (ivp_real_t)n->half_height);
+    kcc_build_pose(from, n->up_dir_ws, n->basis_fwd_ws, n->yaw, &pose);
+    const ivp_vec3r_t dir = ivp_vec3r((ivp_real_t)way[0], (ivp_real_t)way[1], (ivp_real_t)way[2]);
+    ivp_shapecast_hit_t hit;
+    if (!ivp_sq_shapecast_object_at(obj, env->pl->time_of_next_psi, &capsule, &pose, &dir,
+                                    (ivp_real_t)dist, &hit) || hit.initially_overlapping) return;
+    const double left = 1.0 - (double)hit.toi;
+    double normal[3], pt[3];
+    for (int k = 0; k < 3; ++k) {
+        normal[k] = (double)hit.hit_normal_ws.k[k];
+        pt[k] = (double)hit.hit_point_ws.k[k] - left * (double)(after.pos.k[k] - before.pos.k[k]);
+    }
+    kcc_record_impact_if_stronger(n, obj, normal, pt);
+}
+
+static void kcc_note_passing_bodies(ivp_environment_t *env, ivp_char_system_t *sys)
+{
+    const double dt = (double)ivp_env_get_delta_psi_time(env);
+    for (const ivp_sim_unit_t *su = env->pl->sim_units_manager.sim_units_slot0; su; su = su->next_sim_unit) {
+        for (int i = 0; i < ivp_pvec_len(&su->sim_unit_cores); ++i) {
+            const ivp_core_t *core = (const ivp_core_t *)ivp_pvec_at(&su->sim_unit_cores, i);
+            const double speed = (double)core->current_speed;
+            if (core->physical_unmoveable || !(speed * dt > 0.0)) continue;
+            const double size = (double)core->upper_limit_radius;
+            for (uint32_t c = sys->first_live; c != UINT32_MAX; c = sys->chars[c].num.next_live) {
+                ivp_char_numeric_t *n = &sys->chars[c].num;
+                double v[3], away[3];
+                kcc_world_velocity(n, v);
+                for (int k = 0; k < 3; ++k) away[k] = (double)core->m_world_f_core_last_psi.pos.k[k] - n->prev_pos_ws[k];
+                const double reach = (speed + kcc_len(v)) * dt;
+                if (!n->active || !n->has_prev_psi || !(reach > 0.5 * n->radius) ||
+                    kcc_len(away) > reach + size + n->radius + n->half_height) continue;
+                for (int o = 0; o < ivp_pvec_len(&core->objects); ++o) {
+                    ivp_object_t *obj = (ivp_object_t *)ivp_pvec_at(&core->objects, o);
+                    if (kcc_rigid_matches_filter(n, obj)) kcc_note_passing_body(env, n, obj);
+                }
+            }
+        }
+    }
+}
+
 /* The characters were stepped among bodies at the start of the PSI, but their poses
  * are those at its end. Now that the bodies are integrated, take riders along. */
 void ivp_char_system_follow_supports(ivp_environment_t *env)
@@ -2466,6 +2610,7 @@ void ivp_char_system_follow_supports(ivp_environment_t *env)
             for (int k = 0; k < 3; ++k) n->pos_ws[k] = kcc_canon(n->pos_ws[k]);
         }
     }
+    kcc_note_passing_bodies(env, sys);
 }
 
 void ivp_char_system_reset_time(ivp_environment_t *env, ivp_time_t offset)
@@ -2792,9 +2937,8 @@ ivp_result_t ivp_character_create(ivp_environment_t *env,
         !kcc_vec3r_is_finite(&desc->position_ws)) {
         return IVP_ERR_INVALID_ARG;
     }
-    if (desc->use_explicit_up && !kcc_vec3r_is_finite(&desc->up_dir_ws)) {
-        return IVP_ERR_INVALID_ARG;
-    }
+    double up[3] = { (double)desc->up_dir_ws.k[0], (double)desc->up_dir_ws.k[1], (double)desc->up_dir_ws.k[2] };
+    if (desc->use_explicit_up && !kcc_norm(up)) return IVP_ERR_INVALID_ARG;
 
     ivp_char_system_t *sys = kcc_ensure_system(env);
     if (!sys) return IVP_ERR_OUT_OF_MEMORY;
@@ -2854,12 +2998,7 @@ ivp_result_t ivp_character_create(ivp_environment_t *env,
     n->yaw = kcc_wrap_angle((double)desc->yaw);
 
     if (desc->use_explicit_up) {
-        n->up_dir_ws[0] = (double)desc->up_dir_ws.k[0];
-        n->up_dir_ws[1] = (double)desc->up_dir_ws.k[1];
-        n->up_dir_ws[2] = (double)desc->up_dir_ws.k[2];
-        if (!kcc_norm(n->up_dir_ws)) {
-            n->up_dir_ws[0] = 0.0; n->up_dir_ws[1] = 1.0; n->up_dir_ws[2] = 0.0;
-        }
+        memcpy(n->up_dir_ws, up, sizeof(up));
     } else {
         const double def_up[3] = { 0.0, 1.0, 0.0 };
         double grav[3], gmag = 0.0;
@@ -2999,7 +3138,8 @@ ivp_result_t ivp_character_teleport(ivp_environment_t *env,
     n->is_crushed = 0u;
     n->ragdoll_recommended = 0u;
     n->peak_impact_speed = 0.0;
-    kcc_reset_ground(inst);
+    if (reset_velocity) kcc_reset_ground(inst);
+    else kcc_lose_ground(inst);
     return IVP_OK;
 }
 

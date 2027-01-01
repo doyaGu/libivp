@@ -63,4 +63,13 @@ const ivp_compact_edge_t *ivp_sq_find_nearest_ledge_tri_edge(
     const double pt_os[3],
     const double out_normal_os[3]);
 
+/* Sweep a shape against one object only, whatever its layers */
+bool ivp_sq_shapecast_object_at(ivp_object_t *obj,
+                                ivp_time_t at_time,
+                                const ivp_query_shape_t *shape,
+                                const ivp_transform_r_t *start_pose_ws,
+                                const ivp_vec3r_t *dir_unit_ws,
+                                ivp_real_t max_distance,
+                                ivp_shapecast_hit_t *out_hit);
+
 #endif /* IVP_SPATIAL_QUERY_INTERNAL_H */

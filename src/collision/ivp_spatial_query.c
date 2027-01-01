@@ -2583,6 +2583,21 @@ static bool sq_sweep_begin(sq_sweep_ctx_t *ctx,
     return true;
 }
 
+bool ivp_sq_shapecast_object_at(ivp_object_t *obj,
+                                ivp_time_t at_time,
+                                const ivp_query_shape_t *shape,
+                                const ivp_transform_r_t *start_pose_ws,
+                                const ivp_vec3r_t *dir_unit_ws,
+                                ivp_real_t max_distance,
+                                ivp_shapecast_hit_t *out_hit)
+{
+    sq_sweep_ctx_t ctx;
+    if (!sq_sweep_begin(&ctx, at_time, shape, start_pose_ws, dir_unit_ws, max_distance, NULL)) return false;
+    sq_sweep_visit_obj(&ctx, obj);
+    if (ctx.has_hit) *out_hit = ctx.best;
+    return ctx.has_hit;
+}
+
 bool ivp_environment_shapecast_at(const struct ivp_environment *env,
                                   ivp_time_t at_time,
                                   const ivp_query_shape_t *shape,
