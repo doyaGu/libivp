@@ -272,7 +272,9 @@ static void sc_push_apart(ivp_softbody_inst_t *const of[4], const uint32_t id[4]
         ivp_softbody_inst_t *sb = of[i];
         const uint32_t v = id[i];
         if (w[i] > 0.0) {
-            const double s = w[i] * ct->c[i] * pen / w_eff;
+            /* Close to a pinned node the others have small weights only. */
+            const double most = (double)IVP_SOFT_MAX_LEVER * pen;
+            const double s = fmax(-most, fmin(most, w[i] * ct->c[i] * pen / w_eff));
             const double p = s * old_share;
             sb->nodes.pos_x[v] = ivp_soft_canon_real(sb->nodes.pos_x[v] + (ivp_real_t)(s * ct->n[0]));
             sb->nodes.pos_y[v] = ivp_soft_canon_real(sb->nodes.pos_y[v] + (ivp_real_t)(s * ct->n[1]));
@@ -298,7 +300,8 @@ static void sc_push_apart(ivp_softbody_inst_t *const of[4], const uint32_t id[4]
         if (w[i] <= 0.0) continue;
         ivp_softbody_inst_t *sb = of[i];
         const uint32_t v = id[i];
-        const double s = w[i] * ct->c[i] * share;
+        const double most = (double)IVP_SOFT_MAX_LEVER * (len <= max_slip ? 1.0 : max_slip / len);
+        const double s = fmax(-most, fmin(most, w[i] * ct->c[i] * share));
         sb->nodes.pos_x[v] = ivp_soft_canon_real(sb->nodes.pos_x[v] - (ivp_real_t)(s * slip[0]));
         sb->nodes.pos_y[v] = ivp_soft_canon_real(sb->nodes.pos_y[v] - (ivp_real_t)(s * slip[1]));
         sb->nodes.pos_z[v] = ivp_soft_canon_real(sb->nodes.pos_z[v] - (ivp_real_t)(s * slip[2]));

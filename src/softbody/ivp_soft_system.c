@@ -1107,6 +1107,7 @@ typedef struct soft_ov_query_ctx {
     ivp_softbody_inst_t   *sb;
     double                 bmin[3];
     double                 bmax[3];
+    double                 look_ahead; /* seconds that a body may move on */
     ivp_object_t          *inline_objs[64];
     ivp_object_t         **objs;
     uint32_t               count;
@@ -1128,6 +1129,15 @@ static bool soft_ov_node_filter(void *opaque, const ivp_ov_node_t *node)
     return true;
 }
 
+/* current_speed is the one of the last PSI: a push may have come since. */
+static double soft_core_speed(const ivp_core_t *core)
+{
+    const ivp_vec3f_t v = ivp_core_speed_f(core);
+    const double v2 = (double)v.k[0] * (double)v.k[0] + (double)v.k[1] * (double)v.k[1] +
+                      (double)v.k[2] * (double)v.k[2];
+    return fmax((double)core->current_speed, sqrt(v2));
+}
+
 static bool soft_ov_obj_filter(void *opaque, ivp_object_t *obj)
 {
     const soft_ov_query_ctx_t *ctx = (const soft_ov_query_ctx_t *)opaque;
@@ -1138,8 +1148,9 @@ static bool soft_ov_obj_filter(void *opaque, ivp_object_t *obj)
     if ((sb->layer_mask & obj->layer_mask) == 0u) return false;
 
     const ivp_core_t *core = obj->physical_core;
+    const double speed = soft_core_speed(core);
     const double r = (double)core->upper_limit_radius + (double)obj->extra_radius +
-                     (double)core->current_speed * 0.03 + 0.05;
+                     speed * ctx->look_ahead + 0.05;
     const double cx = (double)core->m_world_f_core_last_psi.pos.k[0];
     const double cy = (double)core->m_world_f_core_last_psi.pos.k[1];
     const double cz = (double)core->m_world_f_core_last_psi.pos.k[2];
@@ -1168,6 +1179,36 @@ static void soft_ov_obj_visit(void *opaque, ivp_object_t *obj)
         ctx->cap = new_cap;
     }
     ctx->objs[ctx->count++] = obj;
+}
+
+/* The OV tree holds a body where it was entered last. One that comes from farther
+ * away within a PSI is not near the soft body in it. Returns the cores that may;
+ * NULL with a count of 0 if there are none. */
+static ivp_core_t **soft_collect_fast_cores(ivp_soft_system_t *sys, double look_ahead, uint32_t *count)
+{
+    const double slow = 0.25; /* metres */
+    ivp_core_t **cores = NULL;
+    uint32_t n = 0u;
+    for (int pass = 0; pass < 2; ++pass) {
+        uint32_t at = 0u;
+        for (const ivp_sim_unit_t *su = sys->env->pl->sim_units_manager.sim_units_slot0; su; su = su->next_sim_unit) {
+            for (int i = 0; i < ivp_pvec_len(&su->sim_unit_cores); ++i) {
+                ivp_core_t *core = (ivp_core_t *)ivp_pvec_at(&su->sim_unit_cores, i);
+                if (core->physical_unmoveable || soft_core_speed(core) * look_ahead <= slow) continue;
+                if (cores) cores[at] = core;
+                at++;
+            }
+        }
+        n = at;
+        if (pass > 0 || n == 0u) break;
+        cores = (ivp_core_t **)ivp_arena_alloc(&sys->soft_arena, (size_t)n * sizeof(ivp_core_t *));
+        if (!cores) {
+            n = 0u;
+            break;
+        }
+    }
+    *count = n;
+    return cores;
 }
 
 static void soft_sort_slots_by_seq(const ivp_soft_system_t *sys, uint32_t *slots, uint32_t count)
@@ -1337,6 +1378,10 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
     /* Begin per-PSI scratch transaction on soft_arena (ended in post_sim_units) */
     ivp_arena_begin_transaction(&sys->soft_arena);
 
+    const double look_ahead = fmax(0.03, 2.0 * dt_psi);
+    uint32_t fast_count = 0u;
+    ivp_core_t **const fast_cores = soft_collect_fast_cores(sys, look_ahead, &fast_count);
+
     /* 1. Collect all alive softbodies sorted by monotonic create_seq (slot-independent!) */
     uint32_t *active_slots = (uint32_t *)ivp_arena_alloc(
         &sys->soft_arena, (size_t)sys->body_count * sizeof(uint32_t));
@@ -1390,6 +1435,7 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
             qctx.tree = &env->pl->ov_tree;
             qctx.alloc = sys->allocator;
             qctx.sb = sb;
+            qctx.look_ahead = look_ahead;
             qctx.bmin[0] = (double)sb->fat_aabb_min.k[0];
             qctx.bmin[1] = (double)sb->fat_aabb_min.k[1];
             qctx.bmin[2] = (double)sb->fat_aabb_min.k[2];
@@ -1403,6 +1449,12 @@ void ivp_soft_system_pre_psi(ivp_environment_t *env)
                                        IVP_OV_QUERY_FORWARD,
                                        soft_ov_node_filter, soft_ov_obj_filter,
                                        soft_ov_obj_visit, &qctx);
+            for (uint32_t k = 0u; k < fast_count; ++k) {
+                for (int o = 0; o < ivp_pvec_len(&fast_cores[k]->objects); ++o) {
+                    ivp_object_t *obj = (ivp_object_t *)ivp_pvec_at(&fast_cores[k]->objects, o);
+                    if (soft_ov_obj_filter(&qctx, obj)) soft_ov_obj_visit(&qctx, obj);
+                }
+            }
             if (qctx.count > 0u) {
                 soft_sort_objects_by_core_id(qctx.objs, qctx.count);
                 sb->overlap_objs = (ivp_object_t **)ivp_arena_alloc(

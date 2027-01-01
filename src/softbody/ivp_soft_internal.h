@@ -28,6 +28,8 @@
 #define IVP_SOFT_DEFAULT_SUBSTEPS       6
 #define IVP_SOFT_LOCAL_EVENTS_CAP       32u
 #define IVP_SOFT_SLAB_ALIGN             32u
+/* How far a contact may move a node, in penetrations */
+#define IVP_SOFT_MAX_LEVER              1.5f
 
 /* Shared canonical tetrahedron face vertex winding (face f is opposite vertex f;
  * inward-CW when det(Dm) > 0, so (c - a) x (b - a) points strictly outward). */
@@ -536,6 +538,7 @@ typedef struct ivp_soft_anchor {
     ivp_real_t   compliance;
     ivp_real_t   break_force;
     float        lambda;
+    double       hold_ws[3];       /* impulse of this PSI that holds the body at a pinned node */
 } ivp_soft_anchor_t;
 
 /* ── Priority-460 Single Interleaved Multiphysics Bus Controller ────────── */

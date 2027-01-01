@@ -511,6 +511,14 @@ typedef struct mp_contact_frame {
     double             inv_h;
 } mp_contact_frame_t;
 
+/* A contact close to a pinned node moves the others by the penetration divided
+ * by their small weight, which would throw them away. Free triangles of even
+ * mass stay below 1.4 penetrations. */
+static double mp_limit_lever(double move, double most)
+{
+    return fmin(move, (double)IVP_SOFT_MAX_LEVER * most);
+}
+
 /* Unified N-vertex (1 = node, 3 = triangle) XPBD normal + Coulomb friction resolver. */
 static void mp_resolve_weighted_contact(ivp_environment_t *env,
                                         ivp_softbody_inst_t *sb,
@@ -584,13 +592,13 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
     for (int k = 0; k < n_verts; ++k) {
         if (ws[k] <= 0.0) continue;
         const uint32_t vk = verts[k];
-        const double s = ws[k] * bary[k] * dl_n;
+        const double s = mp_limit_lever(ws[k] * bary[k] * dl_n, pen_eff);
         sb->nodes.pos_x[vk] = ivp_soft_canon_real(sb->nodes.pos_x[vk] + (ivp_real_t)(s * normal_ws[0]));
         sb->nodes.pos_y[vk] = ivp_soft_canon_real(sb->nodes.pos_y[vk] + (ivp_real_t)(s * normal_ws[1]));
         sb->nodes.pos_z[vk] = ivp_soft_canon_real(sb->nodes.pos_z[vk] + (ivp_real_t)(s * normal_ws[2]));
         /* Use the same dynamic multiplier on both sides, including
          * barycentric contacts. Only the static part shifts history. */
-        const double excess = ws[k] * bary[k] * (dl_n * 0.25 * pen_static / pen_eff);
+        const double excess = s * (0.25 * pen_static / pen_eff);
         if (excess > 0.0) {
             sb->nodes.sub_prev_x[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_x[vk] + (ivp_real_t)(excess * normal_ws[0]));
             sb->nodes.sub_prev_y[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_y[vk] + (ivp_real_t)(excess * normal_ws[1]));
@@ -641,7 +649,7 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
     for (int k = 0; k < n_verts; ++k) {
         if (ws[k] <= 0.0) continue;
         const uint32_t vk = verts[k];
-        const double s = ws[k] * bary[k] * dl_t;
+        const double s = mp_limit_lever(ws[k] * bary[k] * dl_t, dt_len);
         sb->nodes.pos_x[vk] = ivp_soft_canon_real(sb->nodes.pos_x[vk] - (ivp_real_t)(s * t_dir[0]));
         sb->nodes.pos_y[vk] = ivp_soft_canon_real(sb->nodes.pos_y[vk] - (ivp_real_t)(s * t_dir[1]));
         sb->nodes.pos_z[vk] = ivp_soft_canon_real(sb->nodes.pos_z[vk] - (ivp_real_t)(s * t_dir[2]));
@@ -673,6 +681,98 @@ static inline void mp_resolve_tri_contact(ivp_environment_t *env,
 }
 
 /* ── Exact rigid narrowphase: Ball + Swept CCD, Polygon Ledge QBVH ──────── */
+
+static double mp_segment_triangle_distance_sq(
+    const double p[3], const double q[3],
+    const double a[3], const double b[3], const double c[3],
+    double axis[3], double face[3], double bary[3]);
+
+/* The longest way that a node went in this substep */
+static double mp_longest_motion(const ivp_softbody_inst_t *sb)
+{
+    double most = 0.0;
+    for (uint32_t i = 0u; i < sb->nodes.count; ++i) {
+        const double d[3] = {
+            (double)(sb->nodes.pos_x[i] - sb->nodes.sub_prev_x[i]),
+            (double)(sb->nodes.pos_y[i] - sb->nodes.sub_prev_y[i]),
+            (double)(sb->nodes.pos_z[i] - sb->nodes.sub_prev_z[i])
+        };
+        most = fmax(most, mp_dot3(d, d));
+    }
+    return sqrt(most);
+}
+
+/* The axis of a ball (a point), a capsule or a cylinder, before and after the
+ * substep */
+typedef struct mp_swept_axis {
+    double from[2][3], to[2][3];
+    double radius;
+} mp_swept_axis_t;
+
+/* Finds where a cloth triangle first touches the swept axis, by conservative
+ * advancement. Returns the penetration at the end of the substep against the
+ * side that it came from, `thick` included; 0 if they did not meet. */
+static double mp_sweep_axis_vs_triangle(const mp_swept_axis_t *sw, const ivp_softbody_inst_t *sb,
+                                        const uint32_t tv[3], double thick,
+                                        double n[3], double bary[3], double axis_end[3])
+{
+    double x0[3][3], x1[3][3], speed = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t v = tv[i];
+        x0[i][0] = (double)sb->nodes.sub_prev_x[v]; x1[i][0] = (double)sb->nodes.pos_x[v];
+        x0[i][1] = (double)sb->nodes.sub_prev_y[v]; x1[i][1] = (double)sb->nodes.pos_y[v];
+        x0[i][2] = (double)sb->nodes.sub_prev_z[v]; x1[i][2] = (double)sb->nodes.pos_z[v];
+    }
+    /* Motion relative to the middle of the axis */
+    double mid[3];
+    for (int k = 0; k < 3; ++k) {
+        mid[k] = 0.5 * (sw->to[0][k] + sw->to[1][k] - sw->from[0][k] - sw->from[1][k]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const double d[3] = { x1[i][0] - x0[i][0] - mid[0], x1[i][1] - x0[i][1] - mid[1], x1[i][2] - x0[i][2] - mid[2] };
+        speed = fmax(speed, sqrt(mp_dot3(d, d)));
+    }
+    /* Crossing takes more than the radius. */
+    if (speed <= sw->radius) return 0.0;
+    double turn = 0.0;
+    for (int i = 0; i < 2; ++i) {
+        const double d[3] = { sw->to[i][0] - sw->from[i][0] - mid[0], sw->to[i][1] - sw->from[i][1] - mid[1],
+                              sw->to[i][2] - sw->from[i][2] - mid[2] };
+        turn = fmax(turn, sqrt(mp_dot3(d, d)));
+    }
+    speed += turn;
+
+    double t = 0.0;
+    const double close = 1.0e-3 * sw->radius;
+    for (int step = 0; step < 32; ++step) {
+        double ax[2][3], x[3][3], axis[3], face[3];
+        for (int k = 0; k < 3; ++k) {
+            for (int i = 0; i < 2; ++i) ax[i][k] = sw->from[i][k] + t * (sw->to[i][k] - sw->from[i][k]);
+            for (int i = 0; i < 3; ++i) x[i][k] = x0[i][k] + t * (x1[i][k] - x0[i][k]);
+        }
+        const double dist = sqrt(mp_segment_triangle_distance_sq(ax[0], ax[1], x[0], x[1], x[2], axis, face, bary));
+        const double gap = dist - sw->radius;
+        if (gap <= close) {
+            if (t <= 0.0 && gap <= 0.0) return 0.0; /* overlapped before */
+            double d[3], length2 = 0.0, at = 0.0, end[3];
+            for (int k = 0; k < 3; ++k) {
+                n[k] = (face[k] - axis[k]) / dist;
+                d[k] = ax[1][k] - ax[0][k];
+                length2 += d[k] * d[k];
+                at += d[k] * (axis[k] - ax[0][k]);
+            }
+            at = length2 > 0.0 ? at / length2 : 0.0;
+            for (int k = 0; k < 3; ++k) {
+                axis_end[k] = sw->to[0][k] + at * (sw->to[1][k] - sw->to[0][k]);
+                end[k] = bary[0] * x1[0][k] + bary[1] * x1[1][k] + bary[2] * x1[2][k] - axis_end[k];
+            }
+            return fmax(0.0, sw->radius + thick - mp_dot3(end, n));
+        }
+        t += gap / speed;
+        if (t >= 1.0) return 0.0;
+    }
+    return 0.0;
+}
 
 static void mp_collide_soft_vs_ball(ivp_environment_t *env,
                                     ivp_softbody_inst_t *sb,
@@ -717,7 +817,11 @@ static void mp_collide_soft_vs_ball(ivp_environment_t *env,
         bool swept_hit = false;
         double hit_vec[3] = { d_curr[0], d_curr[1], d_curr[2] };
 
-        if (dist2 >= r2 && seg2 > 1.0e-12) {
+        /* A node that came through the centre of the ball must not leave on
+         * the other side. */
+        const bool across = mp_dot3(d_prev, d_curr) < 0.0 &&
+                            mp_dot3(d_prev, d_prev) > (double)ball_r_f * (double)ball_r_f;
+        if ((dist2 >= r2 || across) && seg2 > 1.0e-12) {
             /* Check closest approach along relative sweep [0, 1] for tunneling */
             double tau = -mp_dot3(d_prev, seg) / seg2;
             if (tau > 0.0 && tau < 1.0) {
@@ -776,6 +880,12 @@ static void mp_collide_soft_vs_ball(ivp_environment_t *env,
             pos[0] - prev_pos[0], pos[1] - prev_pos[1], pos[2] - prev_pos[2]
         };
         const double sweep_len = sqrt(mp_dot3(sweep_v, sweep_v));
+        /* The ball against a cloth that is the faster one */
+        const double cloth_motion = is_cloth ? mp_longest_motion(sb) : 0.0;
+        const bool cloth_is_fast = cloth_motion > 0.5 * (double)ball_r_f;
+        mp_swept_axis_t swept;
+        swept.radius = (double)ball_r_f;
+        for (int i = 0; i < 2; ++i) memcpy(swept.from[i], prev_pos, sizeof(prev_pos));
 
         for (uint32_t t = 0u; t < sb->active_tri_count; ++t) {
             if (is_cloth && !sb->tri_alive[t]) continue;
@@ -785,7 +895,7 @@ static void mp_collide_soft_vs_ball(ivp_environment_t *env,
             const double c[3] = { (double)sb->nodes.pos_x[tv[2]], (double)sb->nodes.pos_y[tv[2]], (double)sb->nodes.pos_z[tv[2]] };
 
             /* Fast bounding sphere reject */
-            const double pad = radius + (is_cloth ? sweep_len : 0.0);
+            const double pad = radius + (is_cloth ? sweep_len : 0.0) + (cloth_is_fast ? cloth_motion : 0.0);
             double mn_x = a[0] < b[0] ? a[0] : b[0]; if (c[0] < mn_x) mn_x = c[0];
             double mx_x = a[0] > b[0] ? a[0] : b[0]; if (c[0] > mx_x) mx_x = c[0];
             if (pos[0] < mn_x - pad || pos[0] > mx_x + pad) continue;
@@ -845,6 +955,23 @@ static void mp_collide_soft_vs_ball(ivp_environment_t *env,
                 }
             }
 
+            if (!crossed && cloth_is_fast) {
+                double n[3], swept_bary[3], center[3];
+                for (int i = 0; i < 2; ++i) memcpy(swept.to[i], pos, sizeof(pos));
+                const double pen = mp_sweep_axis_vs_triangle(&swept, sb, tv, (double)sb->material.thickness,
+                                                             n, swept_bary, center);
+                /* Against the nearest point only where that lies on the other side */
+                if (pen > 0.0 && (dist2 >= r2 || mp_dot3(diff, n) < 0.0)) {
+                    const double contact[3] = {
+                        pos[0] + n[0] * (double)ball_r_f,
+                        pos[1] + n[1] * (double)ball_r_f,
+                        pos[2] + n[2] * (double)ball_r_f
+                    };
+                    mp_resolve_tri_contact(env, sb, tv, swept_bary, &cf, contact, n, pen);
+                    if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+                    continue;
+                }
+            }
             if (crossed) {
                 const double cur_pt[3] = {
                     bary[0] * a[0] + bary[1] * b[0] + bary[2] * c[0],
@@ -1474,6 +1601,56 @@ typedef struct mp_ledge_contact {
     double *pos;
 } mp_ledge_contact_t;
 
+/* The plane through which the way from `from` to `to` enters the convex grown by
+ * `grow`, or -1 if it starts inside or passes by */
+static int32_t mp_ledge_entry_plane(const mp_convex_plane_t *planes, uint32_t count,
+                                    const double from[3], const double to[3], double grow)
+{
+    const double d[3] = { to[0] - from[0], to[1] - from[1], to[2] - from[2] };
+    double t_enter = 0.0, t_exit = 1.0;
+    int32_t enter = -1;
+    for (uint32_t k = 0u; k < count; ++k) {
+        const double num = (planes[k].d + grow) - mp_dot3(planes[k].n, from);
+        const double den = mp_dot3(planes[k].n, d);
+        if (fabs(den) < 1.0e-12) {
+            if (num < 0.0) return -1;
+        } else {
+            const double t = num / den;
+            if (den < 0.0) {
+                if (t > t_enter) { t_enter = t; enter = (int32_t)k; }
+            } else if (t < t_exit) {
+                t_exit = t;
+            }
+            if (t_enter > t_exit) return -1;
+        }
+    }
+    return t_enter < 1.0 && t_exit > t_enter ? enter : -1;
+}
+
+/* Push back to the plane where the point came in */
+static bool mp_back_to_plane(const mp_convex_plane_t *plane, const double p_os[3], double thick,
+                             double n_os[3], double surf_os[3], double *pen)
+{
+    *pen = (plane->d + thick) - mp_dot3(plane->n, p_os);
+    if (*pen <= 0.0) return false;
+    for (int k = 0; k < 3; ++k) {
+        n_os[k] = plane->n[k];
+        surf_os[k] = p_os[k] + (*pen - thick) * plane->n[k];
+    }
+    return true;
+}
+
+/* A point that came in through one side and is nearer to the opposite one now
+ * would be pushed through the convex, and gain speed on the way. */
+static void mp_keep_entry_side(const mp_convex_plane_t *planes, uint32_t count,
+                               const double from[3], const double p_os[3], double thick,
+                               double n_os[3], double surf_os[3], double *pen)
+{
+    const int32_t enter = mp_ledge_entry_plane(planes, count, from, p_os, 0.0);
+    if (enter < 0 || mp_dot3(planes[enter].n, n_os) >= 0.0) return;
+    (void)mp_back_to_plane(&planes[enter], p_os, thick, n_os, surf_os, pen);
+}
+
 static void mp_collide_ledge_planes(void *opaque, const ivp_compact_ledge_t *ledge,
                                     const mp_convex_plane_t *planes, uint32_t pcnt,
                                     const double lmin[3], const double lmax[3])
@@ -1497,62 +1674,33 @@ static void mp_collide_ledge_planes(void *opaque, const ivp_compact_ledge_t *led
         double p_os[3];
         mp_ws_to_os(rot, pos, p_ws, p_os);
 
-        if (p_os[0] < lmin[0] - thick || p_os[0] > lmax[0] + thick ||
-            p_os[1] < lmin[1] - thick || p_os[1] > lmax[1] + thick ||
-            p_os[2] < lmin[2] - thick || p_os[2] > lmax[2] + thick) {
-            /* Optional Cyrus-Beck swept check if node moved far in OS */
-            const double p_prev_ws[3] = {
-                (double)sb->nodes.sub_prev_x[i],
-                (double)sb->nodes.sub_prev_y[i],
-                (double)sb->nodes.sub_prev_z[i]
-            };
-            double p_prev_os[3];
-            mp_ws_to_os(cf->prev_rot, cf->prev_pos, p_prev_ws, p_prev_os);
+        const double p_prev_ws[3] = {
+            (double)sb->nodes.sub_prev_x[i],
+            (double)sb->nodes.sub_prev_y[i],
+            (double)sb->nodes.sub_prev_z[i]
+        };
+        double n_os[3], surf_os[3], p_prev_os[3], pen = 0.0;
+        const bool near_box = p_os[0] >= lmin[0] - thick && p_os[0] <= lmax[0] + thick &&
+                              p_os[1] >= lmin[1] - thick && p_os[1] <= lmax[1] + thick &&
+                              p_os[2] >= lmin[2] - thick && p_os[2] <= lmax[2] + thick;
+        bool hit = near_box && mp_point_vs_convex_ledge(ledge, planes, pcnt, p_os, thick,
+                                                        n_os, surf_os, &pen);
+        mp_ws_to_os(cf->prev_rot, cf->prev_pos, p_prev_ws, p_prev_os);
+        if (hit) {
+            mp_keep_entry_side(planes, pcnt, p_prev_os, p_os, thick, n_os, surf_os, &pen);
+        } else {
+            /* Cyrus-Beck swept check if the node moved far: it can have
+             * passed through the whole ledge. */
             const double d_os[3] = {
                 p_os[0] - p_prev_os[0], p_os[1] - p_prev_os[1], p_os[2] - p_prev_os[2]
             };
             if (mp_dot3(d_os, d_os) <= thick * thick) continue;
-
-            double t_enter = 0.0, t_exit = 1.0;
-            int32_t enter_plane = -1;
-            bool clipped = false;
-            for (uint32_t k = 0u; k < pcnt; ++k) {
-                const double num = (planes[k].d + thick) - mp_dot3(planes[k].n, p_prev_os);
-                const double den = mp_dot3(planes[k].n, d_os);
-                if (fabs(den) < 1.0e-12) {
-                    if (num < 0.0) { clipped = true; break; }
-                } else {
-                    const double t = num / den;
-                    if (den < 0.0) {
-                        if (t > t_enter) { t_enter = t; enter_plane = (int32_t)k; }
-                    } else {
-                        if (t < t_exit) t_exit = t;
-                    }
-                    if (t_enter > t_exit) { clipped = true; break; }
-                }
-            }
-            if (clipped || enter_plane < 0 || t_enter <= 0.0 || t_enter >= 1.0 || t_exit <= t_enter) {
-                continue;
-            }
-            /* Tunneling through convex ledge detected: project onto entry plane */
-            const uint32_t ep = (uint32_t)enter_plane;
-            const double pen = (planes[ep].d + thick) - mp_dot3(planes[ep].n, p_os);
-            if (pen > 0.0) {
-                double n_ws[3], surf_os[3], surf_ws[3];
-                mp_mat3_mul_vec(rot, planes[ep].n, n_ws);
-                for (int a = 0; a < 3; ++a) {
-                    surf_os[a] = p_os[a] + (pen - thick) * planes[ep].n[a];
-                }
-                mp_os_to_ws(rot, pos, surf_os, surf_ws);
-                mp_resolve_node_contact(env, sb, i, cf, surf_ws, n_ws, pen);
-                if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
-            }
-            continue;
+            int32_t enter = near_box ? -1 : mp_ledge_entry_plane(planes, pcnt, p_prev_os, p_os, thick);
+            /* It can also have started within the thickness. */
+            if (enter < 0) enter = mp_ledge_entry_plane(planes, pcnt, p_prev_os, p_os, 0.0);
+            hit = enter >= 0 && mp_back_to_plane(&planes[enter], p_os, thick, n_os, surf_os, &pen);
         }
-
-        double n_os[3], surf_os[3], pen = 0.0;
-        if (mp_point_vs_convex_ledge(ledge, planes, pcnt, p_os, thick,
-                                     n_os, surf_os, &pen)) {
+        if (hit) {
             double n_ws[3], surf_ws[3];
             mp_mat3_mul_vec(rot, n_os, n_ws);
             mp_os_to_ws(rot, pos, surf_os, surf_ws);
@@ -1592,6 +1740,14 @@ static void mp_collide_ledge_planes(void *opaque, const ivp_compact_ledge_t *led
                 double n_os[3], surf_os[3], pen = 0.0;
                 if (mp_point_vs_convex_ledge(ledge, planes, pcnt, sp_os, thick,
                                              n_os, surf_os, &pen)) {
+                    const double prev_ws[3] = {
+                        b[0] * (double)sb->nodes.sub_prev_x[tv[0]] + b[1] * (double)sb->nodes.sub_prev_x[tv[1]] + b[2] * (double)sb->nodes.sub_prev_x[tv[2]],
+                        b[0] * (double)sb->nodes.sub_prev_y[tv[0]] + b[1] * (double)sb->nodes.sub_prev_y[tv[1]] + b[2] * (double)sb->nodes.sub_prev_y[tv[2]],
+                        b[0] * (double)sb->nodes.sub_prev_z[tv[0]] + b[1] * (double)sb->nodes.sub_prev_z[tv[1]] + b[2] * (double)sb->nodes.sub_prev_z[tv[2]]
+                    };
+                    double prev_os[3];
+                    mp_ws_to_os(cf->prev_rot, cf->prev_pos, prev_ws, prev_os);
+                    mp_keep_entry_side(planes, pcnt, prev_os, sp_os, thick, n_os, surf_os, &pen);
                     double n_ws[3], surf_ws[3];
                     mp_mat3_mul_vec(rot, n_os, n_ws);
                     mp_os_to_ws(rot, pos, surf_os, surf_ws);
@@ -1684,6 +1840,31 @@ static double mp_segment_triangle_distance_sq(
     return best;
 }
 
+/* The same for the exact capsule or rounded cylinder: the contact where the way
+ * from `from` to `to` enters it, by conservative advancement. */
+static bool mp_analytic_entry(ivp_analytic_primitive_t kind, double radius, double half_height,
+                              double convex_radius, const double from[3], const double to[3],
+                              double surf_os[3], double n_os[3])
+{
+    const double d[3] = { to[0] - from[0], to[1] - from[1], to[2] - from[2] };
+    const double len = sqrt(mp_dot3(d, d));
+    /* Crossing takes more than the radius. */
+    if (len <= fmin(radius, kind == IVP_ANALYTIC_CAPSULE ? radius : half_height)) return false;
+    double t = 0.0;
+    for (int step = 0; step < 32; ++step) {
+        const double p[3] = { from[0] + t * d[0], from[1] + t * d[1], from[2] + t * d[2] };
+        double pen;
+        /* Farther than it goes: no contact */
+        if (!ivp_sq_analytic_point_contact_os(kind, radius, half_height, convex_radius, p, len,
+                                              surf_os, n_os, &pen)) return false;
+        const double gap = len - pen;
+        if (gap <= 1.0e-3 * radius) return t > 0.0 || gap > 0.0;
+        t += gap / len;
+        if (t >= 1.0) return false;
+    }
+    return false;
+}
+
 static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
                                        ivp_softbody_inst_t *sb,
                                        ivp_object_t *obj,
@@ -1719,9 +1900,24 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
             double p_os[3];
             mp_ws_to_os(rot, pos, p_ws, p_os);
             double n_os[3], surf_os[3], pen = 0.0;
-            if (ivp_sq_analytic_point_contact_os(akind, r_outer, hh_outer, cr_outer,
-                                                 p_os, thick, surf_os, n_os, &pen) &&
-                pen > 0.0) {
+            bool hit = ivp_sq_analytic_point_contact_os(akind, r_outer, hh_outer, cr_outer,
+                                                        p_os, thick, surf_os, n_os, &pen);
+            const double p_prev_ws[3] = {
+                (double)sb->nodes.sub_prev_x[i],
+                (double)sb->nodes.sub_prev_y[i],
+                (double)sb->nodes.sub_prev_z[i]
+            };
+            double p_prev_os[3], entry_n[3], entry_surf[3];
+            mp_ws_to_os(prev_rot, prev_pos, p_prev_ws, p_prev_os);
+            if (mp_analytic_entry(akind, r_outer, hh_outer, cr_outer, p_prev_os, p_os, entry_surf, entry_n) &&
+                (!hit || mp_dot3(entry_n, n_os) < 0.0)) {
+                const double off[3] = { p_os[0] - entry_surf[0], p_os[1] - entry_surf[1], p_os[2] - entry_surf[2] };
+                pen = thick - mp_dot3(off, entry_n);
+                memcpy(n_os, entry_n, sizeof(n_os));
+                memcpy(surf_os, entry_surf, sizeof(surf_os));
+                hit = true;
+            }
+            if (hit && pen > 0.0) {
                 double n_ws[3], surf_ws[3];
                 mp_mat3_mul_vec(rot, n_os, n_ws);
                 mp_os_to_ws(rot, pos, surf_os, surf_ws);
@@ -1738,7 +1934,25 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
             const bool is_tet_vol = (sb->mesh->kind == IVP_SOFTBODY_TET_VOLUME);
             const double radius_pad = r_outer + thick;
             const double rpad2 = radius_pad * radius_pad;
-            const double bound_pad = hh_outer + r_outer + thick;
+            const double cloth_motion = is_cloth ? mp_longest_motion(sb) : 0.0;
+            /* A ring of triangles can jump over it where no node hits it. A
+             * cylinder holds a capsule, which will do for that. */
+            const double swept_hh = akind == IVP_ANALYTIC_CAPSULE ? hh_outer : fmax(0.0, hh_outer - r_outer);
+            double axis_motion = 0.0;
+            mp_swept_axis_t swept;
+            swept.radius = r_outer;
+            for (int i = 0; i < 2; ++i) {
+                double d[3];
+                for (int k = 0; k < 3; ++k) {
+                    const double reach = (i ? swept_hh : -swept_hh);
+                    swept.from[i][k] = prev_pos[k] + reach * prev_rot[3 * k + 1];
+                    swept.to[i][k] = pos[k] + reach * rot[3 * k + 1];
+                    d[k] = swept.to[i][k] - swept.from[i][k];
+                }
+                axis_motion = fmax(axis_motion, sqrt(mp_dot3(d, d)));
+            }
+            const bool may_cross = is_cloth && cloth_motion + axis_motion > r_outer;
+            const double bound_pad = hh_outer + r_outer + thick + (may_cross ? cloth_motion + axis_motion : 0.0);
 
             for (uint32_t t = 0u; t < sb->active_tri_count; ++t) {
                 if (is_cloth && !sb->tri_alive[t]) continue;
@@ -1772,6 +1986,25 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
                 double best_seg[3], best_cl[3], best_bary[3];
                 const double best_d2 = mp_segment_triangle_distance_sq(
                     seg_a, seg_b, a, b, c, best_seg, best_cl, best_bary);
+
+                if (may_cross) {
+                    double n[3], swept_bary[3], axis_end[3];
+                    for (int i = 0; i < 2; ++i) {
+                        for (int k = 0; k < 3; ++k) swept.to[i][k] = pos[k] + (i ? swept_hh : -swept_hh) * ax_y[k];
+                    }
+                    const double pen = mp_sweep_axis_vs_triangle(&swept, sb, tv, thick, n, swept_bary, axis_end);
+                    const double to_cloth[3] = {
+                        best_cl[0] - best_seg[0], best_cl[1] - best_seg[1], best_cl[2] - best_seg[2]
+                    };
+                    if (pen > 0.0 && (best_d2 >= rpad2 || mp_dot3(to_cloth, n) < 0.0)) {
+                        const double contact[3] = {
+                            axis_end[0] + n[0] * r_outer, axis_end[1] + n[1] * r_outer, axis_end[2] + n[2] * r_outer
+                        };
+                        mp_resolve_tri_contact(env, sb, tv, swept_bary, &cf, contact, n, pen);
+                        if (proxy) mp_object_transform(obj, proxy, false, rot, pos);
+                        continue;
+                    }
+                }
 
                 if (is_tet_vol) {
                     const double e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
@@ -1854,12 +2087,84 @@ static void mp_collide_soft_vs_polygon(ivp_environment_t *env,
 
 /* ── Bidirectional rigid-soft anchor solver ─────────────────────────────── */
 
+static void mp_break_anchor(ivp_softbody_inst_t *sb, ivp_soft_anchor_t *anc,
+                            const double point_ws[3], const double dir_ws[3], double force)
+{
+    const uint32_t ni = anc->node_index;
+    anc->broken_pending = true;
+    sb->nodes.inv_mass[ni] = sb->nodes.pinned_mask[ni] ? 0.0f : sb->nodes.rest_inv_mass[ni];
+    sb->broken_anchor_count++;
+
+    ivp_soft_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = IVP_SOFT_EV_ANCHOR_BROKEN;
+    ev.soft_handle.slot = sb->slot;
+    ev.soft_handle.generation = sb->generation;
+    ev.anchor_handle.slot = anc->slot;
+    ev.anchor_handle.generation = anc->generation;
+    ev.rigid_obj = anc->rigid_obj;
+    ev.element_index = ni;
+    ev.point_ws = ivp_vec3r((ivp_real_t)point_ws[0], (ivp_real_t)point_ws[1], (ivp_real_t)point_ws[2]);
+    ev.normal_ws = ivp_vec3r((ivp_real_t)dir_ws[0], (ivp_real_t)dir_ws[1], (ivp_real_t)dir_ws[2]);
+    ev.stress_or_force = (ivp_real_t)force;
+    ivp_soft_record_local_event(sb, &ev);
+}
+
+/* A pinned node holds the body that is attached to it. The core moves at its final
+ * speed for the whole PSI, whatever the substeps did to the position of its proxy:
+ * look for the speed that brings the anchor point to the node at the end of the PSI. */
+static void mp_hold_at_pinned_node(ivp_softbody_inst_t *sb, ivp_soft_anchor_t *anc,
+                                   mp_shadow_rigid_t *proxy, const double point_ws[3],
+                                   double dt_psi, double inv_h)
+{
+    const uint32_t ni = anc->node_index;
+    const double node[3] = {
+        (double)sb->nodes.pos_x[ni], (double)sb->nodes.pos_y[ni], (double)sb->nodes.pos_z[ni]
+    };
+    const double p_os[3] = {
+        (double)anc->anchor_pos_os.k[0], (double)anc->anchor_pos_os.k[1], (double)anc->anchor_pos_os.k[2]
+    };
+    double rot[9], pos[3], start[3];
+    mp_object_transform(anc->rigid_obj, NULL, false, rot, pos); /* the start of the PSI */
+    mp_os_to_ws(rot, pos, p_os, start);
+
+    const double soft = (double)anc->compliance / dt_psi;
+    double miss[3];
+    for (int k = 0; k < 3; ++k) {
+        double axis[3] = { 0.0, 0.0, 0.0 };
+        axis[k] = 1.0;
+        const mp_scaled_twist_t unit = mp_shadow_free_response(proxy, point_ws, axis);
+        miss[k] = node[k] - start[k] - mp_twist_dot(&unit, &proxy->twist) * dt_psi - soft * anc->hold_ws[k];
+    }
+    const double dist = sqrt(mp_dot3(miss, miss));
+    if (!(dist > 1.0e-11)) return;
+    const double dir[3] = { miss[0] / dist, miss[1] / dist, miss[2] / dist };
+    const double w_most = mp_shadow_free_inv_mass(proxy, point_ws, dir) + soft / dt_psi;
+    if (!(w_most > 1.0e-18)) return;
+    double imp = dist / (w_most * dt_psi);
+    const double w_sum = mp_shadow_try(proxy, point_ws, dir, imp) + soft / dt_psi;
+    const double share = w_sum > w_most ? w_most / w_sum : 1.0;
+    imp *= share;
+
+    double hold[3];
+    for (int k = 0; k < 3; ++k) hold[k] = anc->hold_ws[k] + imp * dir[k];
+    const double force = sqrt(mp_dot3(hold, hold)) / dt_psi;
+    if (anc->break_force > IVP_REAL(0.0) && force > (double)anc->break_force) {
+        mp_shadow_accept(proxy, 0.0, inv_h, 1.0);
+        mp_break_anchor(sb, anc, point_ws, dir, force);
+        return;
+    }
+    memcpy(anc->hold_ws, hold, sizeof(hold));
+    mp_shadow_accept(proxy, share, inv_h, 1.0);
+}
+
 static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
                                           ivp_softbody_inst_t *sb,
                                           mp_shadow_rigid_t *proxies,
                                           uint32_t proxy_count,
-                                          double h,
+                                          double dt_psi,
                                           double inv_h,
+                                          bool first_in_psi,
                                           bool reset_lambda)
 {
     if (!sb->active_anchors || sb->active_anchor_count == 0u) return;
@@ -1870,6 +2175,7 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
         ivp_soft_anchor_t *anc = &sys->anchors[sb->active_anchors[k]];
         if (anc->broken_pending) continue;
         if (reset_lambda) anc->lambda = 0.0f;
+        if (first_in_psi) memset(anc->hold_ws, 0, sizeof(anc->hold_ws));
 
         const uint32_t ni = anc->node_index;
         if (ni >= sb->nodes.count) continue;
@@ -1892,6 +2198,12 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
             target_ws[2] = (double)anc->anchor_pos_os.k[2];
         }
 
+        const bool two_way = sb->two_way_rigid && proxy && proxy->movable;
+        if (sb->nodes.pinned_mask[ni]) {
+            if (two_way) mp_hold_at_pinned_node(sb, anc, proxy, target_ws, dt_psi, inv_h);
+            continue;
+        }
+
         const double err[3] = {
             (double)sb->nodes.pos_x[ni] - target_ws[0],
             (double)sb->nodes.pos_y[ni] - target_ws[1],
@@ -1901,8 +2213,8 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
         if (dist < 1.0e-11) continue;
         const double dir[3] = { err[0] / dist, err[1] / dist, err[2] / dist };
 
+        /* inv_mass is 0 while the anchor holds the node. */
         const double w_soft = (double)sb->nodes.rest_inv_mass[ni];
-        const bool two_way = sb->two_way_rigid && proxy && proxy->movable;
         const double alpha_tilde = (double)anc->compliance * inv_h2;
         /* The anchor pulls the core towards the node, except where it gives
          * back tension of an earlier pass. */
@@ -1926,23 +2238,7 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
             const double force = fabs((double)anc->lambda) * inv_h2;
             if (force > (double)anc->break_force) {
                 if (two_way) mp_shadow_accept(proxy, 0.0, inv_h, 1.0);
-                anc->broken_pending = true;
-                sb->nodes.inv_mass[ni] = sb->nodes.pinned_mask[ni] ? 0.0f : sb->nodes.rest_inv_mass[ni];
-                sb->broken_anchor_count++;
-
-                ivp_soft_event_t ev;
-                memset(&ev, 0, sizeof(ev));
-                ev.kind = IVP_SOFT_EV_ANCHOR_BROKEN;
-                ev.soft_handle.slot = sb->slot;
-                ev.soft_handle.generation = sb->generation;
-                ev.anchor_handle.slot = anc->slot;
-                ev.anchor_handle.generation = anc->generation;
-                ev.rigid_obj = anc->rigid_obj;
-                ev.element_index = ni;
-                ev.point_ws = ivp_vec3r((ivp_real_t)target_ws[0], (ivp_real_t)target_ws[1], (ivp_real_t)target_ws[2]);
-                ev.normal_ws = ivp_vec3r((ivp_real_t)dir[0], (ivp_real_t)dir[1], (ivp_real_t)dir[2]);
-                ev.stress_or_force = (ivp_real_t)force;
-                ivp_soft_record_local_event(sb, &ev);
+                mp_break_anchor(sb, anc, target_ws, dir, force);
                 continue;
             }
         }
@@ -1953,7 +2249,6 @@ static void mp_solve_anchors_for_softbody(ivp_soft_system_t *sys,
             sb->nodes.pos_z[ni] = ivp_soft_canon_real(sb->nodes.pos_z[ni] + (ivp_real_t)(w_soft * dl * dir[2]));
         }
         if (two_way) mp_shadow_accept(proxy, share, inv_h, 1.0);
-        (void)h;
     }
 }
 
@@ -2106,7 +2401,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
         bool pushed = false;
         for (uint32_t bi = 0u; bi < sb_count; ++bi) {
             ivp_softbody_inst_t *sb = sbs[bi];
-            mp_solve_anchors_for_softbody(sys, sb, proxies, proxy_count, h_d, inv_h_d, true);
+            mp_solve_anchors_for_softbody(sys, sb, proxies, proxy_count, dt_psi, inv_h_d, s == 0, true);
 
             for (uint32_t oi = 0u; oi < sb->overlap_count; ++oi) {
                 ivp_object_t *obj = sb->overlap_objs[oi];
@@ -2119,7 +2414,7 @@ static void mp_run_interleaved_substeps(ivp_soft_system_t *sys,
                 }
             }
             /* Re-project anchors once after collisions to prevent anchor detachment */
-            mp_solve_anchors_for_softbody(sys, sb, proxies, proxy_count, h_d, inv_h_d, false);
+            mp_solve_anchors_for_softbody(sys, sb, proxies, proxy_count, dt_psi, inv_h_d, false, false);
             pushed |= sb->overlap_count > 0u || sb->active_anchor_count > 0u;
         }
         if (pushed) ivp_soft_solve_collisions(sbs, sb_count, true);

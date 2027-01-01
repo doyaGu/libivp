@@ -2482,6 +2482,132 @@ static double fastest_node(const ivp_softbody_inst_t *sb)
     return sqrt(most);
 }
 
+static ivp_object_t *make_bare_ball(ivp_environment_t *env, double radius, double mass,
+                                    bool fixed, double x, double y, double z)
+{
+    ivp_object_template_t ot;
+    ivp_object_template_init(&ot);
+    ot.type = IVP_OBJECT_BALL;
+    ot.ball_radius = (ivp_real_t)radius;
+    ot.mass = (ivp_real_t)mass;
+    ot.physical_unmoveable = fixed;
+    ot.position = ivp_vec3r((ivp_real_t)x, (ivp_real_t)y, (ivp_real_t)z);
+    return ivp_environment_create_object(env, &ot, NULL);
+}
+
+/* A contact close to a pinned node has only small weights left for the others,
+ * which used to be thrown away at thousands of metres per second. */
+IVP_TEST(contact_near_a_pin_does_not_throw_the_cloth)
+{
+    static const double below[] = { 0.02, 0.01, 0.005, 0.0001 };
+    ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(8, 8, IVP_REAL(0.1), IVP_REAL(0.1), true);
+    for (int c = 0; c < 8; ++c) {
+        ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.material.thickness = IVP_REAL(0.01);
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_NOT_NULL(sb);
+        const double overlap = c < 4 ? 0.002 : 0.01;
+        IVP_ASSERT_NOT_NULL(make_bare_ball(env, 0.1, 1.0, true, 0.0, below[c % 4], 0.11 - overlap));
+        double most = 0.0;
+        for (int i = 0; i < 132; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            most = fmax(most, fastest_node(sb));
+        }
+        IVP_ASSERT_TRUE(most < 12.0);
+        ivp_environment_destroy(env);
+    }
+    ivp_soft_mesh_release(mesh);
+}
+
+/* Something soft is thrown at something thin and has to stay on its side of it. */
+IVP_TEST(fast_soft_bodies_do_not_pass_through_thin_ones)
+{
+    enum { PLATE, CAPSULE, BALL };
+    static const struct { int kind; double size; bool tet; double cell, speed; } cases[] = {
+        { PLATE, 0.01, true, 0.1, 15.0 },    { PLATE, 0.01, true, 0.1, 30.0 },
+        { PLATE, 0.02, true, 0.1, 20.0 },    { PLATE, 0.01, false, 0.1, 30.0 },
+        { PLATE, 0.01, false, 0.1, 40.0 },   { CAPSULE, 0.02, false, 0.1, 40.0 },
+        { BALL, 0.05, false, 0.3, 20.0 },    { BALL, 0.05, false, 0.3, 40.0 }
+    };
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        ivp_world_config_t wcfg;
+        ivp_world_config_init(&wcfg);
+        wcfg.gravity = ivp_vec3r(0, 0, 0);
+        ivp_world_t *world = ivp_world_create(&wcfg, NULL);
+        const ivp_real_t size = (ivp_real_t)cases[c].size;
+        ivp_shape_t *shape = cases[c].kind == PLATE ? make_box_shape(2.0f, 2.0f, (float)size)
+                           : cases[c].kind == CAPSULE ? ivp_shape_create_capsule(size, IVP_REAL(1.0), NULL)
+                                                      : ivp_shape_create_ball(size, NULL);
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = shape;
+        bd.unmovable = true;
+        IVP_ASSERT_TRUE(ivp_body_h_is_valid(ivp_world_create_body(world, &bd, NULL)));
+
+        const int32_t cells = cases[c].cell > 0.2 ? 2 : 8;
+        const ivp_real_t cell = (ivp_real_t)cases[c].cell;
+        ivp_soft_mesh_t *mesh = cases[c].tet ? make_voxel_cube_mesh(3, 3, 3, IVP_REAL(0.1), false)
+                                             : make_cloth_grid_mesh(cells, cells, cell, cell, false);
+        ivp_world_soft_desc_t sd;
+        ivp_world_soft_desc_init(&sd);
+        sd.mesh = mesh;
+        sd.world_from_mesh.pos = ivp_vec3r(0, cases[c].tet ? 0 : -cell * (ivp_real_t)cells * IVP_REAL(0.5),
+                                           IVP_REAL(-0.5));
+        ivp_soft_h_t soft = ivp_world_create_softbody(world, &sd, NULL);
+        IVP_ASSERT_TRUE(ivp_soft_h_is_valid(soft));
+        ivp_softbody_stats_t st;
+        for (uint32_t i = 0u; i < mesh->node_count; ++i) {
+            const double m = (double)mesh->unit_mass[i] * (double)sd.material.density *
+                             (cases[c].tet ? 1.0 : (double)sd.material.thickness);
+            const ivp_vec3r_t push = ivp_vec3r(0, 0, (ivp_real_t)(m * cases[c].speed));
+            ivp_world_softbody_add_node_impulse(world, soft, i, &push);
+        }
+        ivp_world_softbody_get_stats(world, soft, &st);
+        const double before = (double)st.linear_momentum_ws.k[2];
+        IVP_ASSERT_TRUE(before > 10.0);
+        for (int i = 0; i < 20; ++i) ivp_world_step_psi(world);
+        ivp_world_softbody_get_stats(world, soft, &st);
+        IVP_ASSERT_TRUE((double)st.center_of_mass_ws.k[2] < 0.1);
+        IVP_ASSERT_TRUE((double)st.linear_momentum_ws.k[2] < 0.1 * before);
+        ivp_world_destroy(world);
+        ivp_soft_mesh_release(mesh);
+        ivp_shape_release(shape);
+    }
+}
+
+/* A rigid body can come in from far away within a long PSI, also right after it
+ * was pushed. */
+IVP_TEST(cloth_stops_fast_bodies_at_long_psis)
+{
+    static const double dts[] = { 1.0 / 66.0, 1.0 / 30.0, 1.0 / 20.0, 1.0 / 10.0 };
+    ivp_soft_mesh_t *mesh = make_cloth_grid_mesh(8, 8, IVP_REAL(0.1), IVP_REAL(0.1), true);
+    for (int c = 0; c < 24; ++c) {
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_environment_set_delta_psi_time(env, (ivp_real_t)dts[c % 4]);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.substeps_per_psi = 16;
+        d.world_from_mesh.pos = ivp_vec3r(0, IVP_REAL(-0.4), 0);
+        ivp_softbody_handle_t h;
+        IVP_ASSERT_NOT_NULL(make_bare_soft(env, &d, &h));
+        const double speed = (c & 4) ? 45.0 : 20.0, start = 1.0 + 0.37 * (c / 4);
+        ivp_object_t *ball = make_bare_ball(env, 0.15, 1.0, false, 0.0, 0.0, -start);
+        IVP_ASSERT_NOT_NULL(ball);
+        const ivp_vec3f_t v = ivp_vec3f(0.0f, 0.0f, (float)speed);
+        ivp_core_set_speed_f(ball->physical_core, &v);
+        const int steps = (int)((start + 2.0) / speed / dts[c % 4]) + 2;
+        for (int i = 0; i < steps; ++i) ivp_environment_simulate_one_psi(env);
+        IVP_ASSERT_TRUE((double)ivp_core_speed_f(ball->physical_core).k[2] < 0.5 * speed);
+        ivp_environment_destroy(env);
+    }
+    ivp_soft_mesh_release(mesh);
+}
+
 /* A clamped rod under its own weight against beam theory: it swings through twice
  * the sag w L^4 / 8 EI, whatever the number of segments and substeps. */
 IVP_TEST(rods_bend_like_beams)
@@ -2585,6 +2711,46 @@ IVP_TEST(shaken_rods_calm_down)
         ivp_environment_destroy(env);
         ivp_soft_mesh_release(mesh);
     }
+}
+
+/* A pinned node holds the body that is attached to it: at its centre, as a
+ * pendulum, on a soft spring, and until the anchor breaks. */
+IVP_TEST(pinned_node_holds_an_attached_body)
+{
+    static const struct { double arm, compliance, break_force; bool falls; } cases[] = {
+        { 0.0, 0.0, 0.0, false }, { 0.3, 0.0, 0.0, false }, { 0.0, 1.0e-3, 0.0, false },
+        { 0.0, 0.0, 120.0, false }, { 0.0, 0.0, 80.0, true }
+    };
+    ivp_soft_mesh_t *mesh = make_rod_mesh(4u, IVP_REAL(0.25), true);
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+        ivp_object_t *ball = make_bare_ball(env, 0.1, 10.0, false, cases[c].arm, 0.0, 0.0);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        d.layer_mask = 2u;
+        ivp_softbody_handle_t h;
+        ivp_softbody_inst_t *sb = make_bare_soft(env, &d, &h);
+        IVP_ASSERT_TRUE(ball && sb);
+        ball->layer_mask = 1u;
+        IVP_ASSERT_EQ(ivp_softbody_attach_node_to_object(env, h, 0u, ball, NULL, (ivp_real_t)cases[c].compliance,
+                                                         (ivp_real_t)cases[c].break_force, NULL), IVP_OK);
+        double lowest = 0.0;
+        for (int i = 0; i < 132; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            IVP_ASSERT_NEAR((double)sb->nodes.pos_y[0], 0.0, 1.0e-6);
+            const ivp_vec3r_t at = ball->physical_core->m_world_f_core_last_psi.pos;
+            lowest = fmax(lowest, (double)at.k[1]);
+            if (cases[c].falls) continue;
+            const double away = sqrt((double)(at.k[0] * at.k[0] + at.k[1] * at.k[1] + at.k[2] * at.k[2]));
+            /* The spring yields 10 * 9.81 * 1e-3 m, twice that on the first swing. */
+            IVP_ASSERT_NEAR(away, cases[c].arm, cases[c].compliance > 0.0 ? 0.21 : 0.005);
+        }
+        IVP_ASSERT_TRUE(!cases[c].falls || lowest > 5.0);
+        IVP_ASSERT_TRUE(!(cases[c].arm > 0.0) || lowest > 0.29);
+        ivp_environment_destroy(env);
+    }
+    ivp_soft_mesh_release(mesh);
 }
 
 /* A soft body and a rigid body next to it, below it or on top of it fall
@@ -4043,7 +4209,11 @@ int main(void)
     IVP_REGISTER(truncated_soft_overlap_keeps_creation_order);
     IVP_REGISTER(split_impulse_embedded_depenetration_no_explosion);
     IVP_REGISTER(thin_capsule_rests_on_softbody_triangles);
+    IVP_REGISTER(contact_near_a_pin_does_not_throw_the_cloth);
+    IVP_REGISTER(fast_soft_bodies_do_not_pass_through_thin_ones);
+    IVP_REGISTER(cloth_stops_fast_bodies_at_long_psis);
     IVP_REGISTER(rods_bend_like_beams);
     IVP_REGISTER(shaken_rods_calm_down);
+    IVP_REGISTER(pinned_node_holds_an_attached_body);
     IVP_RUN_ALL();
 }
