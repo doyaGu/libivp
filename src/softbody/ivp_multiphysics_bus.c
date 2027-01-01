@@ -519,6 +519,9 @@ static double mp_limit_lever(double move, double most)
     return fmin(move, (double)IVP_SOFT_MAX_LEVER * most);
 }
 
+/* m/s at which a surface and a rigid body that overlap may come apart */
+#define MP_MAX_PART_SPEED 1.0
+
 /* Unified N-vertex (1 = node, 3 = triangle) XPBD normal + Coulomb friction resolver. */
 static void mp_resolve_weighted_contact(ivp_environment_t *env,
                                         ivp_softbody_inst_t *sb,
@@ -549,12 +552,14 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
         contact_ws[2] - c_prev_ws[2]
     };
 
-    /* Preserve the surface solver's full XPBD projection and friction
-     * multiplier. A rod node represents a centerline with a thickness
-     * envelope. Correct its pre-existing overlap without turning that
-     * correction into launch velocity on either side of the contact. */
-    double pen_dyn = pen;
-    if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+    /* Only the approach of this substep may turn into speed. What overlapped
+     * before, as where a body is created inside another, is corrected without
+     * launching either side: a quarter of it for a rod node, which represents
+     * a centerline with a thickness envelope, and all of it for a surface, which
+     * also keeps a small speed, as a rigid core moves by its speed only. */
+    double pen_dyn, pen_fix;
+    double grip = 1.0; /* share of the correction that friction may count on */
+    {
         double dp_soft_pre[3] = { 0.0, 0.0, 0.0 };
         for (int k = 0; k < n_verts; ++k) {
             const uint32_t vk = verts[k];
@@ -568,10 +573,17 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
             dp_soft_pre[2] - rigid_dp[2]
         };
         const double rel_n_avg = mp_dot3(rel_pre_avg, normal_ws);
-        pen_dyn = fmin(pen, fmax(0.0, -rel_n_avg));
+        if (sb->mesh->kind == IVP_SOFTBODY_COSSERAT_ROD) {
+            pen_dyn = fmin(pen, fmax(0.0, -rel_n_avg));
+            pen_fix = 0.25 * (pen - pen_dyn);
+        } else {
+            pen_dyn = fmin(pen, fmax(0.0, MP_MAX_PART_SPEED / cf->inv_h - rel_n_avg));
+            pen_fix = pen - pen_dyn;
+            /* More would push a light body aside that the normal part does not hold. */
+            grip = pen_dyn / pen;
+        }
     }
-    const double pen_static = pen - pen_dyn;
-    const double pen_eff = pen_dyn + 0.25 * pen_static;
+    const double pen_eff = pen_dyn + pen_fix;
     /* The most that this contact can take: with a rigid core that stays put,
      * or with a pinned node and a core that is free. */
     double dl_n = 0.0;
@@ -598,7 +610,7 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
         sb->nodes.pos_z[vk] = ivp_soft_canon_real(sb->nodes.pos_z[vk] + (ivp_real_t)(s * normal_ws[2]));
         /* Use the same dynamic multiplier on both sides, including
          * barycentric contacts. Only the static part shifts history. */
-        const double excess = s * (0.25 * pen_static / pen_eff);
+        const double excess = s * (pen_fix / pen_eff);
         if (excess > 0.0) {
             sb->nodes.sub_prev_x[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_x[vk] + (ivp_real_t)(excess * normal_ws[0]));
             sb->nodes.sub_prev_y[vk] = ivp_soft_canon_real(sb->nodes.sub_prev_y[vk] + (ivp_real_t)(excess * normal_ws[1]));
@@ -637,7 +649,7 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
     double w_most_t = w_soft;
     if (!(w_most_t > 0.0)) w_most_t = mp_shadow_free_inv_mass(cf->proxy, contact_ws, t_dir);
     if (!(w_most_t > 1.0e-12)) return;
-    double dl_t = fmin(mu * dl_n, dt_len / w_most_t);
+    double dl_t = fmin(mu * dl_n * grip, dt_len / w_most_t);
     if (!(dl_t > 0.0)) return;
     if (two_way) {
         const double w_sum_t = w_soft + mp_shadow_try(cf->proxy, contact_ws, t_dir, dl_t * cf->inv_h);

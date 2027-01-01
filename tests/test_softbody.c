@@ -453,7 +453,9 @@ static void check_slope_friction(int *_fail_count, bool parallel)
         sd.material.surface.friction = high_friction ? IVP_REAL(0.95) : IVP_REAL(0.10);
         sd.material.youngs_modulus = IVP_REAL(3.0e5);
         sd.material.strain_rate_damping = IVP_REAL(0.25);
-        sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.22), IVP_REAL(0.0));
+        /* One edge starts inside the ramp. From deeper than this the rubber cube jumps off
+         * and tumbles down, whatever the friction. */
+        sd.world_from_mesh.pos = ivp_vec3r(IVP_REAL(0.0), IVP_REAL(0.18), IVP_REAL(0.0));
         if (parallel) {
             /* Also exercise clean initial clearance, without corner penetration. */
             sd.world_from_mesh.pos.k[1] = IVP_REAL(0.20);
@@ -2608,6 +2610,35 @@ IVP_TEST(cloth_stops_fast_bodies_at_long_psis)
     ivp_soft_mesh_release(mesh);
 }
 
+/* A body that is created inside a soft body comes out of it, but is not shot
+ * away: overlap is not speed. */
+IVP_TEST(overlapping_bodies_part_slowly)
+{
+    for (int c = 0; c < 8; ++c) {
+        const bool cloth = c < 4;
+        ivp_environment_t *env = make_bare_env(0);
+        ivp_soft_mesh_t *mesh = cloth ? make_cloth_grid_mesh(4, 2, IVP_REAL(0.1), IVP_REAL(0.1), true)
+                                      : make_voxel_cube_mesh(2, 2, 2, IVP_REAL(0.2), false);
+        ivp_softbody_desc_t d;
+        ivp_softbody_desc_init(&d);
+        d.mesh = mesh;
+        ivp_softbody_handle_t h;
+        IVP_ASSERT_NOT_NULL(make_bare_soft(env, &d, &h));
+        ivp_object_t *ball = cloth ? make_bare_ball(env, 0.1, 10.0, false, -0.2, 0.0, 0.03 * c)
+                                   : make_bare_ball(env, 0.1, 10.0, false, 0.05 * (c - 4), 0.02, 0.15);
+        IVP_ASSERT_NOT_NULL(ball);
+        double top = 0.0;
+        for (int i = 0; i < 66; ++i) {
+            ivp_environment_simulate_one_psi(env);
+            const ivp_vec3f_t v = ivp_core_speed_f(ball->physical_core);
+            top = fmax(top, sqrt((double)(v.k[0] * v.k[0] + v.k[1] * v.k[1] + v.k[2] * v.k[2])));
+        }
+        IVP_ASSERT_TRUE(top < 4.0);
+        ivp_environment_destroy(env);
+        ivp_soft_mesh_release(mesh);
+    }
+}
+
 /* A clamped rod under its own weight against beam theory: it swings through twice
  * the sag w L^4 / 8 EI, whatever the number of segments and substeps. */
 IVP_TEST(rods_bend_like_beams)
@@ -4212,6 +4243,7 @@ int main(void)
     IVP_REGISTER(contact_near_a_pin_does_not_throw_the_cloth);
     IVP_REGISTER(fast_soft_bodies_do_not_pass_through_thin_ones);
     IVP_REGISTER(cloth_stops_fast_bodies_at_long_psis);
+    IVP_REGISTER(overlapping_bodies_part_slowly);
     IVP_REGISTER(rods_bend_like_beams);
     IVP_REGISTER(shaken_rods_calm_down);
     IVP_REGISTER(pinned_node_holds_an_attached_body);
