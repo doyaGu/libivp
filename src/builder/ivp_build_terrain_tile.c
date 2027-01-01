@@ -46,6 +46,19 @@ static ivp_compact_ledge_t *build_aabb_ledge(const ivp_allocator_t *alloc,
     return ivp_build_ledge_from_polygons(alloc, pts, 8, box_faces, box_sizes, 6);
 }
 
+/* Tiles store floats: every line of the grid must stay finite and apart from the
+ * next one, or cells collapse. */
+static bool grid_fits_float(double origin, double step, int32_t cells)
+{
+    float prev = (float)origin;
+    for (int32_t i = 1; i <= cells; ++i) {
+        const float at = (float)(origin + (double)i * step);
+        if (!ivp_is_finite_float(at) || !(at > prev)) return false;
+        prev = at;
+    }
+    return true;
+}
+
 ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_voxels(
     const uint8_t *occupancy_yzx,
     int32_t dim_x,
@@ -74,6 +87,12 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_voxels(
         ivp_mul_overflow_size(vol, (size_t)dim_z, &vol) ||
         vol > (1u << 22)) {
         ivp_result_set(result, IVP_ERR_CAPACITY_EXCEEDED);
+        return NULL;
+    }
+    if (!grid_fits_float(ox, (double)voxel_size, dim_x) ||
+        !grid_fits_float(oy, (double)voxel_size, dim_y) ||
+        !grid_fits_float(oz, (double)voxel_size, dim_z)) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
 
@@ -291,6 +310,11 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_heightfield(
         ivp_mul_overflow_size(max_tris, 2u, &max_tris) ||
         max_tris > (size_t)IVP_LEDGE_SOUP_MAX_LEDGES) {
         ivp_result_set(result, IVP_ERR_CAPACITY_EXCEEDED);
+        return NULL;
+    }
+    if (!grid_fits_float(ox, (double)cell_size_x, samples_x - 1) ||
+        !grid_fits_float(oz, (double)cell_size_z, samples_z - 1)) {
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
 

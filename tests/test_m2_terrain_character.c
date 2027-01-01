@@ -992,6 +992,30 @@ IVP_TEST(thin_heightfields_are_welded_on_both_sides)
     }
 }
 
+/* Cells that floats cannot tell apart, or hold, are an error. */
+IVP_TEST(terrain_builders_reject_grids_beyond_float)
+{
+    const uint8_t solid[8] = { 1, 0, 0, 1, 0, 1, 1, 0 };
+    const float flat[9] = { 0 };
+    const float far[3] = { 1.0e7f, 0.0f, 0.0f }, zero[3] = { 0.0f, 0.0f, 0.0f };
+    static const double k_size[3] = { 3.0e38, 0.1, 0.5 };
+    for (int i = 0; i < 3; ++i) {
+        const float *origin = i == 1 ? far : zero;
+        const double size = k_size[i];
+        ivp_result_t rc = IVP_OK;
+        ivp_terrain_tile_asset_t *t = ivp_terrain_tile_build_from_voxels(
+            solid, 2, 2, 2, (ivp_real_t)size, origin, true, &rc);
+        IVP_ASSERT_EQ(t != NULL, i == 2);
+        IVP_ASSERT_EQ(rc, i == 2 ? IVP_OK : IVP_ERR_INVALID_ARG);
+        if (t) ivp_terrain_tile_release(t);
+        t = ivp_terrain_tile_build_from_heightfield(flat, 3, 3, (ivp_real_t)size, (ivp_real_t)size,
+                                                    origin, IVP_REAL(1.0), true, &rc);
+        IVP_ASSERT_EQ(t != NULL, i == 2);
+        IVP_ASSERT_EQ(rc, i == 2 ? IVP_OK : IVP_ERR_INVALID_ARG);
+        if (t) ivp_terrain_tile_release(t);
+    }
+}
+
 IVP_TEST(voxel_heightfield_queries_and_cross_tile_seam_welding)
 {
     /* 0. Heightfield overflow/ledge-limit pre-check MUST reject BEFORE scanning heights_zx! */
@@ -3717,6 +3741,7 @@ int main(void)
     IVP_REGISTER(terrain_builder_can_grow_body_table);
     IVP_REGISTER(terrain_long_sweep_preserves_nearest_hit);
     IVP_REGISTER(thin_heightfields_are_welded_on_both_sides);
+    IVP_REGISTER(terrain_builders_reject_grids_beyond_float);
     IVP_REGISTER(voxel_heightfield_queries_and_cross_tile_seam_welding);
     IVP_REGISTER(surgical_invalidation_tower_isolation_and_tall_peak_wake);
     IVP_REGISTER(terrain_cow_snapshot_mixed_world_and_threaded_restore);
