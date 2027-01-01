@@ -152,6 +152,10 @@ ivp_result_t ivp_softbody_destroy(ivp_environment_t *env,
 bool         ivp_softbody_is_alive(const ivp_environment_t *env,
                                    ivp_softbody_handle_t handle);
 
+/* Holds a node at a point of a body. The point should lie on the body or close
+ * to it: a light body on a lever much longer than its radius can be shaken ever
+ * faster where something else holds the same node, as the body moves once per
+ * PSI and the nodes once per substep. */
 ivp_result_t ivp_softbody_attach_node_to_object(
     ivp_environment_t        *env,
     ivp_softbody_handle_t     soft_handle,
