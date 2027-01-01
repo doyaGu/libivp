@@ -105,6 +105,9 @@ typedef struct ivp_env_pipeline {
     struct ivp_object       *object_being_deleted;   /* its deletion is running */
     bool environment_being_destroyed;
     ivp_pvec_t               deferred_deletions;     /* ivp_object_t* */
+    /* changes of objects asked for while contact points are in use */
+    int                      contact_callback_depth;
+    ivp_pvec_t               deferred_changes;       /* env_deferred_change_t* */
 
     /* controllers whose cores are still in several simulation units */
     ivp_pvec_t               pending_ctrls;          /* ivp_sim_ctrl_t* */
@@ -185,6 +188,24 @@ void ivp_object_pipeline_destroy(ivp_environment_t *env, ivp_object_t *obj);
 struct ivp_controller_phantom;
 void ivp_controller_phantom_destroy(struct ivp_controller_phantom *c);
 void ivp_object_unlink_contact_points(ivp_object_t *obj, bool silent);
+
+/* The engine still uses its contact points, friction systems and cores after
+ * it calls a pre-collision or friction listener.  A change that deletes some
+ * of them is queued there and made with the deferred deletions.  True: the
+ * change was queued (or lost for want of memory) and the caller returns. */
+typedef enum ivp_object_change_kind {
+    IVP_OBJECT_CHANGE_UNMOVABLE,
+    IVP_OBJECT_CHANGE_PINNED,
+    IVP_OBJECT_CHANGE_COLLISION_DETECTION,
+    IVP_OBJECT_CHANGE_DISABLE_SIMULATION,
+    IVP_OBJECT_CHANGE_RECOMPILE,
+    IVP_OBJECT_CHANGE_ATTACH,
+    IVP_OBJECT_CHANGE_DETACH
+} ivp_object_change_kind_t;
+bool ivp_env_defer_object_change(ivp_object_t *obj, ivp_object_change_kind_t kind, bool flag);
+bool ivp_env_defer_object_attach(ivp_object_t *parent, ivp_object_t *obj, double max_distance);
+bool ivp_env_defer_object_detach(ivp_object_t *obj, const ivp_object_template_t *tmpl);
+bool ivp_env_in_contact_callback(const ivp_environment_t *env);
 void ivp_object_ensure_in_simulation_now(ivp_object_t *obj);
 void ivp_object_set_pinned_ref(ivp_object_t *obj, bool pinned);
 void ivp_object_change_unmovable_flag(ivp_object_t *obj, bool flag);

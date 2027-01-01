@@ -2922,6 +2922,8 @@ bool ivp_core_grow_friction_system(ivp_core_t *core)
     }
     bool grew_new_contact_point = false;
     ivp_core_t *start_core = core;
+    struct ivp_environment *core_env = ivp_core_env(core);
+    ivp_env_begin_deferred_deletion(core_env);   /* friction listeners are called below */
     for (int c = ivp_core_n_objects(core) - 1; c >= 0; c--) {
         ivp_object_t *r_obj = ivp_core_object_at(core, c);
         ivp_md_synapse_t *my_synapse, *next_synapse;
@@ -2959,6 +2961,7 @@ bool ivp_core_grow_friction_system(ivp_core_t *core)
             }
         }
     }
+    ivp_env_end_deferred_deletion(core_env);
     return grew_new_contact_point;
 }
 

@@ -14,6 +14,7 @@
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_object.h>
 #include <ivp/dynamics/ivp_object_attach.h>
+#include <ivp/events/ivp_listener_collision.h>
 #include <ivp/events/ivp_listener_object.h>
 #include <ivp/math/ivp_quat.h>
 #include "dynamics/ivp_env_pipeline.h"
@@ -417,6 +418,102 @@ IVP_TEST(controller_joins_and_splits_units_of_the_running_psi)
     }
 }
 
+/* ── changes made by collision listeners ─────────────────────────────── */
+
+typedef enum contact_change {
+    CHANGE_DELETE, CHANGE_UNMOVABLE, CHANGE_COLLISION, CHANGE_PINNED, CHANGE_FREEZE, CHANGE_RECOMPILE, CHANGE_ATTACH, CHANGE_COUNT
+} contact_change_t;
+
+typedef struct contact_changer {
+    ivp_collision_listener_t listener;
+    ivp_environment_t *env;
+    contact_change_t change;
+    int calls, trigger;
+    ivp_object_t *changed;
+} contact_changer_t;
+
+static void contact_changer_act(contact_changer_t *c, ivp_object_t *a, ivp_object_t *b)
+{
+    if (c->changed || ++c->calls < c->trigger) return;
+    ivp_object_t *o = a->physical_core->physical_unmoveable ? b : a;
+    ivp_object_t *other = o == a ? b : a;
+    c->changed = o;
+    switch (c->change) {
+    case CHANGE_DELETE: ivp_environment_destroy_object(c->env, o); break;
+    case CHANGE_UNMOVABLE: ivp_object_change_unmovable(o, true); break;
+    case CHANGE_COLLISION: ivp_object_enable_collision_detection(o, false); break;
+    case CHANGE_PINNED: ivp_object_set_pinned(o, true); break;
+    case CHANGE_FREEZE: (void)ivp_object_disable_simulation(o); break;
+    case CHANGE_RECOMPILE: ivp_object_recompile(o); break;
+    case CHANGE_ATTACH:
+        ivp_object_set_collision_group(o, 7);   /* the objects of a core do not collide */
+        ivp_object_set_collision_group(other, 7);
+        ivp_object_attach_object(other, o, IVP_OBJECT_ATTACH_CURRENT_DISTANCE);
+        break;
+    case CHANGE_COUNT: break;
+    }
+}
+
+static void contact_changer_collision(void *ctx, const ivp_collision_event_t *ev)
+{
+    contact_changer_act((contact_changer_t *)ctx, ev->obj_a, ev->obj_b);
+}
+
+static void contact_changer_friction(void *ctx, const ivp_friction_event_t *ev)
+{
+    contact_changer_act((contact_changer_t *)ctx, ev->obj_a, ev->obj_b);
+}
+
+/* The running impact or friction system must not lose its contact points, and
+ * the cores of an impact that was given up must not stay synchronized. */
+IVP_TEST(collision_listeners_change_the_colliding_objects)
+{
+    static const int kinds[3] = { IVP_COLLISION_CB_PRE_COLLISION, IVP_COLLISION_CB_FRICTION_CREATED,
+                                  IVP_COLLISION_CB_FRICTION_DELETED };
+    for (int run = 0; run < 3 * (int)CHANGE_COUNT * 3; run++) {
+        cascade_t unused;
+        ivp_environment_t *env = make_env(&unused);
+        contact_changer_t c;
+        memset(&c, 0, sizeof(c));
+        c.env = env;
+        c.change = (contact_change_t)((run / 3) % (int)CHANGE_COUNT);
+        c.trigger = 1 + 3 * (run / (3 * (int)CHANGE_COUNT));
+        ivp_collision_listener_init(&c.listener, kinds[run % 3], &c);
+        c.listener.pre_collision_fn = contact_changer_collision;
+        c.listener.friction_created_fn = contact_changer_friction;
+        c.listener.friction_deleted_fn = contact_changer_friction;
+
+        /* three balls in a row run into a fixed one */
+        ivp_object_t *o[4];
+        for (int i = 0; i < 4; i++) {
+            o[i] = make_ball(env, IVP_REAL(1.02) * (ivp_real_t)i);
+            ivp_object_enable_collision_detection(o[i], true);
+            const ivp_vec3r_t v = ivp_vec3r(IVP_REAL(3.0) - IVP_REAL(2.0) * (ivp_real_t)i,
+                                            IVP_REAL(0.1) * (ivp_real_t)i, IVP_REAL(0.0));
+            ivp_object_async_add_speed_ws(o[i], &v);
+            (void)ivp_object_add_collision_listener(o[i], &c.listener);
+        }
+        ivp_object_change_unmovable(o[3], true);
+        for (int s = 0; s < 120; s++) {
+            ivp_environment_simulate_one_psi(env);
+            for (int i = 0; i < 4; i++) {
+                if (o[i] == c.changed && c.change == CHANGE_DELETE) o[i] = NULL;
+                if (!o[i]) continue;
+                IVP_ASSERT_NULL(o[i]->physical_core->old_sync_rot);
+                IVP_ASSERT_TRUE(isfinite((double)o[i]->physical_core->speed.k[0]));
+            }
+        }
+        if (c.changed && c.trigger == 1) {
+            if (c.change == CHANGE_UNMOVABLE) IVP_ASSERT_TRUE(c.changed->physical_core->physical_unmoveable);
+            if (c.change == CHANGE_PINNED) IVP_ASSERT_TRUE(c.changed->physical_core->pinned);
+            if (c.change == CHANGE_COLLISION) IVP_ASSERT_FALSE(c.changed->collision_detection_enabled);
+            if (c.change == CHANGE_ATTACH) IVP_ASSERT_TRUE(ivp_pvec_len(&c.changed->physical_core->objects) > 1);
+        }
+        if (run % 3 != 2 && c.trigger == 1) IVP_ASSERT_NOT_NULL(c.changed);
+        ivp_environment_destroy(env);
+    }
+}
+
 static void count_assert(const char *expr, const char *file, int line, const char *func, const char *msg, void *ctx)
 {
     (void)expr; (void)file; (void)line; (void)func; (void)msg;
@@ -477,6 +574,7 @@ int main(void)
     IVP_REGISTER(listener_deletes_its_object_when_it_wakes_up);
     IVP_REGISTER(check_distance_event_deletes_an_object);
     IVP_REGISTER(controller_joins_and_splits_units_of_the_running_psi);
+    IVP_REGISTER(collision_listeners_change_the_colliding_objects);
     IVP_REGISTER(impacts_survive_failed_allocations);
     IVP_RUN_ALL();
 }

@@ -384,6 +384,7 @@ void ivp_core_split_collision_merged_core_next_psi(ivp_core_merged_t *ccore)
 bool ivp_environment_merge_objects(ivp_environment_t *env, ivp_object_t *const *objs_to_merge, int n_objs)
 {
     if (!env || !objs_to_merge || n_objs <= 0) return false;
+    if (ivp_env_in_contact_callback(env)) return false;   /* the running impact uses the cores */
     if ((size_t)n_objs > SIZE_MAX / sizeof(ivp_core_t *)) return false;
     /* Preconditions from reference 8ad306e; see ivp_merge_core.h. */
     for (int i = 0; i < n_objs; i++) {

@@ -1004,9 +1004,11 @@ void ivp_env_fire_pre_collision(struct ivp_environment *env, struct ivp_impact_s
     ivp_collision_event_t ev;
     make_collision_event(env, info, d_time_since_last, &ev);
     ivp_object_t *obj0 = info->objects[0], *obj1 = info->objects[1];
+    env->pl->contact_callback_depth++;
     fire_collision_global(env, COLL_PRE, &ev);
     ivp_env_fire_collision_private(env, obj0, COLL_PRE, &ev);
     ivp_env_fire_collision_private(env, obj1, COLL_PRE, &ev);
+    env->pl->contact_callback_depth--;
 }
 
 /* post collision (contact situation speed already restored by the caller) */
@@ -1047,9 +1049,11 @@ static void fire_friction_listeners(ivp_environment_t *env, ivp_contact_pt_t *cp
     ev.environment = env;
     ev.friction_handle = cp;
     int kind = deleted ? COLL_FR_DELETED : COLL_FR_CREATED;
+    env->pl->contact_callback_depth++;
     fire_collision_global(env, kind, &ev);
     ivp_env_fire_collision_private(env, obj0, kind, &ev);
     ivp_env_fire_collision_private(env, obj1, kind, &ev);
+    env->pl->contact_callback_depth--;
 }
 
 void ivp_env_fire_friction_created(struct ivp_environment *env, struct ivp_contact_pt *cp) { fire_friction_listeners(env, cp, false); }
@@ -1058,11 +1062,15 @@ void ivp_env_fire_friction_deleted(struct ivp_environment *env, struct ivp_conta
 /* IVP_Friction_System::add_fr_pair / del_fr_pair */
 void ivp_env_fire_friction_pair_created(struct ivp_environment *env, struct ivp_fr_core_pair *pair)
 {
+    env->pl->contact_callback_depth++;
     fire_collision_global(env, COLL_PAIR_CREATED, (const void *)pair);
+    env->pl->contact_callback_depth--;
 }
 void ivp_env_fire_friction_pair_deleted(struct ivp_environment *env, struct ivp_fr_core_pair *pair)
 {
+    env->pl->contact_callback_depth++;
     fire_collision_global(env, COLL_PAIR_DELETED, (const void *)pair);
+    env->pl->contact_callback_depth--;
 }
 
 /* IVP_Contact_Point_API */
@@ -1211,6 +1219,96 @@ bool ivp_env_object_deletion_is_deferred(struct ivp_environment *env, const stru
 
 static void env_delete_object_now(ivp_environment_t *env, ivp_object_t *obj, bool check_vicinity);
 
+/* ── deferred changes of objects ───────────────────────────────────────── */
+
+typedef struct env_deferred_change {
+    ivp_object_change_kind_t kind;
+    bool                     flag;
+    double                   max_distance;     /* attach */
+    ivp_object_handle_t      object, parent;
+    ivp_object_template_t    tmpl;             /* detach */
+    char                     nocoll_group_ident[sizeof(((ivp_object_t *)0)->nocoll_group_ident)];
+} env_deferred_change_t;
+
+bool ivp_env_in_contact_callback(const ivp_environment_t *env)
+{
+    return env->pl->contact_callback_depth > 0;
+}
+
+/* NULL: out of memory, the change is lost.  Making it at once is not safe. */
+static env_deferred_change_t *env_queue_change(ivp_object_t *obj, ivp_object_change_kind_t kind)
+{
+    ivp_environment_t *env = obj->owner;
+    env_deferred_change_t *change =
+        (env_deferred_change_t *)ivp_alloc(env->allocator, sizeof(*change));
+    if (!change) return NULL;
+    memset(change, 0, sizeof(*change));
+    change->kind = kind;
+    change->object = ivp_environment_get_object_handle(obj);
+    change->parent = ivp_object_handle_invalid();
+    if (ivp_pvec_add(&env->pl->deferred_changes, change) < 0) {
+        ivp_free(env->allocator, change, sizeof(*change));
+        return NULL;
+    }
+    return change;
+}
+
+bool ivp_env_defer_object_change(ivp_object_t *obj, ivp_object_change_kind_t kind, bool flag)
+{
+    if (!ivp_env_in_contact_callback(obj->owner)) return false;
+    env_deferred_change_t *change = env_queue_change(obj, kind);
+    if (change) change->flag = flag;
+    return true;
+}
+
+bool ivp_env_defer_object_attach(ivp_object_t *parent, ivp_object_t *obj, double max_distance)
+{
+    if (!ivp_env_in_contact_callback(obj->owner)) return false;
+    env_deferred_change_t *change = env_queue_change(obj, IVP_OBJECT_CHANGE_ATTACH);
+    if (change) {
+        change->parent = ivp_environment_get_object_handle(parent);
+        change->max_distance = max_distance;
+    }
+    return true;
+}
+
+bool ivp_env_defer_object_detach(ivp_object_t *obj, const ivp_object_template_t *tmpl)
+{
+    if (!ivp_env_in_contact_callback(obj->owner)) return false;
+    env_deferred_change_t *change = env_queue_change(obj, IVP_OBJECT_CHANGE_DETACH);
+    if (change) {
+        change->tmpl = *tmpl;
+        if (tmpl->nocoll_group_ident) {
+            size_t n = strlen(tmpl->nocoll_group_ident);
+            if (n >= sizeof(change->nocoll_group_ident)) n = sizeof(change->nocoll_group_ident) - 1;
+            memcpy(change->nocoll_group_ident, tmpl->nocoll_group_ident, n);
+            change->tmpl.nocoll_group_ident = change->nocoll_group_ident;
+        }
+    }
+    return true;
+}
+
+static void env_make_change(ivp_environment_t *env, const env_deferred_change_t *change)
+{
+    ivp_object_t *obj = ivp_environment_get_object_by_handle(env, change->object);
+    if (!obj || obj->object_deletion_deferred) return;
+    switch (change->kind) {
+    case IVP_OBJECT_CHANGE_UNMOVABLE: ivp_object_change_unmovable(obj, change->flag); break;
+    case IVP_OBJECT_CHANGE_PINNED: ivp_object_set_pinned(obj, change->flag); break;
+    case IVP_OBJECT_CHANGE_COLLISION_DETECTION: ivp_object_enable_collision_detection(obj, change->flag); break;
+    case IVP_OBJECT_CHANGE_DISABLE_SIMULATION: (void)ivp_object_disable_simulation(obj); break;
+    case IVP_OBJECT_CHANGE_RECOMPILE: ivp_object_recompile(obj); break;
+    case IVP_OBJECT_CHANGE_ATTACH: {
+        ivp_object_t *parent = ivp_environment_get_object_by_handle(env, change->parent);
+        if (parent && !parent->object_deletion_deferred) {
+            ivp_object_attach_object(parent, obj, change->max_distance);
+        }
+        break;
+    }
+    case IVP_OBJECT_CHANGE_DETACH: ivp_object_detach_object(obj, &change->tmpl); break;
+    }
+}
+
 /* The queue stays deferred while it is drained (reference c90899a): a
  * deletion callback that deletes another object appends it to the queue,
  * and one that deletes the object being deleted is a no-op.  The state is
@@ -1223,8 +1321,17 @@ void ivp_env_end_deferred_deletion(struct ivp_environment *env)
         return;
     }
     if (--pl->deferred_deletion_depth != 0 || pl->deferred_deletion_draining) return;
+    if (pl->contact_callback_depth > 0) return;   /* the engine goes on after the callback */
     pl->deferred_deletion_draining = true;
-    while (ivp_pvec_len(&pl->deferred_deletions) > 0) {
+    while (ivp_pvec_len(&pl->deferred_changes) > 0 || ivp_pvec_len(&pl->deferred_deletions) > 0) {
+        if (ivp_pvec_len(&pl->deferred_changes) > 0) {
+            env_deferred_change_t *change =
+                (env_deferred_change_t *)ivp_pvec_at(&pl->deferred_changes, 0);
+            ivp_pvec_remove_at(&pl->deferred_changes, 0);
+            env_make_change(env, change);
+            ivp_free(env->allocator, change, sizeof(*change));
+            continue;
+        }
         ivp_object_t *object = (ivp_object_t *)ivp_pvec_at(&pl->deferred_deletions, 0);
         ivp_pvec_remove_at(&pl->deferred_deletions, 0);
         bool check_vicinity = object->check_vicinity_on_deferred_deletion;
@@ -2797,6 +2904,7 @@ ivp_environment_t *ivp_environment_create(const ivp_environment_config_t *config
     ivp_pvec_init_with_allocator(&pl->sim_unit_visits, env->allocator);
     ivp_pvec_init_with_allocator(&pl->cnps_core_hulls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->deferred_deletions, env->allocator);
+    ivp_pvec_init_with_allocator(&pl->deferred_changes, env->allocator);
     ivp_pvec_init_with_allocator(&pl->pending_ctrls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->all_core_ctrls, env->allocator);
     ivp_pvec_init_with_allocator(&pl->slot_ctrls, env->allocator);
@@ -3094,6 +3202,10 @@ void ivp_environment_destroy(ivp_environment_t *env)
         ivp_pvec_clear(&pl->cnps_core_hulls);
         ivp_sim_units_mgr_free_traversal(env);
         ivp_pvec_clear(&pl->deferred_deletions);
+        for (int i = 0; i < ivp_pvec_len(&pl->deferred_changes); i++) {
+            ivp_free(env->allocator, ivp_pvec_at(&pl->deferred_changes, i), sizeof(env_deferred_change_t));
+        }
+        ivp_pvec_clear(&pl->deferred_changes);
         ivp_pvec_clear(&pl->pending_ctrls);
         ivp_pvec_clear(&pl->all_core_ctrls);
         ivp_pvec_clear(&pl->slot_ctrls);
@@ -3350,7 +3462,7 @@ static bool env_destroy_object_by_handle(ivp_environment_t *env, ivp_object_hand
         if (check_vicinity) obj->check_vicinity_on_deferred_deletion = true;
         return true;
     }
-    if (pl->deferred_deletion_depth > 0 || pl->deferred_deletion_draining) {
+    if (pl->deferred_deletion_depth > 0 || pl->deferred_deletion_draining || pl->contact_callback_depth > 0) {
         /* ivp_defer_object_deletion */
         if (ivp_pvec_add(&pl->deferred_deletions, obj) < 0) return false;
         obj->object_deletion_deferred = true;

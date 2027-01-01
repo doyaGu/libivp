@@ -2504,6 +2504,8 @@ void ivp_mindist_region_begin_invalidation(ivp_region_invalidation_t *inv,
     if (!terrain_obj || !terrain_obj->owner || !region || !region->count) return;
 
     struct ivp_environment *env = terrain_obj->owner;
+    ivp_env_begin_deferred_deletion(env);   /* friction listeners; until the end of the invalidation */
+    inv->defers_deletion = true;
     const double fric_dist = (double)ivp_env_get_mindist_settings(env)->friction_dist;
     inv->margin = (2.5 * fric_dist > 0.08) ? (2.5 * fric_dist) : 0.08;
     inv->region = region;
@@ -2671,5 +2673,6 @@ void ivp_mindist_region_end_invalidation(ivp_region_invalidation_t *inv)
 
     region_clear_partners(&inv->refresh);
     region_clear_partners(&inv->wake);
+    if (inv->defers_deletion) ivp_env_end_deferred_deletion(tobj->owner);
 }
 #endif /* IVP_ENABLE_TERRAIN */

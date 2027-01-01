@@ -21,6 +21,7 @@ void ivp_object_attach_object(ivp_object_t *parent, ivp_object_t *attached_objec
     if (!parent || !attached_object || !parent->physical_core || !attached_object->physical_core) return;
     /* NULL and self attachment are ignored (reference f105953) */
     if (parent == attached_object) return;
+    if (ivp_env_defer_object_attach(parent, attached_object, max_distance_attached_object_to_parent)) return;
     ivp_core_t *old_core = attached_object->physical_core;   /* get_core() */
     ivp_core_t *ncore = parent->physical_core;
     if (old_core != ncore) {
@@ -93,6 +94,7 @@ void ivp_object_attach_object(ivp_object_t *parent, ivp_object_t *attached_objec
 void ivp_object_detach_object(ivp_object_t *attached_object, const ivp_object_template_t *t)
 {
     if (!attached_object || !t || !attached_object->physical_core) return;
+    if (ivp_env_defer_object_detach(attached_object, t)) return;
     struct ivp_environment *env = attached_object->owner;
     ivp_core_t *old_core = attached_object->physical_core;
 

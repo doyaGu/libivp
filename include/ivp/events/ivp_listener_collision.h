@@ -8,6 +8,15 @@
  * Listeners are attached to individual objects and invoked only when
  * that object participates in a collision.
  *
+ * Listeners may change the objects.  In pre_collision_fn and the friction
+ * callbacks the engine still works with the contact points, so there these
+ * calls take effect when it is done with them, before the step ends, in the
+ * order they were made: deleting an object, ivp_object_change_unmovable,
+ * ivp_object_set_pinned, ivp_object_enable_collision_detection,
+ * ivp_object_disable_simulation, ivp_object_recompile,
+ * ivp_object_attach_object and ivp_object_detach_object.  Deletions come
+ * after the other changes.  ivp_environment_merge_objects fails there.
+ *
  * Ported from ivp_listener_collision.hxx.
  */
 #ifndef IVP_LISTENER_COLLISION_H

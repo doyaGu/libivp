@@ -66,6 +66,7 @@ void ivp_object_change_fast_piling_allowed(ivp_object_t *obj, bool flag)
 void ivp_object_recompile(ivp_object_t *obj)
 {
     if (!obj || !obj->owner) return;
+    if (ivp_env_defer_object_change(obj, IVP_OBJECT_CHANGE_RECOMPILE, true)) return;
     ivp_core_values_changed_recalc_redundants(obj->physical_core);
 }
 

@@ -67,6 +67,7 @@ typedef struct ivp_region_invalidation {
     uint32_t           invalidated_contacts;
     uint32_t           invalidated_mindists;
     uint32_t           woken_bodies;
+    bool               defers_deletion; /* begin_deferred_deletion was called */
 } ivp_region_invalidation_t;
 
 /* Shared 8-corner OS -> WS AABB transform for terrain updates. */

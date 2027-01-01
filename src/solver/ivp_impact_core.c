@@ -1528,6 +1528,7 @@ void ivp_mindist_create_cp_in_advance_pretension(ivp_mindist_t *md, ivp_object_t
     ivp_fr_synapse_t *old_fr_syn = robject->fr_synapses;
     if (!old_fr_syn) return;
     struct ivp_environment *env = robject->owner;
+    ivp_env_begin_deferred_deletion(env);
     ivp_env_sim_mem_begin(env);
     struct ivp_fr_system *associated_fs;
     bool success;
@@ -1551,4 +1552,5 @@ void ivp_mindist_create_cp_in_advance_pretension(ivp_mindist_t *md, ivp_object_t
         new_cp->span_friction_s[1] = s2;
     }
     ivp_env_sim_mem_end(env);
+    ivp_env_end_deferred_deletion(env);
 }

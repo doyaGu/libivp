@@ -356,6 +356,7 @@ void ivp_object_unlink_contact_points(ivp_object_t *obj, bool silent)
 /* IVP_Real_Object::enable_collision_detection */
 void ivp_object_enable_collision_detection(ivp_object_t *obj, bool enable)
 {
+    if (ivp_env_defer_object_change(obj, IVP_OBJECT_CHANGE_COLLISION_DETECTION, enable)) return;
     if (enable) {
         if (!obj->collision_detection_enabled) {
             ivp_mindist_mgr_enable_collision_detection_for_object(&PL(obj)->mindist_mgr, obj);
@@ -376,6 +377,7 @@ void ivp_object_enable_collision_detection(ivp_object_t *obj, bool enable)
 /* IVP_Real_Object::set_pinned */
 void ivp_object_set_pinned_ref(ivp_object_t *obj, bool is_pinned)
 {
+    if (ivp_env_defer_object_change(obj, IVP_OBJECT_CHANGE_PINNED, is_pinned)) return;
     ivp_core_t *core = obj->physical_core;   /* get_core() */
     struct ivp_environment *env = obj->owner;
     ivp_env_begin_deferred_deletion(env);
@@ -415,6 +417,7 @@ void ivp_object_revive_nearest_objects_grow_fs(ivp_object_t *obj)
 /* IVP_Real_Object::change_unmovable_flag */
 void ivp_object_change_unmovable_flag(ivp_object_t *obj, bool flag)
 {
+    if (ivp_env_defer_object_change(obj, IVP_OBJECT_CHANGE_UNMOVABLE, flag)) return;
     ivp_core_t *my_core = obj->physical_core;   /* get_core() */
     if (my_core->physical_unmoveable == flag) return;
     ivp_sim_unit_t *replacement_unit = NULL;
@@ -493,6 +496,9 @@ bool ivp_object_disable_simulation(ivp_object_t *obj)
 {
     ivp_core_t *core = obj->physical_core;   /* get_core() */
     if (core->physical_unmoveable) return true;
+    if (ivp_env_defer_object_change(obj, IVP_OBJECT_CHANGE_DISABLE_SIMULATION, true)) {
+        return !IVP_MTIS_SIMULATED(obj->object_movement_state);
+    }
     if (core->is_in_wakeup_vec) ivp_env_remove_revive_core(ivp_core_env(core), core);
     if (core->movement_state < IVP_MT_NOT_SIM) {
         for (int c = ivp_core_n_objects(core) - 1; c >= 0; c--) {
