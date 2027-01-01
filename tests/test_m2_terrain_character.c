@@ -772,8 +772,7 @@ IVP_TEST(terrain_edit_reports_a_full_arena)
 {
     ivp_shape_t *box = make_box_shape(0.25, 0.25, 0.25);
     const float origin[3] = { 0 };
-    ivp_terrain_tile_asset_t *first = make_flat_voxel_tile(16, 1, 16, 1, 1, origin, false);
-    ivp_terrain_tile_asset_t *second = make_flat_voxel_tile(16, 1, 16, 1, 1, origin, true);
+    ivp_terrain_tile_asset_t *tile = make_flat_voxel_tile(16, 1, 16, 1, 1, origin, true);
     for (int region = 0; region < 2; ++region) {
         ivp_world_t *w = make_yup_world(1u);
         ivp_terrain_desc_t d;
@@ -781,18 +780,19 @@ IVP_TEST(terrain_edit_reports_a_full_arena)
         d.tile_size[0] = d.tile_size[2] = 16;
         d.tile_size[1] = 2;
         const ivp_terrain_h_t th = ivp_world_create_terrain(w, &d, NULL);
-        IVP_ASSERT_EQ(ivp_world_terrain_set_tile(w, th, 0, 0, 0, first, NULL), IVP_OK);
         for (int i = 0; i < 30; ++i) {
             add_box(w, box, 1u + (uint64_t)i, 1.0 + 2.0 * (i % 6), 1.27, 1.0 + 2.0 * (i / 6),
                     1.0, false, 0.6);
         }
-        for (int i = 0; i < 30; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
+        /* Nothing is under the boxes yet: the edit frees no old contacts
+         * whose memory would do for the new ones. */
+        for (int i = 0; i < 2; ++i) IVP_ASSERT_EQ(ivp_world_step_psi(w), IVP_OK);
         const size_t before = ivp_world_allocation_failures(w);
         const ivp_vec3r_t lo = ivp_vec3r(1, 0, 1), hi = ivp_vec3r(15, 1, 15);
         fill_arena(w);
         ivp_result_t rc = region
-            ? ivp_world_terrain_update_region(w, th, &lo, &hi, retained_tile_builder, second, NULL)
-            : ivp_world_terrain_set_tile(w, th, 0, 0, 0, second, NULL);
+            ? ivp_world_terrain_update_region(w, th, &lo, &hi, retained_tile_builder, tile, NULL)
+            : ivp_world_terrain_set_tile(w, th, 0, 0, 0, tile, NULL);
 #if IVP_EDIT_LOCALITY
         for (int i = 0; i < 30 && ivp_world_allocation_failures(w) == before; ++i) {
             IVP_ASSERT_EQ(rc, IVP_OK);
@@ -801,11 +801,10 @@ IVP_TEST(terrain_edit_reports_a_full_arena)
 #endif
         IVP_ASSERT_TRUE(ivp_world_allocation_failures(w) > before);
         IVP_ASSERT_EQ(rc, IVP_ERR_OUT_OF_MEMORY);
-        IVP_ASSERT_TRUE(ivp_world_terrain_get_tile(w, th, 0, 0, 0) == second);
+        IVP_ASSERT_TRUE(ivp_world_terrain_get_tile(w, th, 0, 0, 0) == tile);
         ivp_world_destroy(w);
     }
-    ivp_terrain_tile_release(first);
-    ivp_terrain_tile_release(second);
+    ivp_terrain_tile_release(tile);
     ivp_shape_release(box);
 }
 #endif

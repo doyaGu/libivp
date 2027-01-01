@@ -2197,6 +2197,8 @@ IVP_TEST(soft_nodes_see_all_faces_of_a_large_convex)
     ivp_ledge_soup_add(&soup, ledge);
     ivp_result_t rc = IVP_OK;
     ivp_shape_t *shape = ivp_shape_create_polygon(ivp_ledge_soup_compile(&soup), true, &rc);
+    ivp_ledge_soup_destroy(&soup);
+    ivp_compact_ledge_free(alloc, ledge);
     ivp_soft_mesh_t *mesh = make_rod_mesh(1u, IVP_REAL(0.03), false);
     IVP_ASSERT_TRUE(shape != NULL && mesh != NULL);
     for (int i = 0; i < 40; ++i) {
