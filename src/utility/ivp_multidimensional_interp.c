@@ -418,13 +418,14 @@ int ivp_mi_init(ivp_mi_interpolator_t *mi,
     /* scratchboard elements, interpolation weights, new_input_difference */
     mi->scratch_floats_count = (nr_of_vectors + 1) * nr_of_elements_input + nr_of_vectors + nr_of_elements_input;
     mi->scratch_floats = (float *)ivp_alloc(alloc, sizeof(float) * (size_t)mi->scratch_floats_count);
+    /* ivp_mi_destroy releases what these hold */
+    if (mi->previous_inputs) memset(mi->previous_inputs, 0, sizeof(void *) * (size_t)nr_of_vectors);
+    if (mi->previous_solutions) memset(mi->previous_solutions, 0, sizeof(void *) * (size_t)(nr_of_vectors + 1));
     if (!mi->previous_inputs || !mi->previous_solutions || !mi->scratchboard || !mi->scratchboard_A ||
         !mi->scratch_floats) {
         ivp_mi_destroy(mi);
         return -1;
     }
-    memset(mi->previous_inputs, 0, sizeof(void *) * (size_t)nr_of_vectors);
-    memset(mi->previous_solutions, 0, sizeof(void *) * (size_t)(nr_of_vectors + 1));
     for (int i = 0; i < nr_of_vectors; i++) {
         mi->previous_inputs[i] = ivp_mi_vector_malloc(nr_of_elements_input, alloc);
         if (!mi->previous_inputs[i]) { ivp_mi_destroy(mi); return -1; }

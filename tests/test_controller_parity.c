@@ -662,6 +662,38 @@ static ivp_mi_vector_t mi_tmp(float *buf, const float *values, int n)
     return v;
 }
 
+static void *mi_limited_alloc(size_t size, void *ctx)
+{
+    int *left = (int *)ctx;
+    if (*left <= 0) return NULL;
+    (*left)--;
+    void *p = malloc(size);
+    if (p) memset(p, 0xa5, size);
+    return p;
+}
+
+static void mi_limited_free(void *ptr, size_t size, void *ctx)
+{
+    (void)size; (void)ctx;
+    free(ptr);
+}
+
+IVP_TEST(multidimensional_interpolator_survives_failed_allocations) {
+    int failures = 0;
+    for (int allowed = 0; allowed < 64; allowed++) {
+        int left = allowed;
+        const ivp_allocator_t limited = { mi_limited_alloc, NULL, mi_limited_free, &left };
+        ivp_mi_interpolator_t mi;
+        const int result = ivp_mi_init(&mi, 4, 3, 2, &limited);
+        if (result == 0) {
+            ivp_mi_destroy(&mi);
+            break;
+        }
+        failures++;
+    }
+    IVP_ASSERT_TRUE(failures > 5 && failures < 64);
+}
+
 IVP_TEST(multidimensional_interpolator_matches_reference) {
     static const float I[6][3] = { {0.0f, 0.0f, 0.0f}, {1.0f, 0.5f, 0.0f}, {0.25f, 1.0f, 0.5f},
                                    {0.5f, 0.25f, 1.0f}, {0.75f, 0.75f, 0.25f}, {0.1f, 0.9f, 0.9f} };
@@ -1202,6 +1234,7 @@ int main(void) {
     IVP_REGISTER(fixed_keyed_drives_object_to_target);
     IVP_REGISTER(buoyancy_half_submerged_box_impulse);
     IVP_REGISTER(multidimensional_interpolator_matches_reference);
+    IVP_REGISTER(multidimensional_interpolator_survives_failed_allocations);
     IVP_REGISTER(phantom_enter_exit_hysteresis);
     IVP_REGISTER(phantom_object_distance_is_exact_convex);
     IVP_REGISTER(phantom_distance_ignores_the_mass_center);
