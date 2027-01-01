@@ -630,6 +630,34 @@ IVP_TEST(constraint_solver_standalone)
     scene_destroy(&sc);
 }
 
+/* a solver that lost a wheel is set up again in another environment: the first
+ * one must not reach it any more */
+IVP_TEST(constraint_solver_is_reinitialized_after_losing_a_wheel)
+{
+    car_scene_t first, second;
+    IVP_ASSERT_TRUE(scene_create(&first, 1.7));
+    IVP_ASSERT_TRUE(scene_create(&second, 1.7));
+    ivp_constraint_solver_car_t *s = ivp_constraint_solver_car_create(0, 1, 2, false);
+    IVP_ASSERT_NOT_NULL(s);
+    IVP_ASSERT_EQ(ivp_constraint_solver_car_init_constraint_system(
+                      s, first.env, first.body, first.wheels, NULL, 4), IVP_OK);
+    scene_step(&first, 5);
+    ivp_environment_destroy_object(first.env, first.wheels[1]);
+    first.wheels[1] = NULL;
+    IVP_ASSERT_FALSE(ivp_constraint_solver_car_is_active(s));
+
+    IVP_ASSERT_EQ(ivp_constraint_solver_car_init_constraint_system(
+                      s, second.env, second.body, second.wheels, NULL, 4), IVP_OK);
+    scene_destroy(&first);
+    IVP_ASSERT_TRUE(ivp_constraint_solver_car_is_active(s));
+    IVP_ASSERT_FALSE(s->environment_dying);
+    scene_step(&second, 30);
+    IVP_ASSERT_TRUE(max_hard_point_error(&second) < 1e-3);
+    ivp_constraint_solver_car_destroy(s);
+    IVP_ASSERT_TRUE(second.wheels[0]->physical_core->car_wheel == NULL);
+    scene_destroy(&second);
+}
+
 IVP_TEST(constraint_solver_core_list_failure_is_atomic)
 {
     car_scene_t sc;
@@ -863,6 +891,7 @@ int main(void)
     IVP_REGISTER(destroy_after_environment);
     IVP_REGISTER(deleting_a_wheel_detaches_the_car);
     IVP_REGISTER(constraint_solver_standalone);
+    IVP_REGISTER(constraint_solver_is_reinitialized_after_losing_a_wheel);
     IVP_REGISTER(constraint_solver_core_list_failure_is_atomic);
     IVP_REGISTER(constraint_solver_listener_failure_is_atomic);
     IVP_REGISTER(car_early_allocation_failure_is_atomic);

@@ -684,6 +684,15 @@ ivp_result_t ivp_constraint_solver_car_init_constraint_system(ivp_constraint_sol
     }
     if (body->owner != env || body->physical_core->physical_unmoveable) return IVP_ERR_INVALID_ARG;
 
+    /* a solver whose body or wheel was deleted still has these */
+    if (s->environment && !s->environment_dying && ivp_event_listener_handle_is_valid(s->env_listener)) {
+        (void)ivp_environment_remove_event_listener(s->environment, s->env_listener);
+    }
+    s->env_listener = ivp_event_listener_handle_invalid();
+    if (s->co_matrix_allocated) {
+        ivp_gmmz_destroy(&s->co_matrix, &s->allocator);
+        s->co_matrix_allocated = false;
+    }
     s->environment = env;
     s->environment_dying = false;
 
