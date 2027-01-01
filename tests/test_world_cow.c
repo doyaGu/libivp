@@ -2525,6 +2525,34 @@ IVP_TEST(step_reports_a_full_arena)
     ivp_shape_release(ball_sh);
     ivp_shape_release(ground_sh);
 }
+
+IVP_TEST(body_creation_reports_a_full_arena)
+{
+    ivp_world_config_t cfg;
+    ivp_world_config_init(&cfg);
+    cfg.arena_capacity = (size_t)512u * 1024u;
+    ivp_world_t *w = ivp_world_create(&cfg, NULL);
+    IVP_ASSERT_NOT_NULL(w);
+    ivp_shape_t *ball = ivp_shape_create_ball(IVP_REAL(0.5), NULL);
+    ivp_result_t rc = IVP_OK;
+    size_t made = 0u;
+    for (int i = 0; i < 3000 && rc == IVP_OK; ++i) {
+        ivp_body_desc_t bd;
+        ivp_body_desc_init(&bd);
+        bd.shape = ball;
+        bd.client_id = (uint64_t)(i + 1);
+        bd.position = ivp_vec3r((ivp_real_t)(0.9 * (i % 30)), (ivp_real_t)(0.9 * (i / 30)), IVP_REAL(0.0));
+        const size_t before = ivp_world_allocation_failures(w);
+        const ivp_body_h_t h = ivp_world_create_body(w, &bd, &rc);
+        IVP_ASSERT_EQ(rc, ivp_world_allocation_failures(w) != before ? IVP_ERR_OUT_OF_MEMORY : IVP_OK);
+        IVP_ASSERT_EQ(ivp_body_h_is_valid(h), rc == IVP_OK);
+        if (rc == IVP_OK) made++;
+        IVP_ASSERT_EQ(ivp_world_body_count(w), made);
+    }
+    IVP_ASSERT_EQ(rc, IVP_ERR_OUT_OF_MEMORY);
+    ivp_world_destroy(w);
+    ivp_shape_release(ball);
+}
 #endif
 
 int main(void)
@@ -2552,6 +2580,7 @@ int main(void)
     IVP_REGISTER(huge_bodies_stay_inside_the_broadphase_tables);
 #ifndef IVP_ENABLE_ASSERTS
     IVP_REGISTER(step_reports_a_full_arena);
+    IVP_REGISTER(body_creation_reports_a_full_arena);
 #endif
     IVP_RUN_ALL();
 }

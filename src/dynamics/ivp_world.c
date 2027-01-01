@@ -1487,6 +1487,15 @@ ivp_body_h_t ivp_world_create_body(ivp_world_t *world,
     handle.slot = slot;
     handle.gen = bs->gen;
 
+    if (ivp_world_arena_failures(world->arena) != failures_before) {
+        /* the body lacks a part the engine had no room for, such as its place
+         * in the broadphase */
+        ivp_environment_destroy_object(ws->env, obj);
+        ivp_world_arena_tls_leave(scope);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return ivp_body_invalid();
+    }
+
     ivp_world_arena_tls_leave(scope);
     ivp_result_set(result, IVP_OK);
     return handle;
