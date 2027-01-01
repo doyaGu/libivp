@@ -13,6 +13,7 @@
 #include "collision/ivp_lvec.h"
 #include "dynamics/ivp_env_pipeline.h"
 #include "dynamics/ivp_env_hot.h"
+#include "dynamics/ivp_sim_internal.h"
 
 void ivp_object_attach_object(ivp_object_t *parent, ivp_object_t *attached_object,
                               double max_distance_attached_object_to_parent)
@@ -110,6 +111,7 @@ void ivp_object_detach_object(ivp_object_t *attached_object, const ivp_object_te
         return;
     }
 
+    ivp_env_begin_deferred_deletion(env);
     /* get rid of all contact points as they reference the old core */
     ivp_object_unlink_contact_points(attached_object, true);
 
@@ -173,6 +175,7 @@ void ivp_object_detach_object(ivp_object_t *attached_object, const ivp_object_te
             ivp_object_update_exact_mindist_events_of_object(attached_object);
         }
     }
+    ivp_env_end_deferred_deletion(env);
 }
 
 ivp_result_t ivp_object_reposition_object_Ros(ivp_object_t *parent, ivp_object_t *attached_object,
@@ -220,8 +223,11 @@ ivp_result_t ivp_object_reposition_object_Ros(ivp_object_t *parent, ivp_object_t
     ivp_object_recalc_invalid_mindists_of_object(attached_object);
 
     if (h_manager) {
-        ivp_hull_mgr_check_hull_synapses(h_manager, attached_object->owner);
+        struct ivp_environment *env = attached_object->owner;
+        ivp_env_begin_deferred_deletion(env);
+        ivp_hull_mgr_check_hull_synapses(h_manager, env);
         ivp_hull_mgr_check_for_reset(h_manager);
+        ivp_env_end_deferred_deletion(env);
     }
     return IVP_OK;
 }

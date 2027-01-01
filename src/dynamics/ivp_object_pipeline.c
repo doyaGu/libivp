@@ -317,6 +317,8 @@ void ivp_object_unlink_contact_points(ivp_object_t *obj, bool silent)
     ivp_friction_mgr_restore_object_contact_order(obj);
     /* then delete static friction datas @@@OS, loop only once + flag */
     int debug_once = 0;
+    struct ivp_environment *env = obj->owner;
+    ivp_env_begin_deferred_deletion(env);
     ivp_fr_synapse_t *fr_synapse;
     while ((fr_synapse = obj->fr_synapses) != NULL) {
         ivp_contact_pt_t *fr_mindist = fr_synapse->contact_point;
@@ -348,6 +350,7 @@ void ivp_object_unlink_contact_points(ivp_object_t *obj, bool silent)
         ivp_fr_system_delete_friction_distance(fr_sys, fr_mindist);
         if (fr_sys->friction_dist_number == 0) ivp_fr_system_destroy(fr_sys);
     }
+    ivp_env_end_deferred_deletion(env);
 }
 
 /* IVP_Real_Object::enable_collision_detection */
@@ -374,6 +377,8 @@ void ivp_object_enable_collision_detection(ivp_object_t *obj, bool enable)
 void ivp_object_set_pinned_ref(ivp_object_t *obj, bool is_pinned)
 {
     ivp_core_t *core = obj->physical_core;   /* get_core() */
+    struct ivp_environment *env = obj->owner;
+    ivp_env_begin_deferred_deletion(env);
     core->pinned = is_pinned;
     ivp_vec3r_set_zero(&core->speed);
     lvf_zero(&core->rot_speed);
@@ -392,6 +397,7 @@ void ivp_object_set_pinned_ref(ivp_object_t *obj, bool is_pinned)
         core->inv_mass = (ivp_real_t)(1.0f / (float)core->mass);
         ivp_mindist_mgr_recheck_ov_element(&PL(obj)->mindist_mgr, obj);
     }
+    ivp_env_end_deferred_deletion(env);
 }
 
 /* IVP_Real_Object::revive_nearest_objects_grow_fs */
@@ -424,6 +430,8 @@ void ivp_object_change_unmovable_flag(ivp_object_t *obj, bool flag)
         }
         replacement_unit->sim_unit_movement_type = IVP_MT_NOT_SIM;
     }
+    struct ivp_environment *env = obj->owner;
+    ivp_env_begin_deferred_deletion(env);
     for (int d = ivp_core_n_objects(my_core) - 1; d >= 0; d--) {
         ivp_object_unlink_contact_points(ivp_core_object_at(my_core, d), false);
     }
@@ -436,7 +444,6 @@ void ivp_object_change_unmovable_flag(ivp_object_t *obj, bool flag)
     my_core->physical_unmoveable = flag;
     if (flag) {
         if (my_core->sim_unit) {
-            struct ivp_environment *env = ivp_core_env(my_core);
             /* The reference leaves the core in the lists of its actuators and
              * constraints (ivp_object.cxx: "CORRECT would be: give all
              * controllers signal that core switched to unmovable"). */
@@ -454,6 +461,7 @@ void ivp_object_change_unmovable_flag(ivp_object_t *obj, bool flag)
     }
     ivp_core_values_changed_recalc_redundants(my_core);
     if (!flag) ivp_env_reattach_controllers(obj->owner, my_core);
+    ivp_env_end_deferred_deletion(env);
 }
 
 /* IVP_Real_Object::beam_object_to_new_position */

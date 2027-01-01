@@ -1087,6 +1087,7 @@ void ivp_sim_unit_do_sim_unit_union_find(ivp_sim_unit_t *su)
 
 void ivp_sim_unit_revive_for_simulation(ivp_sim_unit_t *su, struct ivp_environment *env)
 {
+    ivp_env_begin_deferred_deletion(env);   /* a listener may delete a revived object */
 revive_all_cores:
     for (int i = ivp_pvec_len(&su->sim_unit_cores) - 1; i >= 0; i--) {
         ivp_core_t *my_core = su_core_at(su, i);
@@ -1106,6 +1107,7 @@ revive_all_cores:
         su->sim_unit_movement_type = IVP_MT_MOVING;
         ivp_sim_units_mgr_add_sim_unit(m, su);
     }
+    ivp_env_end_deferred_deletion(env);
 }
 
 void ivp_sim_unit_ensure_cores_movement(ivp_sim_unit_t *su)
@@ -1148,6 +1150,7 @@ static bool su_calc_movement_state_only(ivp_sim_unit_t *su,
 static void su_freeze_sim_unit(ivp_sim_unit_t *su,
                                struct ivp_environment *env)
 {
+    ivp_env_begin_deferred_deletion(env);   /* a listener may delete a frozen object */
     for (int n = ivp_pvec_len(&su->sim_unit_cores) - 1; n >= 0; n--) {
         ivp_core_freeze_simulation_core(su_core_at(su, n));
     }
@@ -1155,6 +1158,7 @@ static void su_freeze_sim_unit(ivp_sim_unit_t *su,
     ivp_sim_units_mgr_rem_sim_unit(m, su);
     su->sim_unit_movement_type = IVP_MT_NOT_SIM;
     ivp_sim_units_mgr_add_sim_unit(m, su);
+    ivp_env_end_deferred_deletion(env);
 }
 
 static bool su_calc_movement_state(ivp_sim_unit_t *su,

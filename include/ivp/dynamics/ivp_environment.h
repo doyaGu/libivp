@@ -340,6 +340,10 @@ ivp_cluster_t *ivp_environment_create_cluster(ivp_environment_t *env,
 void ivp_environment_destroy_cluster(ivp_environment_t *env, ivp_cluster_t *cluster);
 
 /* Destroy an object and remove it from the environment. */
+/* A call from a controller, a listener or another engine callback is allowed.
+ * While the engine still uses its objects the deletion is queued: the object
+ * stays valid until the running phase (at the latest the controllers and
+ * hull pass of a PSI) ends, and the deletion events fire then. */
 void ivp_environment_destroy_object(ivp_environment_t *env, ivp_object_t *obj);
 /* Reference delete_silently: release the object without reviving its
  * collision neighbors. Deletion events still fire. */

@@ -1034,6 +1034,7 @@ void ivp_core_revive_adjacent_to_unmoveable(ivp_core_t *core)
 {
     IVP_ASSERT(core->physical_unmoveable);
     struct ivp_environment *env = ivp_core_env(core);
+    ivp_env_begin_deferred_deletion(env);
     ivp_env_sim_mem_begin(env);
     for (int d = ivp_core_n_objects(core) - 1; d >= 0; d--) {
         ivp_object_t *r_obj = ivp_core_object_at(core, d);
@@ -1060,12 +1061,14 @@ void ivp_core_revive_adjacent_to_unmoveable(ivp_core_t *core)
         }
     }
     ivp_env_sim_mem_end(env);
+    ivp_env_end_deferred_deletion(env);
 }
 
 /* IVP_Core::values_changed_recalc_redundants */
 void ivp_core_values_changed_recalc_redundants(ivp_core_t *core)
 {
     struct ivp_environment *env = ivp_core_env(core);
+    ivp_env_begin_deferred_deletion(env);
     ivp_env_sim_mem_begin(env);
     ivp_core_calc_calc(core);
     ivp_env_sim_mem_end(env);
@@ -1108,6 +1111,7 @@ void ivp_core_values_changed_recalc_redundants(ivp_core_t *core)
         ivp_core_stop_movement_without_collision_recheck(core);
         ivp_core_revive_adjacent_to_unmoveable(core);
     }
+    ivp_env_end_deferred_deletion(env);
 }
 
 void ivp_core_reset_time(ivp_core_t *core, double offset)
@@ -1374,6 +1378,7 @@ void ivp_cnps_set_transformation(ivp_core_t *core, const ivp_quatr_t *rotation, 
     }
     /* IVP_FLOAT expression */
     float diff = core->max_surface_rot_speed * simulation_delta_time + moved_distance_val;
+    ivp_env_begin_deferred_deletion(env);
     for (int c = ivp_core_n_objects(core) - 1; c >= 0; c--) {
         ivp_object_t *r_obj = ivp_core_object_at(core, c);
         ivp_hull_mgr_t *h_manager = r_obj->hull_manager;
@@ -1394,6 +1399,7 @@ void ivp_cnps_set_transformation(ivp_core_t *core, const ivp_quatr_t *rotation, 
     core->current_speed = 0.0f;
     core->abs_omega = 0.0f;
     core->max_surface_rot_speed = 0.0f;
+    ivp_env_end_deferred_deletion(env);
 }
 
 /* A core with several active hull managers; collected on the PSI thread. */
@@ -1495,11 +1501,13 @@ void ivp_cnps_commit_all_calc_next_psi_matrix(
 
 void ivp_cnps_commit_all_hull_managers(struct ivp_environment *env, ivp_pvec_t *active_hull_managers)
 {
+    ivp_env_begin_deferred_deletion(env);   /* a check-distance event may delete an object */
     for (int i = ivp_pvec_len(active_hull_managers) - 1; i >= 0; i--) {
         ivp_hull_mgr_t *hm = (ivp_hull_mgr_t *)ivp_pvec_at(active_hull_managers, i);
         ivp_hull_mgr_check_hull_synapses(hm, env);
         ivp_hull_mgr_check_for_reset(hm);
     }
+    ivp_env_end_deferred_deletion(env);
 }
 
 /* IVP_Core::apply_velocity_limit (public helper; the simulation clips in

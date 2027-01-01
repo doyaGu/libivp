@@ -2473,6 +2473,57 @@ static ivp_environment_t *make_bare_env(ivp_real_t gravity_y)
 
 /* A soft body and a rigid body next to it, below it or on top of it fall
  * asleep; a push wakes both. */
+typedef struct anchor_cutter {
+    ivp_environment_t *env;
+    ivp_object_t *hook;
+    int countdown;
+} anchor_cutter_t;
+
+static void cut_anchor(const ivp_event_sim_t *es, ivp_object_t *obj, void *ctx)
+{
+    (void)es;
+    (void)obj;
+    anchor_cutter_t *c = (anchor_cutter_t *)ctx;
+    if (!c->hook || --c->countdown > 0) return;
+    ivp_object_t *hook = c->hook;
+    c->hook = NULL;
+    ivp_environment_destroy_object(c->env, hook);
+}
+
+/* The anchor of a rigid body that a controller deletes is used until the end
+ * of the PSI; its point must not be taken for a world position. */
+IVP_TEST(controller_deletes_the_body_a_rod_hangs_on)
+{
+    ivp_environment_t *env = make_bare_env(IVP_REAL(9.81));
+    ivp_object_template_t t;
+    ivp_object_template_init(&t);
+    t.type = IVP_OBJECT_BALL;
+    t.ball_radius = IVP_REAL(0.1);
+    t.mass = IVP_REAL(1.0);
+    t.position = ivp_vec3r(IVP_REAL(100.0), IVP_REAL(0.0), IVP_REAL(0.0));
+    IVP_ASSERT_TRUE(ivp_environment_create_object(env, &t, NULL) != NULL);   /* runs the controller */
+    t.position = ivp_vec3r(IVP_REAL(10.0), IVP_REAL(-5.0), IVP_REAL(0.0));
+    t.physical_unmoveable = true;
+    ivp_object_t *hook = ivp_environment_create_object(env, &t, NULL);
+    ivp_soft_mesh_t *mesh = make_rod_mesh(10u, IVP_REAL(0.1), false);
+    ivp_softbody_desc_t d;
+    ivp_softbody_desc_init(&d);
+    d.mesh = mesh;
+    d.world_from_mesh.pos = t.position;
+    ivp_softbody_handle_t h;
+    IVP_ASSERT_EQ(ivp_softbody_create(env, &d, &h), IVP_OK);
+    IVP_ASSERT_EQ(ivp_softbody_attach_node_to_object(env, h, 0, hook, NULL, 0, 0, NULL), IVP_OK);
+    anchor_cutter_t c = { env, hook, 20 };
+    ivp_environment_add_controller(env, IVP_CP_MOTION, cut_anchor, &c);
+    for (int i = 0; i < 30; ++i) ivp_environment_simulate_dtime(env, IVP_REAL(1.0 / 66.0));
+    IVP_ASSERT_TRUE(c.hook == NULL);
+    ivp_softbody_stats_t stats;
+    IVP_ASSERT_EQ(ivp_softbody_get_stats(env, h, &stats), IVP_OK);
+    IVP_ASSERT_TRUE((double)stats.kinetic_energy < 100.0);   /* was 4e4 */
+    ivp_environment_destroy(env);
+    ivp_soft_mesh_release(mesh);
+}
+
 IVP_TEST(soft_and_rigid_bodies_fall_asleep_together)
 {
     ivp_shape_t *floor_sh = make_box_shape(5.0f, 0.5f, 5.0f);
@@ -3841,6 +3892,7 @@ int main(void)
     IVP_REGISTER(soft_nodes_see_all_faces_of_a_large_convex);
     IVP_REGISTER(impact_on_a_rigid_stack_conserves_momentum);
     IVP_REGISTER(sleeping_softbody_wakes_when_its_support_goes);
+    IVP_REGISTER(controller_deletes_the_body_a_rod_hangs_on);
     IVP_REGISTER(heavy_softbody_rests_on_light_rigid_boxes);
     IVP_REGISTER(softbody_load_tips_and_lifts_rigid_bodies);
     IVP_REGISTER(capsule_pierces_oblique_cloth_face);

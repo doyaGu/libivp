@@ -741,6 +741,7 @@ static void env_revive_cores_psi(ivp_environment_t *env)
      * queue before either effect becomes observable; allocator and enqueue
      * history must not select the order. */
     env_restore_revive_core_order(l);
+    ivp_env_begin_deferred_deletion(env);
     for (int i = ivp_pvec_len(l) - 1; i >= 0; i--) {
         if (i >= ivp_pvec_len(l)) continue;
         ivp_core_t *my_core = (ivp_core_t *)ivp_pvec_at(l, i);
@@ -749,6 +750,7 @@ static void env_revive_cores_psi(ivp_environment_t *env)
         my_core->is_in_wakeup_vec = false;
     }
     ivp_pvec_remove_all(l);
+    ivp_env_end_deferred_deletion(env);
 }
 
 /* IVP_Anomaly_Limits / IVP_Anomaly_Manager */
@@ -1191,6 +1193,12 @@ void ivp_env_fire_object_frozen(struct ivp_environment *env, struct ivp_object *
 }
 
 /* ── deferred deletion ─────────────────────────────────────────────────── */
+
+/* The reference defers deletions only around impacts.  libivp also defers
+ * them wherever the engine still uses an object, its core or its simulation
+ * unit after calling the application: reviving and freezing, check-distance
+ * events, and a PSI from its controllers to the hull pass (touched_cores and
+ * active_hulls hold cores and hull managers that long). */
 
 void ivp_env_begin_deferred_deletion(struct ivp_environment *env) { env->pl->deferred_deletion_depth++; }
 
@@ -2331,6 +2339,7 @@ static void env_simulate_psi(ivp_environment_t *env)
     env_refresh_controller_associations(env);
     env_emit_phase(env, IVP_PSI_PHASE_PRE_CONTROLLERS, dt);
     env_emit_phase(env, IVP_PSI_PHASE_CONTROLLERS, dt);
+    ivp_env_begin_deferred_deletion(env);   /* objects stay until the lists below are used up */
     ivp_pvec_remove_all(&pl->touched_cores);
 #if IVP_ENABLE_CHARACTER
     if (pl->char_system) ivp_char_system_begin_psi(env);
@@ -2358,6 +2367,7 @@ static void env_simulate_psi(ivp_environment_t *env)
     ivp_env_pcount(env, IVP_PE_PSI_HULL);
     pl->state = IVP_ES_PSI_HULL;
     ivp_cnps_commit_all_hull_managers(env, &pl->active_hulls);
+    ivp_env_end_deferred_deletion(env);
     env_emit_phase(env, IVP_PSI_PHASE_COLLISION_NARROWPHASE, dt);
     ivp_env_pcount(env, IVP_PE_PSI_SHORT_MINDISTS);
     pl->state = IVP_ES_PSI_SHORT;
@@ -3181,10 +3191,15 @@ static void env_delete_object_now(ivp_environment_t *env, ivp_object_t *obj, boo
 {
     ivp_object_t *previous_being_deleted = env->pl->object_being_deleted;
     env->pl->object_being_deleted = obj;
+    /* deleting it again from a callback, also from one that runs while
+     * another object is being deleted, has no effect */
+    obj->object_deletion_deferred = true;
     if (check_vicinity) {
+        ivp_env_begin_deferred_deletion(env);
         ivp_core_t *my_core = obj->physical_core;   /* get_core() */
         if (!my_core->physical_unmoveable && my_core->sim_unit) ivp_sim_unit_ensure_in_simulation(my_core->sim_unit);
         ivp_object_revive_nearest_objects_grow_fs(obj);
+        ivp_env_end_deferred_deletion(env);
     }
     /* ~IVP_Real_Object */
 #if IVP_ENABLE_SOFTBODY
@@ -3255,15 +3270,15 @@ static bool env_destroy_object_by_handle(ivp_environment_t *env, ivp_object_hand
     /* a deletion callback that deletes the object being deleted: the
      * running deletion owns it */
     if (obj == pl->object_being_deleted) return true;
+    if (obj->object_deletion_deferred) {   /* queued or being deleted */
+        if (check_vicinity) obj->check_vicinity_on_deferred_deletion = true;
+        return true;
+    }
     if (pl->deferred_deletion_depth > 0 || pl->deferred_deletion_draining) {
         /* ivp_defer_object_deletion */
-        if (!obj->object_deletion_deferred) {
-            if (ivp_pvec_add(&pl->deferred_deletions, obj) < 0) return false;
-            obj->object_deletion_deferred = true;
-            obj->check_vicinity_on_deferred_deletion = check_vicinity;
-        } else if (check_vicinity) {
-            obj->check_vicinity_on_deferred_deletion = true;
-        }
+        if (ivp_pvec_add(&pl->deferred_deletions, obj) < 0) return false;
+        obj->object_deletion_deferred = true;
+        obj->check_vicinity_on_deferred_deletion = check_vicinity;
         return true;
     }
     env_delete_object_now(env, obj, check_vicinity);

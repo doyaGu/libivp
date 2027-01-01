@@ -11,8 +11,10 @@
  *              before collision detection is enabled)
  *   deleted  - global listeners, then the object's private listeners
  *   revived / frozen - private listeners first, then global listeners
- * Listeners are called from the last added to the first; a private listener
- * may delete the object it listens to (iteration stops).
+ * Listeners are called from the last added to the first.  A listener may
+ * delete objects, also the one it is called for.  In a revived or frozen
+ * event the engine still uses them: they are deleted when the change of
+ * state is complete, and the remaining listeners are still called.
  */
 #ifndef IVP_LISTENER_OBJECT_H
 #define IVP_LISTENER_OBJECT_H

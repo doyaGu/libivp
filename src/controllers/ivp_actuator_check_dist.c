@@ -18,6 +18,7 @@
 #include <math.h>
 #include <string.h>
 #include "controllers/ivp_controller_ref.h"
+#include "dynamics/ivp_sim_internal.h"
 
 /* ── Initialization ─────────────────────────────────────────────────────── */
 
@@ -120,7 +121,9 @@ static ivp_object_t *cd_anchor_object(ivp_check_dist_state_t *state, int i)
 /* IVP_Actuator_Check_Dist::hull_limit_exceeded_event */
 static void cd_hull_limit_exceeded(ivp_check_dist_state_t *state, bool notify)
 {
-    ivp_time_t t_now = ivp_environment_get_time(state->env);
+    struct ivp_environment *env = state->env;
+    ivp_env_begin_deferred_deletion(env);   /* event_fn may delete the objects */
+    ivp_time_t t_now = ivp_environment_get_time(env);
     double pos_ws[2][3];
     for (int i = 0; i < 2; i++) {
         ivp_transform_r_t m_world_f_object;
@@ -163,6 +166,7 @@ static void cd_hull_limit_exceeded(ivp_check_dist_state_t *state, bool notify)
         ivp_object_t *o = state->anchors[i].real_object;
         if (o->hull_manager) ivp_hull_mgr_update_lazy_synapse(o->hull_manager, &state->anchors[i].lh, t_now, new_delta_hull);
     }
+    ivp_env_end_deferred_deletion(env);
 }
 
 static void cd_anchor_hull_limit_exceeded(ivp_listener_hull_t *lh, struct ivp_hull_mgr *hm, float v)
