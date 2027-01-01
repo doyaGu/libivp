@@ -766,7 +766,8 @@ static ivp_terrain_tile_asset_t *retained_tile_builder(
     return ivp_terrain_tile_retain((ivp_terrain_tile_asset_t *)tile);
 }
 
-/* An edit that lost contacts to a full arena says so. */
+/* An edit that lost contacts to a full arena says so. With IVP_EDIT_LOCALITY
+ * the edit leaves the new contacts to the next steps, and those say so. */
 IVP_TEST(terrain_edit_reports_a_full_arena)
 {
     ivp_shape_t *box = make_box_shape(0.25, 0.25, 0.25);
@@ -789,9 +790,15 @@ IVP_TEST(terrain_edit_reports_a_full_arena)
         const size_t before = ivp_world_allocation_failures(w);
         const ivp_vec3r_t lo = ivp_vec3r(1, 0, 1), hi = ivp_vec3r(15, 1, 15);
         fill_arena(w);
-        const ivp_result_t rc = region
+        ivp_result_t rc = region
             ? ivp_world_terrain_update_region(w, th, &lo, &hi, retained_tile_builder, second, NULL)
             : ivp_world_terrain_set_tile(w, th, 0, 0, 0, second, NULL);
+#if IVP_EDIT_LOCALITY
+        for (int i = 0; i < 30 && ivp_world_allocation_failures(w) == before; ++i) {
+            IVP_ASSERT_EQ(rc, IVP_OK);
+            rc = ivp_world_step_psi(w);
+        }
+#endif
         IVP_ASSERT_TRUE(ivp_world_allocation_failures(w) > before);
         IVP_ASSERT_EQ(rc, IVP_ERR_OUT_OF_MEMORY);
         IVP_ASSERT_TRUE(ivp_world_terrain_get_tile(w, th, 0, 0, 0) == second);
