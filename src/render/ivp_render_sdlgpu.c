@@ -189,9 +189,10 @@ static SDL_GPUTexture *create_depth_texture(SDL_GPUDevice *device, int w, int h,
 
 static void ensure_depth(ivp_gpu_device_t *dev, int w, int h)
 {
-    if (w == dev->depth_w && h == dev->depth_h) return;
+    if (w <= 0 || h <= 0) return;
+    if (dev->depth_texture && w == dev->depth_w && h == dev->depth_h) return;
 
-    SDL_GPUTexture *tex = create_depth_texture(dev->device, w, h, dev->sample_count);
+    SDL_GPUTexture *tex = create_depth_texture(dev->device, w, h, SDL_GPU_SAMPLECOUNT_1);
     if (!tex) {
         fprintf(stderr, "Depth resize failed (%dx%d): %s\n", w, h, SDL_GetError());
         return;
@@ -214,6 +215,7 @@ static void msaa_destroy(ivp_gpu_device_t *dev)
 
 static void ensure_msaa(ivp_gpu_device_t *dev, int w, int h)
 {
+    if (w <= 0 || h <= 0) return;
     SDL_GPUSampleCount sc = dev->sample_count;
     if (sc <= SDL_GPU_SAMPLECOUNT_1) {
         dev->msaa_enabled = false;
@@ -314,19 +316,37 @@ ivp_result_t ivp_gpu_device_create(ivp_gpu_device_t **out, SDL_Window *window,
     }
 
     dev->swapchain_format = SDL_GetGPUSwapchainTextureFormat(dev->device, window);
-    dev->sample_count = (msaa_samples >= 4) ? SDL_GPU_SAMPLECOUNT_4
-                      : (msaa_samples >= 2) ? SDL_GPU_SAMPLECOUNT_2
-                      :                       SDL_GPU_SAMPLECOUNT_1;
+    dev->sample_count = SDL_GPU_SAMPLECOUNT_1;
+    if (msaa_samples >= 4 &&
+        SDL_GPUTextureSupportsSampleCount(dev->device, dev->swapchain_format, SDL_GPU_SAMPLECOUNT_4) &&
+        SDL_GPUTextureSupportsSampleCount(dev->device, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_SAMPLECOUNT_4)) {
+        dev->sample_count = SDL_GPU_SAMPLECOUNT_4;
+    } else if (msaa_samples >= 2 &&
+               SDL_GPUTextureSupportsSampleCount(dev->device, dev->swapchain_format, SDL_GPU_SAMPLECOUNT_2) &&
+               SDL_GPUTextureSupportsSampleCount(dev->device, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_SAMPLECOUNT_2)) {
+        dev->sample_count = SDL_GPU_SAMPLECOUNT_2;
+    }
 
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
-    dev->depth_texture = create_depth_texture(dev->device, w, h, dev->sample_count);
-    if (!dev->depth_texture) {
-        fprintf(stderr, "Depth texture creation failed: %s\n", SDL_GetError());
-        goto fail;
+    if (w <= 0) w = 1;
+    if (h <= 0) h = 1;
+
+    if (dev->sample_count > SDL_GPU_SAMPLECOUNT_1) {
+        ensure_msaa(dev, w, h);
+        if (!dev->msaa_enabled) {
+            dev->sample_count = SDL_GPU_SAMPLECOUNT_1;
+        }
     }
-    dev->depth_w = w;
-    dev->depth_h = h;
+    if (dev->sample_count == SDL_GPU_SAMPLECOUNT_1) {
+        dev->depth_texture = create_depth_texture(dev->device, w, h, SDL_GPU_SAMPLECOUNT_1);
+        if (!dev->depth_texture) {
+            fprintf(stderr, "Depth texture creation failed: %s\n", SDL_GetError());
+            goto fail;
+        }
+        dev->depth_w = w;
+        dev->depth_h = h;
+    }
 
     SDL_SetGPUSwapchainParameters(dev->device, window,
         SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
@@ -337,11 +357,11 @@ ivp_result_t ivp_gpu_device_create(ivp_gpu_device_t **out, SDL_Window *window,
         goto fail;
     }
 
-    ensure_msaa(dev, w, h);
     *out = dev;
     return IVP_OK;
 
 fail:
+    msaa_destroy(dev);
     if (dev->depth_texture) SDL_ReleaseGPUTexture(dev->device, dev->depth_texture);
     SDL_ReleaseWindowFromGPUDevice(dev->device, window);
     SDL_DestroyGPUDevice(dev->device);
@@ -379,14 +399,9 @@ void ivp_gpu_wait_idle(ivp_gpu_device_t *dev)
 
 ivp_gpu_frame_status_t ivp_gpu_frame_begin(ivp_gpu_device_t *dev)
 {
-    /* Depth + MSAA resize */
     int pw, ph;
     SDL_GetWindowSizeInPixels(dev->window, &pw, &ph);
-    ensure_depth(dev, pw, ph);
-    ensure_msaa(dev, pw, ph);
-    if (!dev->depth_texture) return IVP_GPU_FRAME_SKIP;
-    dev->frame_w = pw;
-    dev->frame_h = ph;
+    if (pw <= 0 || ph <= 0) return IVP_GPU_FRAME_SKIP;
 
     /* Wait on the fence of the frame that last used this buffer slot, so
      * its transfer buffers are safe to reuse before we upload into them. */
@@ -401,19 +416,38 @@ ivp_gpu_frame_status_t ivp_gpu_frame_begin(ivp_gpu_device_t *dev)
     if (!dev->cmd) return IVP_GPU_FRAME_ERROR;
 
     dev->swapchain_tex = NULL;
-    Uint32 sw, sh;
+    Uint32 sw = 0, sh = 0;
     if (!SDL_WaitAndAcquireGPUSwapchainTexture(dev->cmd, dev->window,
                                                 &dev->swapchain_tex, &sw, &sh)) {
         SDL_CancelGPUCommandBuffer(dev->cmd);
         dev->cmd = NULL;
         return IVP_GPU_FRAME_SKIP;
     }
-    (void)sw; (void)sh;
-    if (!dev->swapchain_tex) {
+    if (!dev->swapchain_tex || sw == 0u || sh == 0u) {
         SDL_SubmitGPUCommandBuffer(dev->cmd);
         dev->cmd = NULL;
         return IVP_GPU_FRAME_SKIP;
     }
+
+    const int fw = (int)sw;
+    const int fh = (int)sh;
+    if (dev->sample_count > SDL_GPU_SAMPLECOUNT_1) {
+        ensure_msaa(dev, fw, fh);
+        if (!dev->msaa_enabled) {
+            SDL_SubmitGPUCommandBuffer(dev->cmd);
+            dev->cmd = NULL;
+            return IVP_GPU_FRAME_SKIP;
+        }
+    } else {
+        ensure_depth(dev, fw, fh);
+        if (!dev->depth_texture || dev->depth_w != fw || dev->depth_h != fh) {
+            SDL_SubmitGPUCommandBuffer(dev->cmd);
+            dev->cmd = NULL;
+            return IVP_GPU_FRAME_SKIP;
+        }
+    }
+    dev->frame_w = fw;
+    dev->frame_h = fh;
     return IVP_GPU_FRAME_READY;
 }
 
@@ -923,8 +957,9 @@ void ivp_gpu_draw_mesh_instanced(ivp_gpu_pass_t *pass, const ivp_gpu_mesh_t *mes
 
 bool ivp_gpu_capture_begin(ivp_gpu_device_t *dev)
 {
-    int pw, ph;
-    SDL_GetWindowSizeInPixels(dev->window, &pw, &ph);
+    const int pw = dev->frame_w;
+    const int ph = dev->frame_h;
+    if (pw <= 0 || ph <= 0) return false;
     if (dev->capture_tex && (dev->capture_w != pw || dev->capture_h != ph)) {
         SDL_ReleaseGPUTexture(dev->device, dev->capture_tex);
         dev->capture_tex = NULL;

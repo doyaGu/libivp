@@ -119,20 +119,6 @@ const unsigned char ivp_hud_font_data[][IVP_RENDER_HUD_FONT_H] = {
     /*126 '~' */ {0x00,0x00,0x08,0x15,0x02,0x00,0x00},
 };
 
-/* ── Push helper ───────────────────────────────────────────────────────── */
-
-static void push_hud_line(ivp_renderer_t *r,
-                          float x0, float y0, float x1, float y1,
-                          const float col[3])
-{
-    hud_vertex_t *v = (hud_vertex_t *)ivp_gpu_stream_push(&r->stream_2d, 2);
-    if (!v) return;
-    v[0].pos[0] = x0; v[0].pos[1] = y0;
-    memcpy(v[0].col, col, 3 * sizeof(float));
-    v[1].pos[0] = x1; v[1].pos[1] = y1;
-    memcpy(v[1].col, col, 3 * sizeof(float));
-}
-
 /* ── Filled rectangles ─────────────────────────────────────────────────── */
 
 typedef struct rect_vertex {

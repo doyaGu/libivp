@@ -51,7 +51,11 @@ void ivp_shadow_light_matrix(float out[16], const float light_dir[3],
 bool ivp_shadow_init(ivp_renderer_t *r)
 {
     r->shadow_map = ivp_gpu_shadow_map_create(r->gpu, SHADOW_MAP_SIZE);
-    if (!r->shadow_map) return false;
+    if (!r->shadow_map) {
+        /* Keep a tiny fallback depth texture bound on sampler slot 0 if possible */
+        r->shadow_map = ivp_gpu_shadow_map_create(r->gpu, 1);
+        return false;
+    }
     r->shadow_map_size = SHADOW_MAP_SIZE;
 
     ivp_gpu_pipeline_desc_t desc;
@@ -60,8 +64,8 @@ bool ivp_shadow_init(ivp_renderer_t *r)
 
     r->shadow_pipeline = ivp_gpu_pipeline_create(r->gpu, &desc);
     if (!r->shadow_pipeline) {
-        ivp_gpu_shadow_map_destroy(r->gpu, r->shadow_map);
-        r->shadow_map = NULL;
+        /* Retain r->shadow_map as a dummy sampler binding while disabling shadows */
+        r->shadows_enabled = false;
         return false;
     }
     r->shadows_enabled = true;

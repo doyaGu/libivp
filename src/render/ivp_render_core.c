@@ -182,14 +182,22 @@ ivp_result_t ivp_renderer_create(ivp_renderer_t **out,
         if (res != IVP_OK) goto fail_3d;
     }
 
+    /* Shadow map and depth pass; the renderer works without them */
+    if (!ivp_shadow_init(r))
+        fprintf(stderr, "shadows unavailable\n");
+
     /* Instanced solid pipeline (for the proto meshes and user meshes) */
     {
         ivp_gpu_pipeline_desc_t desc;
         ivp_render_solid_pipeline_desc(&desc, IVP_GPU_PROGRAM_SOLID);
-        desc.shadow_sampler = true;
+        desc.shadow_sampler = (r->shadow_map != NULL);
 
         r->inst_pipeline = ivp_gpu_pipeline_create(r->gpu, &desc);
-        if (!r->inst_pipeline) { res = IVP_ERR_RENDER_SHADER; goto fail_2d; }
+        if (!r->inst_pipeline) {
+            ivp_shadow_destroy(r);
+            res = IVP_ERR_RENDER_SHADER;
+            goto fail_2d;
+        }
 
         /* Same shaders, alpha blended, depth tested but not written */
         desc.blend       = true;
@@ -197,6 +205,7 @@ ivp_result_t ivp_renderer_create(ivp_renderer_t **out,
         r->inst_pipeline_blend = ivp_gpu_pipeline_create(r->gpu, &desc);
         if (!r->inst_pipeline_blend) {
             ivp_gpu_pipeline_destroy(r->gpu, r->inst_pipeline);
+            ivp_shadow_destroy(r);
             res = IVP_ERR_RENDER_SHADER;
             goto fail_2d;
         }
@@ -253,10 +262,6 @@ ivp_result_t ivp_renderer_create(ivp_renderer_t **out,
             }
         }
     }
-
-    /* Shadow map and depth pass; the renderer works without them */
-    if (!ivp_shadow_init(r))
-        fprintf(stderr, "shadows unavailable\n");
 
     /* Lighting defaults */
     {
@@ -413,18 +418,29 @@ void ivp_renderer_end_frame(ivp_renderer_t *r)
     ivp_gpu_pass_t *pass = ivp_gpu_main_pass_begin(r->gpu, r->clear_col);
     if (!pass) {
         ivp_gpu_frame_cancel(r->gpu);
+        if (capturing) r->capture_path[0] = '\0';
         return;
     }
 
     /* 2D projection shared by the rectangle layers and the HUD lines */
-    float ortho[16];
+    float ortho[16], gpu_ortho[16], gpu_vp[16];
     ivp_render_mat4_ortho(ortho, 0.0f, (float)r->width, (float)r->height, 0.0f, -1.0f, 1.0f);
+    memcpy(gpu_ortho, ortho, sizeof(gpu_ortho));
+    memcpy(gpu_vp, r->vp_mat, sizeof(gpu_vp));
+#if !defined(__EMSCRIPTEN__)
+    /* SDL3 GPU (Metal / Vulkan / D3D12) clips 0 <= z <= w, whereas the CPU
+     * projection / frustum / unproject math and OpenGL ES 3.0 use -w <= z <= w. */
+    for (int c = 0; c < 4; ++c) {
+        gpu_ortho[4 * c + 2] = 0.5f * (ortho[4 * c + 2] + ortho[4 * c + 3]);
+        gpu_vp[4 * c + 2]    = 0.5f * (r->vp_mat[4 * c + 2] + r->vp_mat[4 * c + 3]);
+    }
+#endif
 
     /* ── Backdrop first, the scene draws over it ───────────────────────── */
-    ivp_gpu_stream_draw(&r->stream_rect[IVP_RECT_BACKDROP], pass, ortho, 64);
+    ivp_gpu_stream_draw(&r->stream_rect[IVP_RECT_BACKDROP], pass, gpu_ortho, 64);
 
     /* ── 3D wireframe draw (uniform = VP matrix, 64 bytes) ────────────── */
-    ivp_gpu_stream_draw(&r->stream_3d, pass, r->vp_mat, 64);
+    ivp_gpu_stream_draw(&r->stream_3d, pass, gpu_vp, 64);
 
     /* ── Instanced solid draws (sphere + box proto meshes) ────────────── */
     if (r->protos.ready && r->inst_pipeline) {
@@ -435,7 +451,7 @@ void ivp_renderer_end_frame(ivp_renderer_t *r)
             float shadow[4];
         } inst_uniform;
         memset(&inst_uniform, 0, sizeof(inst_uniform));
-        memcpy(inst_uniform.vp, r->vp_mat, 64);
+        memcpy(inst_uniform.vp, gpu_vp, 64);
         memcpy(inst_uniform.light_dir, r->lighting.light_dir, 12);
         inst_uniform.light_dir[3] = r->lighting.ambient;
         memcpy(inst_uniform.light_vp, r->light_vp, 64);
@@ -457,12 +473,12 @@ void ivp_renderer_end_frame(ivp_renderer_t *r)
     }
 
     /* ── Overlay lines: after the solids, no depth test ──────────────── */
-    ivp_gpu_stream_draw(&r->stream_overlay, pass, r->vp_mat, 64);
+    ivp_gpu_stream_draw(&r->stream_overlay, pass, gpu_vp, 64);
 
     /* ── 2D HUD: panels, then text and widgets, then lines ──────────────── */
-    ivp_gpu_stream_draw(&r->stream_rect[IVP_RECT_PANEL], pass, ortho, 64);
-    ivp_gpu_stream_draw(&r->stream_rect[IVP_RECT_FRONT], pass, ortho, 64);
-    ivp_gpu_stream_draw(&r->stream_2d, pass, ortho, 64);
+    ivp_gpu_stream_draw(&r->stream_rect[IVP_RECT_PANEL], pass, gpu_ortho, 64);
+    ivp_gpu_stream_draw(&r->stream_rect[IVP_RECT_FRONT], pass, gpu_ortho, 64);
+    ivp_gpu_stream_draw(&r->stream_2d, pass, gpu_ortho, 64);
 
     ivp_gpu_pass_end(pass);
 
@@ -585,8 +601,12 @@ void ivp_render_stats_get(const ivp_renderer_t *r, ivp_render_stats_t *stats)
         ? (float)stats->draw_vertex_count / (float)stats->draw_vertex_capacity
         : 0.0f;
 
-    stats->hud_vertex_count    = r->stream_2d.vertex_count;
-    stats->hud_vertex_capacity = r->stream_2d.capacity;
+    stats->hud_vertex_count    = r->stream_2d.vertex_count +
+                                 r->stream_rect[IVP_RECT_PANEL].vertex_count +
+                                 r->stream_rect[IVP_RECT_FRONT].vertex_count;
+    stats->hud_vertex_capacity = r->stream_2d.capacity +
+                                 r->stream_rect[IVP_RECT_PANEL].capacity +
+                                 r->stream_rect[IVP_RECT_FRONT].capacity;
     stats->hud_utilization     = (stats->hud_vertex_capacity > 0)
         ? (float)stats->hud_vertex_count / (float)stats->hud_vertex_capacity
         : 0.0f;
