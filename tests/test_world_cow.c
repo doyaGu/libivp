@@ -2442,7 +2442,9 @@ IVP_TEST(psi_count_follows_steps_of_any_length)
         const double first = ivp_world_next_psi_time(w);
         const int calls = (int)(5.0 / k_dt[k] + 0.5);
         for (int i = 0; i < calls; ++i) IVP_ASSERT_EQ(ivp_world_step_dtime(w, (ivp_real_t)k_dt[k]), IVP_OK);
-        const double psis = (ivp_world_next_psi_time(w) - first) * 66.0;
+        /* The t=0 PSI fires without advancing next_psi_time from its initial 1/66;
+         * every subsequent PSI advances next_psi_time by 1/66. */
+        const double psis = 1.0 + (ivp_world_next_psi_time(w) - first) * 66.0;
         IVP_ASSERT_TRUE(psis > 320.0);
         IVP_ASSERT_NEAR((double)ivp_world_psi_count(w), psis, 0.01);
         ivp_world_destroy(w);
@@ -2526,6 +2528,48 @@ IVP_TEST(huge_bodies_stay_inside_the_broadphase_tables)
         ivp_world_destroy(w);
     }
     ivp_shape_release(ball);
+}
+
+IVP_TEST(world_api_rejects_nonfinite_steps_huge_shapes_and_terrain_mutations)
+{
+    ivp_result_t res = IVP_OK;
+    IVP_ASSERT_NULL(ivp_shape_create_ball((ivp_real_t)1.0e25, &res));
+    IVP_ASSERT_EQ(res, IVP_ERR_INVALID_ARG);
+    IVP_ASSERT_NULL(ivp_shape_create_capsule(IVP_REAL(1.0), (ivp_real_t)1.0e25, &res));
+    IVP_ASSERT_EQ(res, IVP_ERR_INVALID_ARG);
+
+    ivp_world_t *w = ivp_world_create(NULL, &res);
+    IVP_ASSERT_NOT_NULL(w);
+    IVP_ASSERT_EQ(ivp_world_step_dtime(w, (ivp_real_t)INFINITY), IVP_ERR_INVALID_ARG);
+    IVP_ASSERT_EQ(ivp_world_step_dtime(w, (ivp_real_t)NAN), IVP_ERR_INVALID_ARG);
+    IVP_ASSERT_EQ(ivp_world_psi_count(w), UINT64_C(0));
+
+#if IVP_ENABLE_TERRAIN
+    ivp_terrain_desc_t td;
+    ivp_terrain_desc_init(&td);
+    td.tiles_x = 2u;
+    td.tiles_y = 2u;
+    td.tiles_z = 2u;
+    td.tile_size[0] = 4.0f;
+    td.tile_size[1] = 4.0f;
+    td.tile_size[2] = 4.0f;
+    ivp_terrain_h_t th = ivp_world_create_terrain(w, &td, &res);
+    IVP_ASSERT_EQ(res, IVP_OK);
+    ivp_body_h_t tb = ivp_world_terrain_get_body(w, th);
+    IVP_ASSERT_TRUE(ivp_body_h_is_valid(tb));
+
+    /* Terrain-owned body must refuse unmovable toggling and phantom-liquid conversion */
+    IVP_ASSERT_EQ(ivp_world_body_set_unmovable(w, tb, false), IVP_ERR_INVALID_STATE);
+    ivp_liquid_desc_t ld;
+    ivp_liquid_desc_init(&ld, IVP_REAL(0.0), IVP_REAL(1.0));
+    ld.phantom_body = tb;
+    ivp_liquid_h_t lh = ivp_world_create_liquid(w, &ld, &res);
+    IVP_ASSERT_FALSE(ivp_liquid_h_is_valid(lh));
+    IVP_ASSERT_EQ(res, IVP_ERR_INVALID_STATE);
+    IVP_ASSERT_FALSE(ivp_world_body_is_phantom(w, tb));
+#endif
+
+    ivp_world_destroy(w);
 }
 
 /* ── Test 13: A step that runs out of arena reports it ──────────────────── */
@@ -2637,6 +2681,7 @@ int main(void)
     IVP_REGISTER(psi_count_follows_steps_of_any_length);
     IVP_REGISTER(unused_shapes_are_released);
     IVP_REGISTER(huge_bodies_stay_inside_the_broadphase_tables);
+    IVP_REGISTER(world_api_rejects_nonfinite_steps_huge_shapes_and_terrain_mutations);
 #ifndef IVP_ENABLE_ASSERTS
     IVP_REGISTER(step_reports_a_full_arena);
     IVP_REGISTER(body_creation_reports_a_full_arena);

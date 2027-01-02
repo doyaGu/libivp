@@ -2705,6 +2705,23 @@ IVP_TEST(pinned_object_no_gravity) {
     ivp_environment_destroy(env);
 }
 
+IVP_TEST(undo_synchronize_rot_z_without_prior_sync_is_safe) {
+    ivp_environment_t *env = ivp_environment_create(NULL);
+    IVP_ASSERT_NOT_NULL(env);
+    ivp_object_template_t tmpl;
+    ivp_object_template_init(&tmpl);
+    ivp_object_t *obj = ivp_environment_create_object(env, &tmpl, NULL);
+    IVP_ASSERT_NOT_NULL(obj);
+    IVP_ASSERT_NULL(obj->physical_core->old_sync_rot);
+
+    /* Calling undo without a prior synchronize_on_impact must be a safe no-op */
+    ivp_core_undo_synchronize_rot_z(NULL);
+    ivp_core_undo_synchronize_rot_z(obj->physical_core);
+    IVP_ASSERT_NULL(obj->physical_core->old_sync_rot);
+
+    ivp_environment_destroy(env);
+}
+
 /* ══════════════════════════════════════════════════════════════════════════�?
  * Registration
  * ══════════════════════════════════════════════════════════════════════════�?*/
@@ -2806,8 +2823,9 @@ int main(void) {
     /* Integration stability */
     IVP_REGISTER(quat_fast_normalize_integration);
 
-    /* Pinned */
+/* Pinned */
     IVP_REGISTER(pinned_object_no_gravity);
+    IVP_REGISTER(undo_synchronize_rot_z_without_prior_sync_is_safe);
 
     IVP_RUN_ALL();
 }

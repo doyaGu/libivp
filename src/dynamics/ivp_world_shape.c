@@ -79,9 +79,15 @@ static ivp_compact_surface_t *shape_build_regular_prism(const ivp_allocator_t *a
 
 /* ── Public shape constructors ──────────────────────────────────────────── */
 
+/* Physical shape dimension bounds: keeps float casts, R^2/R^3 inertia terms,
+ * and subnormal-free radii well-defined in both float and double builds. */
+#define SHAPE_DIM_MIN ((double)FLT_MIN)
+#define SHAPE_DIM_MAX 1.0e18
+
 ivp_shape_t *ivp_shape_create_ball(ivp_real_t radius, ivp_result_t *result)
 {
-    if (!ivp_is_finite_double((double)radius) || !(radius > IVP_REAL(0.0))) {
+    const double r = (double)radius;
+    if (!ivp_is_finite_double(r) || !(r >= SHAPE_DIM_MIN) || r > SHAPE_DIM_MAX) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
@@ -106,7 +112,7 @@ ivp_shape_t *ivp_shape_create_polygon_rounded(ivp_compact_surface_t *surface,
                                               ivp_result_t *result)
 {
     if (!surface || !ivp_is_finite_double((double)convex_radius) ||
-        convex_radius < IVP_REAL(0.0)) {
+        convex_radius < IVP_REAL(0.0) || (double)convex_radius > SHAPE_DIM_MAX) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
@@ -169,7 +175,8 @@ ivp_shape_t *ivp_shape_create_capsule(ivp_real_t radius,
 {
     const double R = (double)radius;
     const double H = (double)half_height;
-    if (!ivp_is_finite_double(R) || !ivp_is_finite_double(H) || !(R > 0.0) || H < 0.0) {
+    if (!ivp_is_finite_double(R) || !ivp_is_finite_double(H) ||
+        !(R >= SHAPE_DIM_MIN) || R > SHAPE_DIM_MAX || H < 0.0 || H > SHAPE_DIM_MAX) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
@@ -222,7 +229,8 @@ ivp_shape_t *ivp_shape_create_cylinder(ivp_real_t radius,
     const double H = (double)half_height;
     double rc = (double)convex_radius;
     if (!ivp_is_finite_double(R) || !ivp_is_finite_double(H) || !ivp_is_finite_double(rc) ||
-        !(R > 0.0) || !(H > 0.0) || rc < 0.0) {
+        !(R >= SHAPE_DIM_MIN) || R > SHAPE_DIM_MAX ||
+        !(H >= SHAPE_DIM_MIN) || H > SHAPE_DIM_MAX || rc < 0.0) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
@@ -268,11 +276,13 @@ ivp_shape_t *ivp_shape_create_trimesh(const ivp_real_t *vertices,
                                       ivp_result_t *result)
 {
     if (!vertices || !tri_indices || vertex_count < 3u ||
+        (size_t)vertex_count > SIZE_MAX / (3u * sizeof(ivp_real_t)) ||
         tri_count == 0u || tri_count > (uint32_t)IVP_LEDGE_SOUP_MAX_LEDGES) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
-    for (uint32_t i = 0u; i < vertex_count * 3u; ++i) {
+    const size_t n_coords = (size_t)vertex_count * 3u;
+    for (size_t i = 0u; i < n_coords; ++i) {
         if (!ivp_is_finite_double((double)vertices[i])) {
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;

@@ -195,14 +195,26 @@ IVP_TEST(anomaly_auto_correct_zeros_nan) {
     cfg.auto_correct = true;
     ivp_anomaly_manager_init(&mgr, &cfg);
 
-    /* Inject NaN into velocity */
-    obj->physical_core->speed.k[0] = NAN;
+    /* Inject NaN into velocity, cached transform pos, and PSI delta */
+    ivp_core_t *core = obj->physical_core;
+    core->speed.k[0] = NAN;
+    core->speed_change.k[0] = NAN;
+    core->rot_speed_change.k[1] = NAN;
+    core->pos_world_f_core_last_psi.k[1] = NAN;
+    core->m_world_f_core_last_psi.pos.k[1] = NAN;
+    core->delta_world_f_core_psis.k[1] = (ivp_real_t)NAN;
 
     int result = ivp_anomaly_check_object(&mgr, obj);
 
-    IVP_ASSERT(result & IVP_ANOMALY_NAN_VELOCITY);
-    IVP_ASSERT(!isnan(obj->physical_core->speed.k[0]));
-    IVP_ASSERT(mgr.anomalies_corrected > 0);
+    IVP_ASSERT_TRUE((result & IVP_ANOMALY_NAN_VELOCITY) != 0);
+    IVP_ASSERT_TRUE((result & IVP_ANOMALY_NAN_POSITION) != 0);
+    IVP_ASSERT_TRUE(!isnan(core->speed.k[0]));
+    IVP_ASSERT_TRUE(!isnan(core->speed_change.k[0]));
+    IVP_ASSERT_TRUE(!isnan(core->rot_speed_change.k[1]));
+    IVP_ASSERT_TRUE(!isnan(core->pos_world_f_core_last_psi.k[1]));
+    IVP_ASSERT_TRUE(!isnan(core->m_world_f_core_last_psi.pos.k[1]));
+    IVP_ASSERT_TRUE(!isnan(core->delta_world_f_core_psis.k[1]));
+    IVP_ASSERT_TRUE(mgr.anomalies_corrected > 0);
 
     ivp_environment_destroy(env);
 }

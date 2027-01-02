@@ -829,7 +829,7 @@ typedef struct ivp_world_snapshot_stats {
     size_t     shared_pages;       /* pages inherited atomically from parent without copy */
     size_t     unique_bytes;       /* freshly allocated page payload bytes */
     size_t     snapshot_own_bytes; /* host bytes owned uniquely by this snapshot */
-    size_t     retained_shapes;    /* immutable shapes pinned by this snapshot */
+    size_t     retained_shapes;    /* immutable shapes + soft meshes pinned by this snapshot */
 #if IVP_ENABLE_TERRAIN
     size_t     retained_tile_assets; /* immutable terrain tile assets pinned by this snapshot */
 #endif

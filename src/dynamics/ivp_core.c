@@ -747,6 +747,7 @@ void ivp_core_synchronize_with_rot_z(ivp_core_t *core)
 /* IVP_Core::undo_synchronize_rot_z */
 void ivp_core_undo_synchronize_rot_z(ivp_core_t *core)
 {
+    if (!core || !core->old_sync_rot) return;
     IVP_IF(1)
     {
         struct ivp_environment *env = ivp_core_env(core);

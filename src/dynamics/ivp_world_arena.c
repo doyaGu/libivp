@@ -118,6 +118,7 @@ static IVP_RELOC_THREAD_LOCAL void              *g_tls_world = NULL;
 
 static size_t arena_round_up(size_t value, size_t granule)
 {
+    if (granule == 0u || value > SIZE_MAX - (granule - 1u)) return 0u;
     return (value + granule - 1u) / granule * granule;
 }
 
@@ -192,7 +193,11 @@ static inline unsigned arena_ctz64(uint64_t x)
 /* ── ASan-safe raw arena byte copy ──────────────────────────────────────── */
 
 #ifdef IVP_WORLD_ASAN
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(no_sanitize_address)
+#else
 __attribute__((no_sanitize("address")))
+#endif
 static void arena_copy_out(unsigned char *dst, const unsigned char *src, size_t size)
 {
     const volatile unsigned char *from = src;
@@ -286,6 +291,7 @@ static bool arena_reserve(ivp_world_arena_t *arena, size_t capacity)
                                                 PAGE_NOACCESS);
     return arena->base != NULL;
 #elif defined(__EMSCRIPTEN__)
+    if (capacity > SIZE_MAX - IVP_COW_PAGE_SIZE) return false;
     const ivp_allocator_t *host = ivp_default_allocator();
     const size_t total = capacity + IVP_COW_PAGE_SIZE;
     void *raw = ivp_alloc(host, total);
@@ -317,10 +323,12 @@ static bool arena_commit(ivp_world_arena_t *arena, size_t end)
     (void)arena;
     return false;
 #else
-    size_t target = arena->committed + ARENA_COMMIT_STEP;
+    size_t target = arena->committed <= arena->capacity - ARENA_COMMIT_STEP
+                        ? arena->committed + ARENA_COMMIT_STEP
+                        : arena->capacity;
     if (target < end) target = end;
-    target = arena_round_up(target, arena->page_size);
-    if (target > arena->capacity) target = arena->capacity;
+    size_t rounded = arena_round_up(target, arena->page_size);
+    target = (rounded == 0u || rounded > arena->capacity) ? arena->capacity : rounded;
     size_t len = target - arena->committed;
     unsigned char *start = arena->base + arena->committed;
 #if defined(_WIN32)
@@ -525,7 +533,8 @@ ivp_world_arena_t *ivp_world_arena_create(size_t capacity, ivp_result_t *result)
     arena->capacity = arena_round_up(req, arena->page_size);
 
     size_t hdr_size = arena_header_bytes();
-    if (!arena_reserve(arena, arena->capacity) ||
+    if (arena->capacity == 0u ||
+        !arena_reserve(arena, arena->capacity) ||
         hdr_size > arena->capacity ||
         !arena_commit(arena, hdr_size)) {
         arena_release_backing(arena);

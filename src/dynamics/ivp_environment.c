@@ -9,6 +9,14 @@
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
+#if defined(IVP_HOME_BUILD) || defined(IVP_BENCHMARK_DIAGNOSTICS)
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <sched.h>
+#endif
+#endif
 
 #include <ivp/dynamics/ivp_environment.h>
 #include <ivp/dynamics/ivp_universe_manager.h>
@@ -2484,9 +2492,7 @@ static void env_simulate_psi(ivp_environment_t *env)
     }
     ivp_env_pcount(env, IVP_PE_PSI_UNIVERSE);
     pl->in_psi = true;
-#if IVP_EDIT_LOCALITY
     pl->psi_index++;
-#endif
     env->current_sim_unit_index = 0;
     pl->state = IVP_ES_PSI;
     env_restore_contact_order(env);
@@ -2583,14 +2589,24 @@ static void env_set_statistics_simulation_time(ivp_environment_t *env, ivp_time_
 
 #if defined(IVP_HOME_BUILD) || defined(IVP_BENCHMARK_DIAGNOSTICS)
 /* These opt-in legacy modes intentionally keep process-wide mutable
- * instrumentation state.  Serialize them instead of exposing a data race;
- * ordinary builds retain independent per-environment ownership. */
+ * instrumentation state.  Serialize direct environment/world simulation calls
+ * instead of exposing a data race or dropping steps, while non-blocking
+ * multi-world scheduler tries report IVP_ERR_INVALID_STATE. */
 static atomic_bool s_legacy_global_simulation_running = false;
+
+static void env_legacy_yield(void)
+{
+#if defined(_WIN32)
+    (void)SwitchToThread();
+#elif !defined(__EMSCRIPTEN__)
+    (void)sched_yield();
+#endif
+}
 #endif
 
 bool ivp_environment_try_begin_simulation(ivp_environment_t *env)
 {
-    if (!env) return false;
+    if (!env || !env->pl) return false;
     bool expected = false;
     if (!atomic_compare_exchange_strong_explicit(&env->pl->simulation_running,
                                                  &expected, true,
@@ -2611,6 +2627,31 @@ bool ivp_environment_try_begin_simulation(ivp_environment_t *env)
     return true;
 }
 
+static bool env_begin_simulation_blocking(ivp_environment_t *env)
+{
+    if (!env || !env->pl) return false;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong_explicit(&env->pl->simulation_running,
+                                                 &expected, true,
+                                                 memory_order_acquire,
+                                                 memory_order_relaxed)) {
+        return false;
+    }
+#if defined(IVP_HOME_BUILD) || defined(IVP_BENCHMARK_DIAGNOSTICS)
+    unsigned int spins = 0u;
+    for (;;) {
+        expected = false;
+        if (atomic_compare_exchange_weak_explicit(
+                &s_legacy_global_simulation_running, &expected, true,
+                memory_order_acquire, memory_order_relaxed)) {
+            break;
+        }
+        if ((++spins & 63u) == 0u) env_legacy_yield();
+    }
+#endif
+    return true;
+}
+
 void ivp_environment_end_simulation(ivp_environment_t *env)
 {
 #if defined(IVP_HOME_BUILD) || defined(IVP_BENCHMARK_DIAGNOSTICS)
@@ -2624,6 +2665,10 @@ void ivp_environment_end_simulation(ivp_environment_t *env)
 static void env_simulate_until_owned(ivp_environment_t *env,
                                      ivp_time_t until_time)
 {
+    if (!isfinite((double)until_time)) {
+        IVP_ASSERT(isfinite((double)until_time));
+        return;
+    }
     double delta_time = until_time - env->current_time;
     if (delta_time < -(double)P_FLOAT_RES) {
         IVP_ASSERT(delta_time >= -(double)P_FLOAT_RES);
@@ -2641,7 +2686,7 @@ static void env_simulate_until_owned(ivp_environment_t *env,
 void ivp_environment_simulate_until(ivp_environment_t *env, ivp_time_t until_time)
 {
     if (!env) return;
-    bool acquired = ivp_environment_try_begin_simulation(env);
+    bool acquired = env_begin_simulation_blocking(env);
     IVP_ASSERT_NONFATAL(acquired);
     if (!acquired) return;
     env_simulate_until_owned(env, until_time);
@@ -2652,6 +2697,10 @@ void ivp_environment_simulate_dtime_owned(ivp_environment_t *env,
                                           ivp_real_t elapsed_time)
 {
     double dtime = (double)elapsed_time;
+    if (!isfinite(dtime)) {
+        IVP_ASSERT(isfinite(dtime));
+        return;
+    }
     if (dtime < -(double)P_FLOAT_RES) {
         IVP_ASSERT(dtime >= -(double)P_FLOAT_RES);
         env_set_statistics_simulation_time(env, env->current_time);
@@ -2662,6 +2711,7 @@ void ivp_environment_simulate_dtime_owned(ivp_environment_t *env,
         return;
     }
     ivp_time_t new_time = env->current_time + dtime;
+    if (!isfinite((double)new_time)) return;
     env_set_statistics_simulation_time(env, new_time);
     ivp_time_manager_event_loop(&env->pl->time_manager, env, new_time);
 }
@@ -2669,7 +2719,7 @@ void ivp_environment_simulate_dtime_owned(ivp_environment_t *env,
 void ivp_environment_simulate_dtime(ivp_environment_t *env, ivp_real_t elapsed_time)
 {
     if (!env) return;
-    bool acquired = ivp_environment_try_begin_simulation(env);
+    bool acquired = env_begin_simulation_blocking(env);
     IVP_ASSERT_NONFATAL(acquired);
     if (!acquired) return;
     ivp_environment_simulate_dtime_owned(env, elapsed_time);
@@ -2718,7 +2768,7 @@ void ivp_environment_simulate_one_psi_owned(ivp_environment_t *env)
 void ivp_environment_simulate_one_psi(ivp_environment_t *env)
 {
     if (!env) return;
-    bool acquired = ivp_environment_try_begin_simulation(env);
+    bool acquired = env_begin_simulation_blocking(env);
     IVP_ASSERT_NONFATAL(acquired);
     if (!acquired) return;
     ivp_environment_simulate_one_psi_owned(env);
@@ -2727,8 +2777,8 @@ void ivp_environment_simulate_one_psi(ivp_environment_t *env)
 
 void ivp_environment_simulate_variable_time_step(ivp_environment_t *env, ivp_real_t delta_time)
 {
-    if (!env) return;
-    bool acquired = ivp_environment_try_begin_simulation(env);
+    if (!env || !isfinite((double)delta_time)) return;
+    bool acquired = env_begin_simulation_blocking(env);
     IVP_ASSERT_NONFATAL(acquired);
     if (!acquired) return;
     float dt = (float)delta_time;

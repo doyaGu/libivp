@@ -46,40 +46,62 @@ int ivp_anomaly_check_object(ivp_anomaly_manager_t *mgr,
     if (core->physical_unmoveable) return 0;
 
     int detected = 0;
+    const bool bad_pos =
+        is_nan_or_inf_vec(&core->pos_world_f_core_last_psi) ||
+        is_nan_or_inf_vec(&core->m_world_f_core_last_psi.pos) ||
+        is_nan_or_inf_vec(&core->delta_world_f_core_psis);
+    const bool bad_lin_vel =
+        is_nan_or_inf_vec(&core->speed) ||
+        is_nan_or_inf_vec(&core->speed_change);
+    const bool bad_ang_vel =
+        !isfinite((double)core->rot_speed.k[0]) ||
+        !isfinite((double)core->rot_speed.k[1]) ||
+        !isfinite((double)core->rot_speed.k[2]) ||
+        is_nan_or_inf_vec(&core->rot_speed_change);
 
     /* Check NaN position */
-    if (is_nan_or_inf_vec(&core->pos_world_f_core_last_psi)) {
+    if (bad_pos) {
         detected |= IVP_ANOMALY_NAN_POSITION;
         fire_callback(mgr, obj, IVP_ANOMALY_NAN_POSITION, "NaN/Inf position");
         if (mgr->config.auto_correct) {
             ivp_vec3r_set(&core->pos_world_f_core_last_psi,
                           IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+            ivp_vec3r_set(&core->m_world_f_core_last_psi.pos,
+                          IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+            ivp_vec3r_set(&core->delta_world_f_core_psis,
+                          IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
             ivp_vec3r_set(&core->speed,
                           IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+            ivp_vec3r_set(&core->speed_change,
+                          IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
             core->rot_speed.k[0] = core->rot_speed.k[1] = core->rot_speed.k[2] = 0.0f;
+            ivp_vec3r_set(&core->rot_speed_change,
+                          IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
             mgr->anomalies_corrected++;
         }
     }
 
     /* Check NaN velocity */
-    if (is_nan_or_inf_vec(&core->speed)) {
+    if (bad_lin_vel) {
         detected |= IVP_ANOMALY_NAN_VELOCITY;
         fire_callback(mgr, obj, IVP_ANOMALY_NAN_VELOCITY, "NaN/Inf linear velocity");
         if (mgr->config.auto_correct) {
             ivp_vec3r_set(&core->speed,
+                          IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
+            ivp_vec3r_set(&core->speed_change,
                           IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
             mgr->anomalies_corrected++;
         }
     }
 
     /* Check NaN angular velocity */
-    if (!isfinite(core->rot_speed.k[0]) ||
-        !isfinite(core->rot_speed.k[1]) ||
-        !isfinite(core->rot_speed.k[2])) {
+    if (bad_ang_vel) {
         detected |= IVP_ANOMALY_NAN_VELOCITY;
         fire_callback(mgr, obj, IVP_ANOMALY_NAN_VELOCITY, "NaN/Inf angular velocity");
         if (mgr->config.auto_correct) {
             core->rot_speed.k[0] = core->rot_speed.k[1] = core->rot_speed.k[2] = 0.0f;
+            ivp_vec3r_set(&core->rot_speed_change,
+                          IVP_REAL(0.0), IVP_REAL(0.0), IVP_REAL(0.0));
             mgr->anomalies_corrected++;
         }
     }

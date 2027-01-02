@@ -887,9 +887,13 @@ static void world_core_impulse_force_controller(const ivp_event_sim_t *event_sim
 static bool world_grow_bodies(world_state_t *ws, uint32_t new_cap)
 {
     const ivp_allocator_t *a = ivp_world_global_allocator();
+    if ((size_t)new_cap > SIZE_MAX / sizeof(world_body_slot_t) ||
+        (size_t)new_cap > SIZE_MAX / sizeof(uint64_t)) {
+        return false;
+    }
     world_body_slot_t *new_slots =
-        (world_body_slot_t *)ivp_alloc(a, new_cap * sizeof(*new_slots));
-    uint64_t *new_ids = (uint64_t *)ivp_alloc(a, new_cap * sizeof(*new_ids));
+        (world_body_slot_t *)ivp_alloc(a, (size_t)new_cap * sizeof(*new_slots));
+    uint64_t *new_ids = (uint64_t *)ivp_alloc(a, (size_t)new_cap * sizeof(*new_ids));
     if (!new_slots || !new_ids) {
         if (new_slots) ivp_free(a, new_slots, new_cap * sizeof(*new_slots));
         if (new_ids) ivp_free(a, new_ids, new_cap * sizeof(*new_ids));
@@ -916,9 +920,10 @@ static bool world_grow_bodies(world_state_t *ws, uint32_t new_cap)
 
 static bool world_grow_joints(world_state_t *ws, uint32_t new_cap)
 {
+    if ((size_t)new_cap > SIZE_MAX / sizeof(world_joint_slot_t)) return false;
     const ivp_allocator_t *a = ivp_world_global_allocator();
     world_joint_slot_t *new_slots =
-        (world_joint_slot_t *)ivp_alloc(a, new_cap * sizeof(*new_slots));
+        (world_joint_slot_t *)ivp_alloc(a, (size_t)new_cap * sizeof(*new_slots));
     if (!new_slots) return false;
     if (ws->joint_cap > 0u) {
         memcpy(new_slots, ws->joints, ws->joint_cap * sizeof(*new_slots));
@@ -936,9 +941,10 @@ static bool world_grow_joints(world_state_t *ws, uint32_t new_cap)
 
 static bool world_grow_liquids(world_state_t *ws, uint32_t new_cap)
 {
+    if ((size_t)new_cap > SIZE_MAX / sizeof(world_liquid_slot_t)) return false;
     const ivp_allocator_t *a = ivp_world_global_allocator();
     world_liquid_slot_t *new_slots =
-        (world_liquid_slot_t *)ivp_alloc(a, new_cap * sizeof(*new_slots));
+        (world_liquid_slot_t *)ivp_alloc(a, (size_t)new_cap * sizeof(*new_slots));
     if (!new_slots) return false;
     if (ws->liquid_cap > 0u) {
         memcpy(new_slots, ws->liquids, ws->liquid_cap * sizeof(*new_slots));
@@ -1037,6 +1043,12 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
     uint32_t init_bodies = cfg.initial_body_capacity ? cfg.initial_body_capacity : 64u;
     uint32_t init_joints = cfg.initial_joint_capacity ? cfg.initial_joint_capacity : 32u;
     uint32_t init_events = cfg.event_ring_capacity ? cfg.event_ring_capacity : WORLD_EVENT_RING_CAP;
+    if ((size_t)init_events > SIZE_MAX / sizeof(*ws->events)) {
+        ivp_world_arena_tls_leave(scope);
+        ivp_world_destroy(world);
+        ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
     ws->events = (ivp_world_event_t *)ivp_alloc(ra, (size_t)init_events * sizeof(*ws->events));
     ws->event_cap = init_events;
 
@@ -1057,8 +1069,8 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
     env_cfg.freeze_params = cfg.freeze_params;
     env_cfg.anomaly_config = cfg.anomaly_config;
     env_cfg.allocator = (ivp_allocator_t *)(uintptr_t)ra;
-    env_cfg.initial_object_capacity = (int)init_bodies;
-    env_cfg.initial_controller_capacity = (int)init_joints;
+    env_cfg.initial_object_capacity = init_bodies > (uint32_t)INT_MAX ? INT_MAX : (int)init_bodies;
+    env_cfg.initial_controller_capacity = init_joints > (uint32_t)INT_MAX ? INT_MAX : (int)init_joints;
     env_cfg.parallel_worker_count = 1;
     env_cfg.disable_performance_counter = true;
     if (cfg.collision_filter == IVP_WORLD_FILTER_NONE) {
@@ -1168,39 +1180,42 @@ static ivp_result_t world_step_result(const ivp_world_t *world, size_t failures_
 ivp_result_t ivp_world_step_psi(ivp_world_t *world)
 {
     if (!world) return IVP_ERR_INVALID_ARG;
+    if (world->stepping) return IVP_ERR_INVALID_STATE;
 #if IVP_ENABLE_TERRAIN
     if (world->tile_build) return IVP_ERR_INVALID_STATE;
 #endif
     const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
+    const uint64_t psi_before = ws->env && ws->env->pl ? ws->env->pl->psi_index : 0u;
     world->stepping = true;
     ivp_environment_simulate_one_psi(ws->env);
     world->stepping = false;
-    ws->psi_count++;
+    const uint64_t psi_after = ws->env && ws->env->pl ? ws->env->pl->psi_index : 0u;
+    ws->psi_count += (psi_after - psi_before);
     ivp_world_arena_tls_leave(scope);
     return world_step_result(world, failures_before);
 }
 
 ivp_result_t ivp_world_step_dtime(ivp_world_t *world, ivp_real_t elapsed_time)
 {
-    if (!world || !(elapsed_time >= IVP_REAL(0.0))) return IVP_ERR_INVALID_ARG;
+    if (!world || !ivp_is_finite_double((double)elapsed_time) ||
+        !(elapsed_time >= IVP_REAL(0.0))) {
+        return IVP_ERR_INVALID_ARG;
+    }
+    if (world->stepping) return IVP_ERR_INVALID_STATE;
 #if IVP_ENABLE_TERRAIN
     if (world->tile_build) return IVP_ERR_INVALID_STATE;
 #endif
     const size_t failures_before = ivp_world_arena_failures(world->arena);
     ivp_world_arena_scope_t scope = ivp_world_arena_tls_enter(world->arena, world);
     world_state_t *ws = world_state_of(world);
-    /* count the PSIs that ran: a PSI moves the time of the next one */
-    const ivp_time_t before = ivp_environment_get_next_psi_time(ws->env);
-    const ivp_real_t dpsi = ivp_environment_get_delta_psi_time(ws->env);
+    const uint64_t psi_before = ws->env && ws->env->pl ? ws->env->pl->psi_index : 0u;
     world->stepping = true;
     ivp_environment_simulate_dtime(ws->env, elapsed_time);
     world->stepping = false;
-    const ivp_time_t after = ivp_environment_get_next_psi_time(ws->env);
-    if (dpsi > IVP_REAL(0.0) && after > before) {
-        ws->psi_count += (uint64_t)floor((after - before) / (double)dpsi + 0.5);
-    }
+    const uint64_t psi_after = ws->env && ws->env->pl ? ws->env->pl->psi_index : 0u;
+    ws->psi_count += (psi_after - psi_before);
     ivp_world_arena_tls_leave(scope);
     return world_step_result(world, failures_before);
 }
@@ -1884,6 +1899,10 @@ ivp_result_t ivp_world_body_set_unmovable(ivp_world_t *world,
         ivp_world_arena_tls_leave(scope);
         return IVP_NOT_FOUND;
     }
+    if (bs->terrain_owned) {
+        ivp_world_arena_tls_leave(scope);
+        return IVP_ERR_INVALID_STATE;
+    }
     ivp_object_change_unmovable(bs->obj, unmovable);
     bs->unmovable = unmovable ? 1u : 0u;
     if (unmovable) {
@@ -2131,6 +2150,11 @@ ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
     }
 
     if (ws->joint_free_head == UINT32_MAX) {
+        if (ws->joint_cap > UINT32_MAX / 2u) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_CAPACITY_EXCEEDED);
+            return ivp_joint_invalid();
+        }
         uint32_t next_cap = ws->joint_cap ? ws->joint_cap * 2u : 32u;
         if (!world_grow_joints(ws, next_cap)) {
             ivp_world_arena_tls_leave(scope);
@@ -2139,6 +2163,7 @@ ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
         }
     }
 
+    const size_t failures_before = ivp_world_arena_failures(world->arena);
     const ivp_allocator_t *ra = ivp_world_global_allocator();
     world_joint_record_t *rec = (world_joint_record_t *)ivp_alloc(ra, sizeof(*rec));
     if (!rec) {
@@ -2352,12 +2377,18 @@ ivp_joint_h_t ivp_world_create_joint(ivp_world_t *world,
         break;
     }
 
-    if (!ivp_controller_handle_is_valid(rec->controller)) {
+    const bool had_alloc_failure =
+        ivp_world_arena_failures(world->arena) != failures_before;
+    if (!ivp_controller_handle_is_valid(rec->controller) || had_alloc_failure) {
+        if (ivp_controller_handle_is_valid(rec->controller)) {
+            ivp_environment_remove_controller(ws->env, rec->controller);
+        }
         ivp_free(ra, rec, sizeof(*rec));
         ws->joints[slot].next_free = ws->joint_free_head;
         ws->joint_free_head = slot;
         ivp_world_arena_tls_leave(scope);
-        ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        ivp_result_set(result, had_alloc_failure ? IVP_ERR_OUT_OF_MEMORY
+                                                 : IVP_ERR_INVALID_ARG);
         return ivp_joint_invalid();
     }
 
@@ -2486,6 +2517,11 @@ ivp_liquid_h_t ivp_world_create_liquid(ivp_world_t *world,
         if (!phantom_slot) {
             ivp_world_arena_tls_leave(scope);
             ivp_result_set(result, IVP_NOT_FOUND);
+            return ivp_liquid_invalid();
+        }
+        if (phantom_slot->terrain_owned) {
+            ivp_world_arena_tls_leave(scope);
+            ivp_result_set(result, IVP_ERR_INVALID_STATE);
             return ivp_liquid_invalid();
         }
     }

@@ -69,10 +69,8 @@ typedef struct ivp_env_pipeline {
 #if IVP_STABLE_INTERNAL_STATE
     int                      live_cluster_count;
 #endif
-#if IVP_EDIT_LOCALITY
-    /* PSIs started by this world; paces the per-unit movement checks */
+    /* PSIs started by this world; paces per-unit movement checks and exact step counts */
     uint64_t                 psi_index;
-#endif
     ivp_parallel_stats_t     parallel_stats;
 
     ivp_pvec_t               core_revive_list;       /* ivp_core_t* */

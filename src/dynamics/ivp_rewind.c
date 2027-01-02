@@ -17,6 +17,7 @@
 #include <ivp/base/ivp_assert.h>
 
 #include "dynamics/ivp_env_internal.h"
+#include "dynamics/ivp_env_pipeline.h"
 #if IVP_ENABLE_TERRAIN
 #include <ivp/dynamics/ivp_object.h>
 #include "geometry/ivp_surman_mutable_tiles_internal.h"
@@ -216,11 +217,20 @@ ivp_rewind_t *ivp_rewind_create(ivp_environment_t *env,
                                 const ivp_rewind_config_t *config,
                                 ivp_result_t *result)
 {
+    const ivp_allocator_t *reg_alloc = ivp_memory_region_allocator(region);
     if (!env || !region || !config || config->keyframe_interval < 1 ||
         config->keyframe_capacity < 1 ||
-        ivp_env_get_allocator(env) != ivp_memory_region_allocator(region) ||
-        config->storage == ivp_memory_region_allocator(region)) {
+        (size_t)config->keyframe_capacity > SIZE_MAX / sizeof(rewind_keyframe_t) ||
+        ivp_env_get_allocator(env) != reg_alloc ||
+        config->storage == reg_alloc ||
+        (config->storage && config->storage->alloc == reg_alloc->alloc &&
+         config->storage->ctx == reg_alloc->ctx)) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
+        return NULL;
+    }
+    if (env->pl && (env->pl->in_psi ||
+                    atomic_load_explicit(&env->pl->simulation_running, memory_order_acquire))) {
+        ivp_result_set(result, IVP_ERR_INVALID_STATE);
         return NULL;
     }
     const ivp_allocator_t *allocator =
@@ -230,6 +240,7 @@ ivp_rewind_t *ivp_rewind_create(ivp_environment_t *env,
         allocator, sizeof(*keyframes) * (size_t)config->keyframe_capacity);
     ivp_result_t captured = IVP_ERR_OUT_OF_MEMORY;
     if (rewind && keyframes) {
+        /* capturing keyframe 0 also rejects an allocator wrapper backed by region */
         captured = rewind_capture_keyframe(env, region, allocator, 0, &keyframes[0]);
     }
     if (captured != IVP_OK) {
@@ -299,11 +310,14 @@ ivp_environment_t *ivp_rewind_environment(const ivp_rewind_t *rewind)
 static bool rewind_simulate(ivp_rewind_t *rewind, const rewind_input_t *input)
 {
     size_t refused = ivp_memory_region_failures(rewind->region);
+    const uint64_t psi_before = rewind->env->pl ? rewind->env->pl->psi_index : 0u;
     if (rewind->config.apply) {
         rewind->config.apply(rewind->config.apply_ctx, rewind->env, rewind->psi,
                              input->size ? input->data : NULL, input->size);
     }
     ivp_environment_simulate_one_psi(rewind->env);
+    const uint64_t psi_after = rewind->env->pl ? rewind->env->pl->psi_index : 0u;
+    if (psi_after != psi_before + 1u) return false;
     rewind->psi++;
     return ivp_memory_region_failures(rewind->region) == refused;
 }
@@ -351,6 +365,11 @@ ivp_result_t ivp_rewind_step(ivp_rewind_t *rewind, const void *input,
                              size_t size)
 {
     if (!rewind || (size && !input)) return IVP_ERR_INVALID_ARG;
+    if (rewind->env && rewind->env->pl &&
+        (rewind->env->pl->in_psi ||
+         atomic_load_explicit(&rewind->env->pl->simulation_running, memory_order_acquire))) {
+        return IVP_ERR_INVALID_STATE;
+    }
     const ivp_allocator_t *allocator = &rewind->storage;
 
     /* everything that can fail comes before the recording changes; after a
