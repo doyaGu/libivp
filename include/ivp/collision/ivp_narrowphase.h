@@ -21,6 +21,7 @@
 #include <ivp/base/ivp_types.h>
 #include <ivp/math/ivp_vec3.h>
 #include <ivp/geometry/ivp_compact_ledge.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,21 +54,18 @@ typedef struct ivp_kk_result {
 
 /* Check if point lies outside triangle via sign-bit OR trick. */
 static inline bool ivp_qr_is_outside(const ivp_qr_result_t *qr) {
-    /* Union for float/double sign bit extraction */
-    union {
-        ivp_real_t f;
-        uint32_t   u32;  /* float mode */
 #ifdef IVP_REAL_DOUBLE
-        uint64_t   u64;  /* double mode */
-#endif
-    } a, b, c;
-    a.f = qr->checks[0];
-    b.f = qr->checks[1];
-    c.f = qr->checks[2];
-#ifdef IVP_REAL_DOUBLE
-    return (a.u64 | b.u64 | c.u64) >> 63;
+    uint64_t a, b, c;
+    memcpy(&a, &qr->checks[0], sizeof(a));
+    memcpy(&b, &qr->checks[1], sizeof(b));
+    memcpy(&c, &qr->checks[2], sizeof(c));
+    return ((a | b | c) >> 63) != 0u;
 #else
-    return (a.u32 | b.u32 | c.u32) >> 31;
+    uint32_t a, b, c;
+    memcpy(&a, &qr->checks[0], sizeof(a));
+    memcpy(&b, &qr->checks[1], sizeof(b));
+    memcpy(&c, &qr->checks[2], sizeof(c));
+    return ((a | b | c) >> 31) != 0u;
 #endif
 }
 

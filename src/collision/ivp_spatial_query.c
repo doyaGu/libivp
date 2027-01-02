@@ -971,7 +971,10 @@ static bool sq_gjk_shapecast_internal(const sq_convex_t *a,
                 continue;
             }
         }
-        /* No certified progress is left: report the contact rather than lose it. */
+        /* No certified progress is left: report a contact only when the shapes
+         * are actually within tolerance (otherwise SQ_CAST_MAX_ITER expired on
+         * a separated near-grazing miss). */
+        if (!core.touching && core.dist - margin > 1.0e-3) return false;
         break;
     }
 
@@ -1005,13 +1008,42 @@ static bool sq_finite_pose(const ivp_transform_r_t *pose)
            sq_finite_vec(&pose->rot.rows[1]) && sq_finite_vec(&pose->rot.rows[2]);
 }
 
+static bool sq_valid_query_shape(const ivp_query_shape_t *s)
+{
+    if (!s) return false;
+    switch (s->kind) {
+    case IVP_QUERY_SPHERE:
+        return ivp_is_finite_double((double)s->radius) && s->radius >= IVP_REAL(0.0);
+    case IVP_QUERY_CAPSULE:
+    case IVP_QUERY_CYLINDER:
+        return ivp_is_finite_double((double)s->radius) && s->radius >= IVP_REAL(0.0) &&
+               ivp_is_finite_double((double)s->half_height) && s->half_height >= IVP_REAL(0.0) &&
+               ivp_is_finite_double((double)s->convex_radius) && s->convex_radius >= IVP_REAL(0.0);
+    case IVP_QUERY_BOX:
+        return sq_finite_vec(&s->half_extents) &&
+               s->half_extents.k[0] >= IVP_REAL(0.0) &&
+               s->half_extents.k[1] >= IVP_REAL(0.0) &&
+               s->half_extents.k[2] >= IVP_REAL(0.0) &&
+               ivp_is_finite_double((double)s->convex_radius) && s->convex_radius >= IVP_REAL(0.0);
+    case IVP_QUERY_LEDGE:
+        return s->ledge != NULL &&
+               ivp_is_finite_double((double)s->convex_radius) && s->convex_radius >= IVP_REAL(0.0);
+    default:
+        return false;
+    }
+}
+
 bool ivp_convex_collide(const ivp_query_shape_t *shape_a,
                         const ivp_transform_r_t *pose_a,
                         const ivp_query_shape_t *shape_b,
                         const ivp_transform_r_t *pose_b,
                         ivp_convex_collide_result_t *out)
 {
-    if (!shape_a || !pose_a || !shape_b || !pose_b) return false;
+    if (!sq_valid_query_shape(shape_a) || !pose_a ||
+        !sq_valid_query_shape(shape_b) || !pose_b) {
+        if (out) memset(out, 0, sizeof(*out));
+        return false;
+    }
     if (!sq_finite_pose(pose_a) || !sq_finite_pose(pose_b)) {
         if (out) memset(out, 0, sizeof(*out));
         return false;
@@ -1040,7 +1072,10 @@ bool ivp_convex_shapecast(const ivp_query_shape_t *shape_a,
                           const ivp_transform_r_t *pose_b,
                           ivp_convex_shapecast_result_t *out)
 {
-    if (!shape_a || !pose_a || !delta_ws || !shape_b || !pose_b) return false;
+    if (!sq_valid_query_shape(shape_a) || !pose_a || !delta_ws ||
+        !sq_valid_query_shape(shape_b) || !pose_b) {
+        return false;
+    }
     if (!sq_finite_pose(pose_a) || !sq_finite_vec(delta_ws) || !sq_finite_pose(pose_b)) return false;
     sq_convex_t ca, cb;
     memset(&ca, 0, sizeof(ca));
@@ -1367,7 +1402,68 @@ static void sq_apply_weld_to_hit(const ivp_object_t *obj,
             }
         }
     }
-    if (best_ed2 >= 1.0e-4) return;
+    if (best_ed2 >= 1.0e-4) {
+        /* Interior of a face: clamp hidden internal wall normals (e.g. deep
+         * penetration into an abutting greedy-meshed voxel box). */
+        const float pt_os_f[3] = { (float)pt_os[0], (float)pt_os[1], (float)pt_os[2] };
+        int best_ti = -1;
+        double best_plane_err = 1.0e-2;
+        for (int t = 0; t < nt; ++t) {
+            const ivp_compact_poly_point_t *q0 = ivp_edge_get_start_point(&ft[t].edges[0], ledge);
+            const ivp_compact_poly_point_t *q1 = ivp_edge_get_start_point(&ft[t].edges[1], ledge);
+            const ivp_compact_poly_point_t *q2 = ivp_edge_get_start_point(&ft[t].edges[2], ledge);
+            const double e1[3] = { (double)q1->k[0] - (double)q0->k[0],
+                                   (double)q1->k[1] - (double)q0->k[1],
+                                   (double)q1->k[2] - (double)q0->k[2] };
+            const double e2[3] = { (double)q2->k[0] - (double)q0->k[0],
+                                   (double)q2->k[1] - (double)q0->k[1],
+                                   (double)q2->k[2] - (double)q0->k[2] };
+            double tn[3];
+            sq_cross3(e1, e2, tn);
+            if (!sq_norm3(tn)) continue;
+            /* target normal in io_normal_ws points from target to query or vice versa;
+             * match against outward face normal within either sign */
+            const double align = fabs(sq_dot3(tn, n_os_d));
+            if (align < 0.7) continue;
+            const double dist = fabs((pt_os[0] - (double)q0->k[0]) * tn[0] +
+                                     (pt_os[1] - (double)q0->k[1]) * tn[1] +
+                                     (pt_os[2] - (double)q0->k[2]) * tn[2]);
+            if (dist < best_plane_err) {
+                best_plane_err = dist;
+                best_ti = t;
+            }
+        }
+        if (best_ti >= 0) {
+            float face_clamped_os[3];
+            const float neg_n_os[3] = { -n_os[0], -n_os[1], -n_os[2] };
+            /* Spatial-query normals point outward from target (or query->target in collide);
+             * test the sign matching outward triangle normal. */
+            const ivp_compact_poly_point_t *q0 = ivp_edge_get_start_point(&ft[best_ti].edges[0], ledge);
+            const ivp_compact_poly_point_t *q1 = ivp_edge_get_start_point(&ft[best_ti].edges[1], ledge);
+            const ivp_compact_poly_point_t *q2 = ivp_edge_get_start_point(&ft[best_ti].edges[2], ledge);
+            const double e1[3] = { (double)q1->k[0] - (double)q0->k[0],
+                                   (double)q1->k[1] - (double)q0->k[1],
+                                   (double)q1->k[2] - (double)q0->k[2] };
+            const double e2[3] = { (double)q2->k[0] - (double)q0->k[0],
+                                   (double)q2->k[1] - (double)q0->k[1],
+                                   (double)q2->k[2] - (double)q0->k[2] };
+            double tn[3];
+            sq_cross3(e1, e2, tn);
+            const bool negated = sq_dot3(tn, n_os_d) < 0.0;
+            if (ivp_edge_weld_clamp_face_normal(weld, &ft[best_ti].edges[0], pt_os_f,
+                                                negated ? neg_n_os : n_os, face_clamped_os)) {
+                const double sgn = negated ? -1.0 : 1.0;
+                const double c_d[3] = {
+                    sgn * (double)face_clamped_os[0],
+                    sgn * (double)face_clamped_os[1],
+                    sgn * (double)face_clamped_os[2]
+                };
+                sq_xform_vec(obj_pose, c_d, io_normal_ws);
+                (void)sq_norm3(io_normal_ws);
+            }
+        }
+        return;
+    }
 
     /* At a vertex shared by multiple edges (e.g. a real 90-deg exterior step lip
      * crossing a welded sub-tile seam), pick the tied edge(s) most orthogonal to
@@ -2083,6 +2179,9 @@ static void sq_ray_test_ledge(sq_ray_ctx_t *ctx,
 
     const int nt = ivp_ledge_get_n_triangles(ledge);
     const ivp_compact_triangle_t *ft = ivp_ledge_get_first_triangle(ledge);
+    const ivp_edge_weld_t *weld = (obj && obj->surman && nt > 0)
+                                      ? ivp_surman_get_edge_weld_for_edge(obj->surman, &ft[0].edges[0])
+                                      : NULL;
     const bool is_flat = (nt == 2);
     const int tri_end = is_flat ? 1 : nt;
     for (int ti = 0; ti < tri_end; ++ti) {
@@ -2095,6 +2194,21 @@ static void sq_ray_test_ledge(sq_ray_ctx_t *ctx,
         double t = 0.0, n_os[3];
         const double best_now = ctx->has_hit ? (double)ctx->best.distance : ctx->max_d;
         if (sq_ray_vs_tri_os(ro_os, rd_os, v0, v1, v2, best_now, is_flat, &t, n_os)) {
+            if (weld && !is_flat) {
+                const float hit_os_f[3] = {
+                    (float)(ro_os[0] + t * rd_os[0]),
+                    (float)(ro_os[1] + t * rd_os[1]),
+                    (float)(ro_os[2] + t * rd_os[2])
+                };
+                const float n_os_f[3] = { (float)n_os[0], (float)n_os[1], (float)n_os[2] };
+                float clamped_os[3];
+                if (ivp_edge_weld_clamp_face_normal(weld, &ft[ti].edges[0], hit_os_f, n_os_f, clamped_os)) {
+                    const float dot_c = n_os_f[0] * clamped_os[0] +
+                                        n_os_f[1] * clamped_os[1] +
+                                        n_os_f[2] * clamped_os[2];
+                    if (dot_c < 0.999f) continue; /* occluded internal seam wall */
+                }
+            }
             double n_ws[3];
             sq_xform_vec(pose, n_os, n_ws);
             (void)sq_norm3(n_ws);
@@ -2273,7 +2387,10 @@ bool ivp_environment_raycast_at(const struct ivp_environment *env,
                                 const ivp_spatial_filter_t *in_filter,
                                 ivp_shapecast_hit_t *out_hit)
 {
-    if (!env || !start_ws || !dir_unit_ws || !(max_distance > IVP_REAL(0.0))) return false;
+    if (!env || !start_ws || !dir_unit_ws || !ivp_is_finite_double((double)at_time) ||
+        !sq_finite_vec(start_ws) || !(max_distance > IVP_REAL(0.0))) {
+        return false;
+    }
     ivp_spatial_filter_t filter;
     if (in_filter) filter = *in_filter;
     else ivp_spatial_filter_init(&filter);
@@ -2560,7 +2677,11 @@ static bool sq_sweep_begin(sq_sweep_ctx_t *ctx,
                            ivp_real_t max_distance,
                            const ivp_spatial_filter_t *filter)
 {
-    if (!shape || !start_pose_ws || !dir_unit_ws || !(max_distance >= IVP_REAL(0.0))) return false;
+    if (!sq_valid_query_shape(shape) || !start_pose_ws || !dir_unit_ws ||
+        !ivp_is_finite_double((double)at_time) || !sq_finite_pose(start_pose_ws) ||
+        !(max_distance >= IVP_REAL(0.0))) {
+        return false;
+    }
     double d_unit[3] = { (double)dir_unit_ws->k[0], (double)dir_unit_ws->k[1], (double)dir_unit_ws->k[2] };
     if (max_distance > IVP_REAL(0.0) && !sq_norm3(d_unit)) return false;
 
@@ -2812,7 +2933,10 @@ size_t ivp_environment_collide_shape_at(const struct ivp_environment *env,
                                         ivp_collide_shape_hit_t *out_hits,
                                         size_t max_hits)
 {
-    if (!env || !shape || !pose_ws) return 0u;
+    if (!env || !sq_valid_query_shape(shape) || !pose_ws ||
+        !ivp_is_finite_double((double)at_time) || !sq_finite_pose(pose_ws)) {
+        return 0u;
+    }
     ivp_spatial_filter_t filter;
     if (in_filter) filter = *in_filter;
     else ivp_spatial_filter_init(&filter);
