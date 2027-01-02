@@ -65,20 +65,26 @@ target_link_libraries(my_app PRIVATE ivp)
 | `IVP_REFERENCE_TARGET` | RETAIL | Reference build. Both use scalar solver rows. RETAIL uses Ballance hull merge order and binary32 contact damping. NATIVE uses native Qhull merge order and binary64 contact damping. |
 | `IVP_STABLE_INTERNAL_STATE` | OFF | Use history-independent internals; OFF preserves the reference's address- and history-sensitive behavior |
 | `IVP_EDIT_LOCALITY` | OFF | Adding or removing objects changes only the objects they interact with; requires `IVP_STABLE_INTERNAL_STATE=ON` and changes trajectories |
+| `IVP_COMPACT_WORLD_PAGES` | OFF | Encode sparse changes on immutable `ivp_world_t` snapshot pages |
+| `IVP_WORLD_LZ4` | OFF | Compress dense compact world pages with LZ4 (requires `IVP_COMPACT_WORLD_PAGES=ON`) |
 | `IVP_ENABLE_CHECKPOINTS` | OFF | Memory regions with in-place checkpoints, and rewinding to any recorded step |
 | `IVP_ENABLE_SOFTBODY` | ON | Soft bodies (`ivp_softbody.h`): tetrahedral volumes, cloth and Cosserat rods, coupled both ways with rigid bodies; also the soft-mesh part of `.ivpasset` |
 | `IVP_ENABLE_TERRAIN` | ON | Static terrain in a grid of voxel or heightfield tiles that can be replaced while the world runs (`ivp_surman_mutable_tiles.h`, `ivp_build_terrain_tile.h`) |
 | `IVP_ENABLE_CHARACTER` | ON | Capsule character controller (`ivp_character.h`): walking, steps, slopes, moving platforms, pushing bodies |
-| `IVP_REENTRANT_QHULL` | OFF | Like the reference: OFF uses the reference engine's bundled Qhull (process-global, hull builds serialized); ON fetches Qhull 2020.2 `libqhull_r`, whose hull builds can run concurrently |
+| `IVP_REENTRANT_QHULL` | OFF | Like the reference: OFF uses the reference engine's bundled Qhull (process-global, hull builds serialized); ON fetches Qhull 2020.2 (`8.0.2`) `libqhull_r`, whose hull builds can run concurrently |
 | `IVP_ENABLE_ASSERTS` | OFF | Assertions and the reference debug code in Release (always on in Debug) |
 | `IVP_CONTAINER_DEBUG` | OFF | Iterator, bounds and canary checks on containers |
 | `IVP_ENABLE_STATS` | OFF | Runtime statistics counters |
 | `IVP_BUILD_TESTS` | ON | Unit tests |
+| `IVP_BUILD_BENCHMARKS` | `IVP_BUILD_TESTS` | Standalone performance benchmarks (`ivp_benchmark`, `ivp_world_benchmark`) |
+| `IVP_BENCHMARK_DIAGNOSTICS` | OFF | Intrusive benchmark operation counts |
 | `IVP_ENABLE_SCENARIO_TESTS` | OFF | Scenario JSONL producer and invariant tests |
 | `IVP_ENABLE_PARITY_TESTS` | OFF | Compare scenario output with the reference JSONL |
 | `IVP_BUILD_EXAMPLES` | OFF | Graphical examples (enables the render module) |
 | `IVP_BUILD_RENDER` | OFF | Render module: SDL3 GPU natively, WebGL2 under Emscripten |
-| `IVP_ENABLE_ASAN` / `IVP_ENABLE_UBSAN` | OFF | Sanitizers |
+| `IVP_ENABLE_ASAN` / `IVP_ENABLE_UBSAN` / `IVP_ENABLE_TSAN` | OFF | Address, UndefinedBehavior and Thread sanitizers |
+| `IVP_HOME_BUILD` | OFF | Clustering visualizer engine hooks (reference `IVP_HOME_BUILD`) |
+| `IVP_MD_INTERPOLATION` | OFF | Buoyancy multidimensional interpolation (the reference compiles it out) |
 
 The soft-body, terrain and character options are independent of each other
 and are not part of the reference engine. A world that uses none of them
