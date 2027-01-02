@@ -244,6 +244,23 @@ IVP_TEST(hashmap_init_invalid_callbacks) {
     IVP_ASSERT_FALSE(ivp_ok(r));
 }
 
+IVP_TEST(hashmap_contains_null_value) {
+    ivp_hashmap_t map;
+    IVP_ASSERT_TRUE(ivp_ok(ivp_hashmap_init(&map, NULL, 8,
+                                            ivp_hash_u32, ivp_eq_memcmp,
+                                            sizeof(uint32_t))));
+    uint32_t k_present = 42u;
+    uint32_t k_absent = 99u;
+    IVP_ASSERT_TRUE(ivp_ok(ivp_hashmap_put(&map, &k_present, NULL)));
+    IVP_ASSERT_NULL(ivp_hashmap_get(&map, &k_present));
+    IVP_ASSERT_TRUE(ivp_hashmap_contains(&map, &k_present));
+    IVP_ASSERT_FALSE(ivp_hashmap_contains(&map, &k_absent));
+    IVP_ASSERT_NULL(ivp_hashmap_remove(&map, &k_present));
+    IVP_ASSERT_EQ(ivp_hashmap_count(&map), 0);
+    IVP_ASSERT_FALSE(ivp_hashmap_contains(&map, &k_present));
+    ivp_hashmap_destroy(&map);
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * MinHeap tests
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -431,6 +448,7 @@ int main(void) {
     IVP_REGISTER(hashmap_pair_key);
     IVP_REGISTER(hashmap_reserve);
     IVP_REGISTER(hashmap_init_invalid_callbacks);
+    IVP_REGISTER(hashmap_contains_null_value);
 
     /* MinHeap */
     IVP_REGISTER(minheap_push_pop);

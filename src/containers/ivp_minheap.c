@@ -59,7 +59,8 @@ static ivp_result_t ensure_capacity(ivp_minheap_t *heap, int min_cap) {
         if (new_cap > INT_MAX / 2) return IVP_ERR_CAPACITY_EXCEEDED;
         new_cap *= 2;
     }
-    if ((size_t)new_cap > ((size_t)-1) / sizeof(ivp_heap_entry_t)) {
+    if ((size_t)new_cap > ((size_t)-1) / sizeof(ivp_heap_entry_t) ||
+        new_cap > (INT_MAX - 2) / 2) {
         return IVP_ERR_CAPACITY_EXCEEDED;
     }
     size_t new_bytes = (size_t)new_cap * sizeof(ivp_heap_entry_t);
@@ -82,7 +83,8 @@ ivp_result_t ivp_minheap_init(ivp_minheap_t *heap, const ivp_allocator_t *alloc,
     if (!alloc) alloc = ivp_default_allocator();
 
     int cap = initial_capacity < 16 ? 16 : initial_capacity;
-    if ((size_t)cap > ((size_t)-1) / sizeof(ivp_heap_entry_t)) {
+    if ((size_t)cap > ((size_t)-1) / sizeof(ivp_heap_entry_t) ||
+        cap > (INT_MAX - 2) / 2) {
         return IVP_ERR_CAPACITY_EXCEEDED;
     }
     size_t bytes = (size_t)cap * sizeof(ivp_heap_entry_t);

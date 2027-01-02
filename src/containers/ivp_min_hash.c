@@ -28,6 +28,7 @@ ivp_result_t ivp_min_hash_init(ivp_min_hash_t *h, const ivp_allocator_t *alloc, 
         IVP_ASSERT(i != 32); /* must be power 2 */
     }
     if (size <= 0 || (size & (size - 1)) != 0) return IVP_ERR_INVALID_ARG; /* must be 2^x */
+    if ((size_t)size > SIZE_MAX / (2u * sizeof(void *))) return IVP_ERR_CAPACITY_EXCEEDED;
     h->alloc = alloc;
     h->size = (unsigned int)size;
     h->elems = (ivp_min_hash_elem_t **)ivp_alloc(alloc, sizeof(void *) * (size_t)size);

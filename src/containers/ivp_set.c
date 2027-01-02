@@ -2,6 +2,7 @@
 #include <ivp/containers/ivp_set.h>
 #include <ivp/utility/ivp_hash.h>
 #include <ivp/base/ivp_assert.h>
+#include <limits.h>
 #include <string.h>
 
 static bool ptr_compare(const void *e0, const void *e1) {
@@ -97,7 +98,9 @@ void ivp_set_active_remove(ivp_set_active_t *s, void *elem) {
 
 bool ivp_set_active_add_listener(ivp_set_active_t *s, const ivp_set_active_listener_t *l) {
     if (s->n_listeners >= s->cap_listeners) {
+        if (s->cap_listeners > INT_MAX / 2) return false;
         int nc = s->cap_listeners ? s->cap_listeners * 2 : 4;
+        if ((size_t)nc > SIZE_MAX / sizeof(const ivp_set_active_listener_t *)) return false;
         const ivp_set_active_listener_t **n = (const ivp_set_active_listener_t **)ivp_realloc(
             s->alloc, (void *)s->listeners, (size_t)s->cap_listeners * sizeof(*n),
             (size_t)nc * sizeof(*n));

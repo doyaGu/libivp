@@ -197,7 +197,19 @@ void *ivp_hashmap_remove(ivp_hashmap_t *map, const void *key) {
 }
 
 bool ivp_hashmap_contains(const ivp_hashmap_t *map, const void *key) {
-    return ivp_hashmap_get(map, key) != NULL;
+    if (!map || !map->entries || map->capacity <= 0) return false;
+    uint32_t h = fix_hash(map->hash_fn(key, map->key_size));
+    int pos = (int)(h & (uint32_t)map->mask);
+
+    for (int searched = 0; searched < map->capacity; searched++) {
+        if (map->entries[pos].hash == EMPTY_HASH) return false;
+        if (map->entries[pos].hash == h &&
+            map->eq_fn(map->entries[pos].key, key, map->key_size)) {
+            return true;
+        }
+        pos = (pos + 1) & map->mask;
+    }
+    return false;
 }
 
 void ivp_hashmap_clear(ivp_hashmap_t *map) {

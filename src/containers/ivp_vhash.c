@@ -5,6 +5,7 @@
  */
 #include <ivp/containers/ivp_vhash.h>
 #include <ivp/base/ivp_assert.h>
+#include <limits.h>
 #include <string.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -37,7 +38,10 @@ static void ivp_vhash_check(const ivp_vhash_t *h) {
     IVP_USE(last_index);
 }
 
+static void ivp_vhash_insert_raw(ivp_vhash_t *h, const void *elem, uint32_t hash_index);
+
 static void ivp_vhash_rehash(ivp_vhash_t *h, int new_size) {
+    if (new_size <= 0 || (size_t)new_size > SIZE_MAX / sizeof(ivp_vhash_elem_t)) return;
     ivp_vhash_elem_t *old = h->elems;
     int old_size = h->size_mm + 1;
     int old_nelems = h->nelems;
@@ -53,7 +57,7 @@ static void ivp_vhash_rehash(ivp_vhash_t *h, int new_size) {
 
     for (int i = 0; i < old_size; i++) {
         if (old[i].elem) {
-            ivp_vhash_add(h, old[i].elem, old[i].hash_index);
+            ivp_vhash_insert_raw(h, old[i].elem, old[i].hash_index);
         }
     }
     h->nelems = old_nelems;
@@ -78,7 +82,8 @@ void ivp_vhash_init(ivp_vhash_t *h, const ivp_allocator_t *alloc,
         }
         IVP_ASSERT(x == 1); /* size must be 2**x */
     }
-    if (!compare || capacity <= 0 || (capacity & (capacity - 1)) != 0) return;
+    if (!compare || capacity <= 0 || (capacity & (capacity - 1)) != 0 ||
+        (size_t)capacity > SIZE_MAX / sizeof(ivp_vhash_elem_t)) return;
 
     h->size_mm = capacity - 1;
     size_t bytes = (size_t)capacity * sizeof(ivp_vhash_elem_t);
@@ -99,18 +104,7 @@ void ivp_vhash_destroy(ivp_vhash_t *h) {
     h->nelems = 0;
 }
 
-void ivp_vhash_add(ivp_vhash_t *h, const void *elem, uint32_t hash_index) {
-    if (!h || !h->elems || h->size_mm < 0) return;
-    if (h->nelems + h->nelems > h->size_mm) {
-        ivp_vhash_rehash(h, (h->size_mm + 1) * 2);
-        /* If rehash failed (OOM), table may be full — drop insert to avoid infinite loop */
-        if (h->nelems + h->nelems > h->size_mm) return;
-    }
-    IVP_IF(1) {
-        /* check(); */
-        IVP_ASSERT(!ivp_vhash_find(h, elem, hash_index));
-    }
-
+static void ivp_vhash_insert_raw(ivp_vhash_t *h, const void *elem, uint32_t hash_index) {
     int capacity = h->size_mm + 1;
     int index = (int)(hash_index & (uint32_t)h->size_mm);
     int pos = index;
@@ -138,8 +132,26 @@ void ivp_vhash_add(ivp_vhash_t *h, const void *elem, uint32_t hash_index) {
     }
 }
 
+void ivp_vhash_add(ivp_vhash_t *h, const void *elem, uint32_t hash_index) {
+    if (!h || !h->elems || h->size_mm < 0) return;
+    hash_index |= IVP_VHASH_TOUCH_BIT;
+    if (h->nelems + h->nelems > h->size_mm) {
+        if (h->size_mm <= (INT_MAX / 2) - 1) {
+            ivp_vhash_rehash(h, (h->size_mm + 1) * 2);
+        }
+        /* If rehash failed (OOM), table may be full — drop insert to avoid infinite loop */
+        if (h->nelems + h->nelems > h->size_mm) return;
+    }
+    IVP_IF(1) {
+        /* check(); */
+        IVP_ASSERT(!ivp_vhash_find(h, elem, hash_index));
+    }
+    ivp_vhash_insert_raw(h, elem, hash_index);
+}
+
 void *ivp_vhash_find(const ivp_vhash_t *h, const void *elem, uint32_t hash_index) {
     if (!h || !h->elems || h->size_mm < 0 || !h->compare) return NULL;
+    hash_index |= IVP_VHASH_TOUCH_BIT;
     int pos = (int)(hash_index & (uint32_t)h->size_mm);
 
     for (int searched = 0; searched < h->size_mm + 1; searched++, pos = (pos + 1) & h->size_mm) {
@@ -166,6 +178,7 @@ void *ivp_vhash_find(const ivp_vhash_t *h, const void *elem, uint32_t hash_index
 
 void *ivp_vhash_remove(ivp_vhash_t *h, const void *elem, uint32_t hash_index) {
     if (!h || !h->elems || h->size_mm < 0 || !h->compare) return NULL;
+    hash_index |= IVP_VHASH_TOUCH_BIT;
     int pos = (int)(hash_index & (uint32_t)h->size_mm);
 
     /* Find the element */
@@ -225,6 +238,7 @@ void *ivp_vhash_remove(ivp_vhash_t *h, const void *elem, uint32_t hash_index) {
 
 void *ivp_vhash_touch(ivp_vhash_t *h, const void *elem, uint32_t hash_index) {
     if (!h || !h->elems || h->size_mm < 0 || !h->compare) return NULL;
+    hash_index |= IVP_VHASH_TOUCH_BIT;
     int pos = (int)(hash_index & (uint32_t)h->size_mm);
 
     for (int searched = 0; searched < h->size_mm + 1; searched++, pos = (pos + 1) & h->size_mm) {
@@ -287,7 +301,11 @@ static void ivp_vhash_store_check(const ivp_vhash_store_t *h) {
     IVP_USE(last_index);
 }
 
+static void ivp_vhash_store_insert_raw(ivp_vhash_store_t *h, void *key, void *value,
+                                       uint32_t hash_index);
+
 static void ivp_vhash_store_rehash(ivp_vhash_store_t *h, int new_size) {
+    if (new_size <= 0 || (size_t)new_size > SIZE_MAX / sizeof(ivp_vhash_store_elem_t)) return;
     ivp_vhash_store_elem_t *old = h->elems;
     int old_size = h->size;
     int old_nelems = h->nelems;
@@ -304,7 +322,7 @@ static void ivp_vhash_store_rehash(ivp_vhash_store_t *h, int new_size) {
 
     for (int i = 0; i < old_size; i++) {
         if (old[i].key_elem) {
-            ivp_vhash_store_add_hash(h, old[i].key_elem, old[i].elem, old[i].hash_index);
+            ivp_vhash_store_insert_raw(h, old[i].key_elem, old[i].elem, old[i].hash_index);
         }
     }
     h->nelems = old_nelems;
@@ -328,7 +346,8 @@ void ivp_vhash_store_init(ivp_vhash_store_t *h, const ivp_allocator_t *alloc,
         }
         IVP_ASSERT(x == 1); /* size must be 2**x */
     }
-    if (capacity <= 0 || (capacity & (capacity - 1)) != 0) return;
+    if (capacity <= 0 || (capacity & (capacity - 1)) != 0 ||
+        (size_t)capacity > SIZE_MAX / sizeof(ivp_vhash_store_elem_t)) return;
 
     h->size = capacity;
     h->size_mm = capacity - 1;
@@ -357,19 +376,8 @@ void ivp_vhash_store_add(ivp_vhash_store_t *h, void *key, void *value) {
     ivp_vhash_store_add_hash(h, key, value, hi);
 }
 
-void ivp_vhash_store_add_hash(ivp_vhash_store_t *h, void *key, void *value,
-                               uint32_t hash_index) {
-    if (!h || !h->elems || h->size_mm < 0) return;
-    if (h->nelems + h->nelems >= h->size) {
-        ivp_vhash_store_rehash(h, h->size * 2);
-        /* If rehash failed (OOM), table may be full — drop insert to avoid infinite loop */
-        if (h->nelems + h->nelems >= h->size) return;
-    }
-    IVP_IF(1) {
-        /* check(); */
-        IVP_ASSERT(!ivp_vhash_store_find(h, key));
-    }
-
+static void ivp_vhash_store_insert_raw(ivp_vhash_store_t *h, void *key, void *value,
+                                       uint32_t hash_index) {
     int index = (int)(hash_index & (uint32_t)h->size_mm);
     int pos = index;
     h->nelems++;
@@ -399,6 +407,24 @@ void ivp_vhash_store_add_hash(ivp_vhash_store_t *h, void *key, void *value,
     }
 }
 
+void ivp_vhash_store_add_hash(ivp_vhash_store_t *h, void *key, void *value,
+                               uint32_t hash_index) {
+    if (!h || !h->elems || h->size_mm < 0) return;
+    hash_index |= IVP_VHASH_TOUCH_BIT;
+    if (h->nelems + h->nelems >= h->size) {
+        if (h->size <= INT_MAX / 2) {
+            ivp_vhash_store_rehash(h, h->size * 2);
+        }
+        /* If rehash failed (OOM), table may be full — drop insert to avoid infinite loop */
+        if (h->nelems + h->nelems >= h->size) return;
+    }
+    IVP_IF(1) {
+        /* check(); */
+        IVP_ASSERT(!ivp_vhash_store_find_hash(h, key, hash_index));
+    }
+    ivp_vhash_store_insert_raw(h, key, value, hash_index);
+}
+
 void *ivp_vhash_store_find(ivp_vhash_store_t *h, void *key) {
     uint32_t hi = ivp_vhash_ptr_index(key);
     return ivp_vhash_store_find_hash(h, key, hi);
@@ -407,6 +433,7 @@ void *ivp_vhash_store_find(ivp_vhash_store_t *h, void *key) {
 void *ivp_vhash_store_find_hash(ivp_vhash_store_t *h, void *key,
                                  uint32_t hash_index) {
     if (!h || !h->elems || h->size_mm < 0) return NULL;
+    hash_index |= IVP_VHASH_TOUCH_BIT;
     int pos = (int)(hash_index & (uint32_t)h->size_mm);
 
     for (int searched = 0; searched < h->size; searched++, pos = (pos + 1) & h->size_mm) {
@@ -437,6 +464,7 @@ void *ivp_vhash_store_remove(ivp_vhash_store_t *h, void *key) {
 void *ivp_vhash_store_remove_hash(ivp_vhash_store_t *h, void *key,
                                    uint32_t hash_index) {
     if (!h || !h->elems || h->size_mm < 0) return NULL;
+    hash_index |= IVP_VHASH_TOUCH_BIT;
     int pos = (int)(hash_index & (uint32_t)h->size_mm);
 
     ivp_vhash_store_elem_t *e = NULL;
@@ -512,6 +540,7 @@ void ivp_vhash_store_change(ivp_vhash_store_t *h, void *key, void *new_value) {
 void *ivp_vhash_store_touch(ivp_vhash_store_t *h, void *key,
                                uint32_t hash_index) {
     if (!h || !h->elems || h->size_mm < 0) return NULL;
+    hash_index |= IVP_VHASH_TOUCH_BIT;
     int pos = (int)(hash_index & (uint32_t)h->size_mm);
 
     for (int searched = 0; searched < h->size; searched++, pos = (pos + 1) & h->size_mm) {

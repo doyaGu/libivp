@@ -674,6 +674,41 @@ IVP_TEST(vhash_touch_untouch) {
     ivp_vhash_destroy(&h);
 }
 
+IVP_TEST(vhash_raw_hash_without_touch_bit_survives_rehash) {
+    ivp_vhash_t h;
+    ivp_vhash_init(&h, ivp_default_allocator(), 4, ptr_compare);
+
+    int items[16];
+    for (int i = 0; i < 16; ++i) {
+        items[i] = i;
+        /* Pass hash explicitly WITHOUT IVP_VHASH_TOUCH_BIT across multiple rehashes */
+        uint32_t raw_hash = ivp_vhash_ptr_index(&items[i]) & ~IVP_VHASH_TOUCH_BIT;
+        ivp_vhash_add(&h, &items[i], raw_hash);
+        if (i == 3) {
+            /* Untouch early entries and ensure subsequent rehashes preserve untouched state */
+            ivp_vhash_untouch_all(&h);
+        }
+    }
+    IVP_ASSERT_EQ(ivp_vhash_count(&h), 16);
+    for (int i = 0; i < 4; ++i) {
+        bool seen = false;
+        for (int s = 0; s <= h.size_mm; ++s) {
+            if (h.elems[s].elem == &items[i]) {
+                IVP_ASSERT_EQ(h.elems[s].hash_index & IVP_VHASH_TOUCH_BIT, 0u);
+                seen = true;
+            }
+        }
+        IVP_ASSERT_TRUE(seen);
+    }
+    for (int i = 0; i < 16; ++i) {
+        uint32_t raw_hash = ivp_vhash_ptr_index(&items[i]) & ~IVP_VHASH_TOUCH_BIT;
+        IVP_ASSERT_TRUE(ivp_vhash_find(&h, &items[i], raw_hash) == &items[i]);
+        IVP_ASSERT_TRUE(ivp_vhash_remove(&h, &items[i], raw_hash) == &items[i]);
+    }
+    IVP_ASSERT_EQ(ivp_vhash_count(&h), 0);
+    ivp_vhash_destroy(&h);
+}
+
 IVP_TEST(vhash_store_add_find_remove) {
     ivp_vhash_store_t store;
     ivp_vhash_store_init(&store, ivp_default_allocator(), 16);
@@ -891,6 +926,7 @@ int main(void) {
     IVP_REGISTER(vhash_find_not_found);
     IVP_REGISTER(vhash_remove);
     IVP_REGISTER(vhash_touch_untouch);
+    IVP_REGISTER(vhash_raw_hash_without_touch_bit_survives_rehash);
     IVP_REGISTER(vhash_store_add_find_remove);
     IVP_REGISTER(vhash_store_null_value_collision_path);
 

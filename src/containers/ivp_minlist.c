@@ -295,6 +295,7 @@ void ivp_minlist_init(ivp_minlist_t *ml, const ivp_allocator_t *alloc, int start
     ml->nonfinite_count = 0;
     ml->tree_active = false;
     ml->min_value = IVP_MINLIST_MAX_VALUE;
+    if ((size_t)start_size > SIZE_MAX / sizeof(ivp_minlist_elem_t)) return;
     ml->elems = (ivp_minlist_elem_t *)ivp_alloc(
         alloc, (size_t)start_size * sizeof(ivp_minlist_elem_t));
     if (!ml->elems) return;
@@ -330,6 +331,11 @@ static bool ivp_minlist_grow(ivp_minlist_t *ml, ivp_minlist_elem_t **out_e,
     uint64_t grown_size = (uint64_t)ml->malloced_size * 2u + 1u;
     uint32_t new_size = grown_size > IVP_MINLIST_MAX_ALLOC
                             ? IVP_MINLIST_MAX_ALLOC : (uint32_t)grown_size;
+    if ((size_t)new_size > SIZE_MAX / sizeof(ivp_minlist_elem_t)) {
+        const size_t max_fit = SIZE_MAX / sizeof(ivp_minlist_elem_t);
+        if (max_fit <= ml->malloced_size) return false;
+        new_size = (uint32_t)max_fit;
+    }
     ivp_minlist_elem_t *new_elems = (ivp_minlist_elem_t *)ivp_alloc(
         ml->alloc, (size_t)new_size * sizeof(ivp_minlist_elem_t));
     if (!new_elems) return false;
