@@ -268,6 +268,11 @@ ivp_shape_t *ivp_shape_create_cylinder(ivp_real_t radius,
     return ivp_shape_create_from_raw_internal(&raw, result);
 }
 
+static bool shape_mul_fits(size_t count, size_t elem_size)
+{
+    return elem_size == 0u || count <= SIZE_MAX / elem_size;
+}
+
 ivp_shape_t *ivp_shape_create_trimesh(const ivp_real_t *vertices,
                                       uint32_t vertex_count,
                                       const uint32_t *tri_indices,
@@ -276,7 +281,7 @@ ivp_shape_t *ivp_shape_create_trimesh(const ivp_real_t *vertices,
                                       ivp_result_t *result)
 {
     if (!vertices || !tri_indices || vertex_count < 3u ||
-        (size_t)vertex_count > SIZE_MAX / (3u * sizeof(ivp_real_t)) ||
+        !shape_mul_fits((size_t)vertex_count, 3u * sizeof(ivp_real_t)) ||
         tri_count == 0u || tri_count > (uint32_t)IVP_LEDGE_SOUP_MAX_LEDGES) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;

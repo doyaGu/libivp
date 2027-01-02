@@ -511,6 +511,11 @@ static void world_awake_list_remove(world_state_t *ws, uint32_t slot)
 
 /* ── Event ring push ────────────────────────────────────────────────────── */
 
+static bool world_mul_fits(size_t count, size_t elem_size)
+{
+    return elem_size == 0u || count <= SIZE_MAX / elem_size;
+}
+
 static void world_push_event(world_state_t *ws, const ivp_world_event_t *ev_in)
 {
     if (!ws || !ws->record_events || !ws->events || ws->event_cap == 0u) return;
@@ -518,7 +523,8 @@ static void world_push_event(world_state_t *ws, const ivp_world_event_t *ev_in)
     ev.sequence = ++ws->next_event_seq;
     ev.time = ws->env ? ivp_environment_get_time(ws->env) : 0.0;
     if (ws->event_count == ws->event_cap) {
-        if (ws->grow_event_ring && ws->event_cap <= UINT32_MAX / 2u) {
+        if (ws->grow_event_ring && ws->event_cap <= UINT32_MAX / 2u &&
+            world_mul_fits((size_t)(ws->event_cap * 2u), sizeof(ivp_world_event_t))) {
             uint32_t new_cap = ws->event_cap * 2u;
             const ivp_allocator_t *ra = ivp_world_global_allocator();
             /* A failed growth falls back to dropping the oldest event, so it
@@ -887,8 +893,9 @@ static void world_core_impulse_force_controller(const ivp_event_sim_t *event_sim
 static bool world_grow_bodies(world_state_t *ws, uint32_t new_cap)
 {
     const ivp_allocator_t *a = ivp_world_global_allocator();
-    if ((size_t)new_cap > SIZE_MAX / sizeof(world_body_slot_t) ||
-        (size_t)new_cap > SIZE_MAX / sizeof(uint64_t)) {
+    if (new_cap <= ws->body_cap ||
+        !world_mul_fits((size_t)new_cap, sizeof(world_body_slot_t)) ||
+        !world_mul_fits((size_t)new_cap, sizeof(uint64_t))) {
         return false;
     }
     world_body_slot_t *new_slots =
@@ -920,7 +927,10 @@ static bool world_grow_bodies(world_state_t *ws, uint32_t new_cap)
 
 static bool world_grow_joints(world_state_t *ws, uint32_t new_cap)
 {
-    if ((size_t)new_cap > SIZE_MAX / sizeof(world_joint_slot_t)) return false;
+    if (new_cap <= ws->joint_cap ||
+        !world_mul_fits((size_t)new_cap, sizeof(world_joint_slot_t))) {
+        return false;
+    }
     const ivp_allocator_t *a = ivp_world_global_allocator();
     world_joint_slot_t *new_slots =
         (world_joint_slot_t *)ivp_alloc(a, (size_t)new_cap * sizeof(*new_slots));
@@ -941,7 +951,10 @@ static bool world_grow_joints(world_state_t *ws, uint32_t new_cap)
 
 static bool world_grow_liquids(world_state_t *ws, uint32_t new_cap)
 {
-    if ((size_t)new_cap > SIZE_MAX / sizeof(world_liquid_slot_t)) return false;
+    if (new_cap <= ws->liquid_cap ||
+        !world_mul_fits((size_t)new_cap, sizeof(world_liquid_slot_t))) {
+        return false;
+    }
     const ivp_allocator_t *a = ivp_world_global_allocator();
     world_liquid_slot_t *new_slots =
         (world_liquid_slot_t *)ivp_alloc(a, (size_t)new_cap * sizeof(*new_slots));
@@ -1043,7 +1056,7 @@ ivp_world_t *ivp_world_create(const ivp_world_config_t *cfg_in, ivp_result_t *re
     uint32_t init_bodies = cfg.initial_body_capacity ? cfg.initial_body_capacity : 64u;
     uint32_t init_joints = cfg.initial_joint_capacity ? cfg.initial_joint_capacity : 32u;
     uint32_t init_events = cfg.event_ring_capacity ? cfg.event_ring_capacity : WORLD_EVENT_RING_CAP;
-    if ((size_t)init_events > SIZE_MAX / sizeof(*ws->events)) {
+    if (!world_mul_fits((size_t)init_events, sizeof(*ws->events))) {
         ivp_world_arena_tls_leave(scope);
         ivp_world_destroy(world);
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
@@ -3536,6 +3549,11 @@ static void world_on_soft_event(ivp_environment_t *env, const ivp_soft_event_t *
 
 static bool world_grow_softs(world_state_t *ws, uint32_t new_cap)
 {
+    if (new_cap <= ws->soft_cap ||
+        !world_mul_fits((size_t)new_cap, sizeof(world_soft_slot_t)) ||
+        !world_mul_fits((size_t)new_cap, sizeof(uint64_t))) {
+        return false;
+    }
     const ivp_allocator_t *ra = ivp_world_global_allocator();
     world_soft_slot_t *next_slots = (world_soft_slot_t *)ivp_alloc(
         ra, (size_t)new_cap * sizeof(*next_slots));
@@ -3567,6 +3585,10 @@ static bool world_grow_softs(world_state_t *ws, uint32_t new_cap)
 
 static bool world_grow_soft_anchors(world_state_t *ws, uint32_t new_cap)
 {
+    if (new_cap <= ws->soft_anchor_cap ||
+        !world_mul_fits((size_t)new_cap, sizeof(world_soft_anchor_slot_t))) {
+        return false;
+    }
     const ivp_allocator_t *ra = ivp_world_global_allocator();
     world_soft_anchor_slot_t *next_slots = (world_soft_anchor_slot_t *)ivp_alloc(
         ra, (size_t)new_cap * sizeof(*next_slots));
@@ -3956,6 +3978,10 @@ static void world_scratch_release(void *ptr, size_t count, size_t elem_size, boo
 
 static bool world_grow_terrains(world_state_t *ws, uint32_t new_cap)
 {
+    if (new_cap <= ws->terrain_cap ||
+        !world_mul_fits((size_t)new_cap, sizeof(world_terrain_slot_t))) {
+        return false;
+    }
     const ivp_allocator_t *ra = ivp_world_global_allocator();
     world_terrain_slot_t *next = (world_terrain_slot_t *)ivp_alloc(
         ra, (size_t)new_cap * sizeof(*next));
@@ -4866,6 +4892,11 @@ size_t ivp_world_overlap_aabb_at(const ivp_world_t *world,
 
 static bool world_grow_chars(world_state_t *ws, uint32_t new_cap)
 {
+    if (new_cap <= ws->char_cap ||
+        !world_mul_fits((size_t)new_cap, sizeof(world_char_slot_t)) ||
+        !world_mul_fits((size_t)new_cap, sizeof(uint64_t))) {
+        return false;
+    }
     const ivp_allocator_t *ra = ivp_world_global_allocator();
     world_char_slot_t *next_slots = (world_char_slot_t *)ivp_alloc(
         ra, (size_t)new_cap * sizeof(*next_slots));
