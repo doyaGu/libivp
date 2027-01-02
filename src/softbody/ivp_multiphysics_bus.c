@@ -353,6 +353,10 @@ static double mp_shadow_try(mp_shadow_rigid_t *p,
                             const double dir_ws[3],
                             double imp)
 {
+    if (!(fabs(imp) > 1.0e-150)) {
+        p->set->touched_count = 0u;
+        return 0.0;
+    }
     const double imp_ws[3] = { imp * dir_ws[0], imp * dir_ws[1], imp * dir_ws[2] };
     const mp_scaled_twist_t response = mp_shadow_free_response(p, point_ws, imp_ws);
     mp_shadow_push(p, point_ws, imp_ws);
@@ -584,10 +588,12 @@ static void mp_resolve_weighted_contact(ivp_environment_t *env,
             pen_dyn = fmin(pen, fmax(0.0, MP_MAX_PART_SPEED / cf->inv_h - rel_n_avg));
             pen_fix = fmin(pen - pen_dyn, MP_MAX_SHIFT_SPEED / cf->inv_h);
             /* More would push a light body aside that the normal part does not hold. */
-            grip = pen_dyn / (pen_dyn + pen_fix);
+            const double pen_tot = pen_dyn + pen_fix;
+            grip = pen_tot > 1.0e-30 ? (pen_dyn / pen_tot) : 0.0;
         }
     }
     const double pen_eff = pen_dyn + pen_fix;
+    if (!(pen_eff > 1.0e-30)) return;
     /* The most that this contact can take: with a rigid core that stays put,
      * or with a pinned node and a core that is free. */
     double dl_n = 0.0;

@@ -128,6 +128,27 @@ void ivp_soft_system_clear_idle_arenas(ivp_environment_t *env)
     }
 }
 
+static void soft_push_no_reloc_span(const void *ptr,
+                                    size_t bytes,
+                                    uintptr_t arena_base,
+                                    size_t arena_used,
+                                    ivp_no_reloc_span_t *out_spans,
+                                    size_t max_spans,
+                                    size_t *inout_count)
+{
+    if (!ptr || bytes == 0u) return;
+    const uintptr_t ptr_u = (uintptr_t)ptr;
+    if (ptr_u < arena_base || ptr_u - arena_base >= arena_used) return;
+    const size_t start = (size_t)(ptr_u - arena_base);
+    const size_t end = bytes <= arena_used - start ? start + bytes : arena_used;
+    const size_t idx = *inout_count;
+    if (out_spans && idx < max_spans) {
+        out_spans[idx].start = start;
+        out_spans[idx].end = end;
+    }
+    *inout_count = idx + 1u;
+}
+
 size_t ivp_soft_system_collect_no_reloc_spans(const ivp_environment_t *env,
                                               uintptr_t arena_base,
                                               size_t arena_used,
@@ -139,16 +160,11 @@ size_t ivp_soft_system_collect_no_reloc_spans(const ivp_environment_t *env,
     size_t count = 0u;
     for (uint32_t i = 0u; i < sys->body_cap; ++i) {
         const ivp_softbody_inst_t *sb = &sys->bodies[i];
-        if (!sb->alive || !sb->slab_raw || sb->slab_bytes == 0u) continue;
-        const uintptr_t ptr_u = (uintptr_t)sb->slab_raw;
-        if (ptr_u < arena_base || ptr_u - arena_base >= arena_used) continue;
-        const size_t start = (size_t)(ptr_u - arena_base);
-        const size_t end = start + sb->slab_bytes;
-        if (out_spans && count < max_spans) {
-            out_spans[count].start = start;
-            out_spans[count].end = end <= arena_used ? end : arena_used;
-        }
-        count++;
+        if (!sb->alive) continue;
+        soft_push_no_reloc_span(sb->slab_raw, sb->slab_bytes,
+                                arena_base, arena_used, out_spans, max_spans, &count);
+        soft_push_no_reloc_span(&sb->sleep_support_key, sizeof(sb->sleep_support_key),
+                                arena_base, arena_used, out_spans, max_spans, &count);
     }
     return count;
 }

@@ -2204,10 +2204,21 @@ static uint32_t soft_pick_split_node(const ivp_soft_system_t *sys, const ivp_sof
     const uint32_t node[2] = { va, vb };
     for (int i = 0; i < 2; ++i) {
         bool held = sb->nodes.pinned_mask[node[i]] != 0u || sb->nodes.inv_mass[node[i]] <= 0.0f;
-        for (uint32_t k = 0u; k < sys->anchor_cap && !held; ++k) {
-            const ivp_soft_anchor_t *anc = &sys->anchors[k];
-            held = anc->alive && !anc->broken_pending && anc->soft_slot == sb->slot &&
-                   anc->soft_gen == sb->generation && anc->node_index == node[i];
+        /* Only inspect this softbody's island-owned active_anchors slice so
+         * parallel islands tearing concurrently never read foreign anchor flags. */
+        if (sb->active_anchors) {
+            for (uint32_t a = 0u; a < sb->active_anchor_count && !held; ++a) {
+                const ivp_soft_anchor_t *anc = &sys->anchors[sb->active_anchors[a]];
+                held = anc->alive && !anc->broken_pending && anc->node_index == node[i];
+            }
+        } else {
+            for (uint32_t k = 0u; k < sys->anchor_cap && !held; ++k) {
+                const ivp_soft_anchor_t *anc = &sys->anchors[k];
+                if (!anc->alive || anc->soft_slot != sb->slot || anc->soft_gen != sb->generation) {
+                    continue;
+                }
+                held = !anc->broken_pending && anc->node_index == node[i];
+            }
         }
         if (!held) return node[i];
     }

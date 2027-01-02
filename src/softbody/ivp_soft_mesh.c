@@ -1411,23 +1411,32 @@ static bool soft_read_color_table_le(ivp_le_reader_t *r,
 }
 
 /* The elements of a color are solved at the same time: they must not share a
- * vertex.  verts: verts_per_elem indices < domain, stride words apart. */
+ * vertex.  elem_base: `verts_per_elem` leading uint32_t indices < domain per
+ * element, `stride_bytes` apart (read via memcpy to avoid cross-member struct
+ * pointer aliasing). */
 static bool soft_colors_independent(const ivp_allocator_t *alloc,
                                     const ivp_soft_color_table_t *tbl,
-                                    const uint32_t *verts, uint32_t verts_per_elem,
-                                    size_t stride, uint32_t domain)
+                                    const void *elem_base, uint32_t verts_per_elem,
+                                    size_t stride_bytes, uint32_t domain)
 {
     uint32_t *last_color = (uint32_t *)ivp_alloc(alloc, (size_t)domain * sizeof(uint32_t));
     if (!last_color) return false;
     memset(last_color, 0, (size_t)domain * sizeof(uint32_t));
+    const unsigned char *bytes = (const unsigned char *)elem_base;
     bool ok = true;
     for (uint32_t c = 0u; ok && c < tbl->color_count; ++c) {
         for (uint32_t i = tbl->offsets[c]; ok && i < tbl->offsets[c + 1u]; ++i) {
-            const uint32_t *v = verts + (size_t)tbl->order[i] * stride;
+            const unsigned char *row = bytes + (size_t)tbl->order[i] * stride_bytes;
             for (uint32_t k = 0u; k < verts_per_elem; ++k) {
-                if (last_color[v[k]] == c + 1u) ok = false;
+                uint32_t vk = 0u;
+                memcpy(&vk, row + (size_t)k * sizeof(uint32_t), sizeof(vk));
+                if (last_color[vk] == c + 1u) ok = false;
             }
-            for (uint32_t k = 0u; k < verts_per_elem; ++k) last_color[v[k]] = c + 1u;
+            for (uint32_t k = 0u; k < verts_per_elem; ++k) {
+                uint32_t vk = 0u;
+                memcpy(&vk, row + (size_t)k * sizeof(uint32_t), sizeof(vk));
+                last_color[vk] = c + 1u;
+            }
         }
     }
     ivp_free(alloc, last_color, (size_t)domain * sizeof(uint32_t));
@@ -1895,7 +1904,11 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         const uint8_t pin = ivp_le_read_u8(r);
         const float um = ivp_le_read_f32(r);
         if (r->failed || !ivp_is_finite_double(x) || !ivp_is_finite_double(y) ||
-            !ivp_is_finite_double(z) || !soft_rest_size_ok(um)) {
+            !ivp_is_finite_double(z) ||
+            !(fabs(x) <= SOFT_REST_MAX_COORD) ||
+            !(fabs(y) <= SOFT_REST_MAX_COORD) ||
+            !(fabs(z) <= SOFT_REST_MAX_COORD) ||
+            !soft_rest_size_ok(um)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -1940,7 +1953,8 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
             m->tet_neighbors[i] = nb;
         }
         if (r->failed || !soft_read_color_table_le(r, alloc, tc, true, &m->tet_colors, &total_bytes) ||
-            !soft_colors_independent(alloc, &m->tet_colors, m->tet_indices, 4u, 4u, nc)) {
+            !soft_colors_independent(alloc, &m->tet_colors, m->tet_indices, 4u,
+                                     4u * sizeof(uint32_t), nc)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -2011,7 +2025,7 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         if (r->failed || !soft_read_color_table_le(r, alloc, trc, need_tri_colors,
                                                    &m->tri_colors, &total_bytes) ||
             (need_tri_colors && !soft_colors_independent(alloc, &m->tri_colors, m->tri_indices,
-                                                         3u, 3u, nc))) {
+                                                         3u, 3u * sizeof(uint32_t), nc))) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -2047,8 +2061,8 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         }
         if (r->failed || !soft_read_color_table_le(r, alloc, bc, true,
                                                    &m->bend_colors, &total_bytes) ||
-            !soft_colors_independent(alloc, &m->bend_colors, (const uint32_t *)m->bends, 4u,
-                                     sizeof(ivp_soft_bend_pair_t) / sizeof(uint32_t), nc)) {
+            !soft_colors_independent(alloc, &m->bend_colors, m->bends, 4u,
+                                     sizeof(ivp_soft_bend_pair_t), nc)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -2085,7 +2099,8 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         }
         if (r->failed || !soft_read_color_table_le(r, alloc, ec, true,
                                                    &m->edge_colors, &total_bytes) ||
-            !soft_colors_independent(alloc, &m->edge_colors, m->edge_indices, 2u, 2u, nc)) {
+            !soft_colors_independent(alloc, &m->edge_colors, m->edge_indices, 2u,
+                                     2u * sizeof(uint32_t), nc)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
@@ -2119,8 +2134,8 @@ ivp_soft_mesh_t *ivp_soft_mesh_read_le(ivp_le_reader_t *r, ivp_result_t *result)
         }
         if (r->failed || !soft_read_color_table_le(r, alloc, rbc, true,
                                                    &m->rod_bend_colors, &total_bytes) ||
-            !soft_colors_independent(alloc, &m->rod_bend_colors, (const uint32_t *)m->rod_bends, 2u,
-                                     sizeof(ivp_soft_rod_bend_t) / sizeof(uint32_t), ec)) {
+            !soft_colors_independent(alloc, &m->rod_bend_colors, m->rod_bends, 2u,
+                                     sizeof(ivp_soft_rod_bend_t), ec)) {
             soft_mesh_destroy_now(m);
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;

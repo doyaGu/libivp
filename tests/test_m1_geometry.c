@@ -1824,12 +1824,23 @@ IVP_TEST(ivpasset_serialization_parity_and_corruption)
     IVP_ASSERT_TRUE(ivp_asset_deserialize_shape(corrupt, tm_blob_sz, &res) == NULL);
     IVP_ASSERT_EQ(res, IVP_ERR_INVALID_ARG);
 
-    /* 6c. Edge weld 32-bit wraparound offset (UINT32_MAX - 1) */
+    /* 6c. Edge weld 32-bit wraparound offset (UINT32_MAX - 1) and zero normal */
     memcpy(corrupt, tm_blob, tm_blob_sz);
     store_le_u32(corrupt + weld_off + 12u, 0xFFFFFFFEu);
     forge_asset_crc(corrupt, tm_blob_sz);
     IVP_ASSERT_TRUE(ivp_asset_deserialize_shape(corrupt, tm_blob_sz, &res) == NULL);
     IVP_ASSERT_EQ(res, IVP_ERR_INVALID_ARG);
+
+    if (load_le_u32(tm_blob + weld_off + 8u) > 0u) {
+        /* First welded edge record starts at weld_off + 16; n_a[0..2] is at +8..+19 */
+        memcpy(corrupt, tm_blob, tm_blob_sz);
+        store_le_u32(corrupt + weld_off + 16u + 8u, 0u);
+        store_le_u32(corrupt + weld_off + 16u + 12u, 0u);
+        store_le_u32(corrupt + weld_off + 16u + 16u, 0u);
+        forge_asset_crc(corrupt, tm_blob_sz);
+        IVP_ASSERT_TRUE(ivp_asset_deserialize_shape(corrupt, tm_blob_sz, &res) == NULL);
+        IVP_ASSERT_EQ(res, IVP_ERR_INVALID_ARG);
+    }
 
 #if IVP_ENABLE_SOFTBODY
     /* Cross-kind rejection: feed shape blob into soft-mesh deserializer */
@@ -1886,6 +1897,19 @@ IVP_TEST(ivpasset_serialization_parity_and_corruption)
     forge_asset_crc(sc, csz);
     IVP_ASSERT_TRUE(ivp_asset_deserialize_soft_mesh(sc, csz, &res) == NULL);
     IVP_ASSERT_EQ(res, IVP_ERR_INVALID_ARG);
+
+    /* Huge double rest_pos_x[0] = 1.0e100 (> FLT_MAX; must not UB-cast in float builds) */
+    memcpy(sc, cbuf, csz);
+    {
+        const double huge_coord = 1.0e100;
+        uint64_t hbits = 0u;
+        memcpy(&hbits, &huge_coord, sizeof(hbits));
+        store_le_u32(sc + IVP_ASSET_HEADER_SIZE + 44u, (uint32_t)hbits);
+        store_le_u32(sc + IVP_ASSET_HEADER_SIZE + 48u, (uint32_t)(hbits >> 32));
+        forge_asset_crc(sc, csz);
+        IVP_ASSERT_TRUE(ivp_asset_deserialize_soft_mesh(sc, csz, &res) == NULL);
+        IVP_ASSERT_EQ(res, IVP_ERR_INVALID_ARG);
+    }
 
     free(sc);
     free(cbuf);
@@ -2058,6 +2082,11 @@ IVP_TEST(ivpasset_rejects_inconsistent_structure)
     IVP_ASSERT_TRUE(asset_is_rejected(bad, chain_size));
 
     /* Triangle headers: opposite triangle and own index out of place */
+    /* Also test DAG/aliased ledgetree right son pointing to the left son (+28) */
+    memcpy(bad, blob, size);
+    store_le_u32(bad + surf + root, 28u);
+    IVP_ASSERT_TRUE(asset_is_rejected(bad, size));
+
     uint32_t leaf = root;
     while (load_le_u32(blob + surf + leaf) != 0u) leaf += 28u; /* left sons */
     const uint32_t ledge = leaf + load_le_u32(blob + surf + leaf + 4u); /* signed offset */
