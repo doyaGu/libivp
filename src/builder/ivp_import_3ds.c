@@ -127,8 +127,24 @@ static mesh_accum_t *state_new_mesh(parse_state_t *st, const char *name)
 
 /* ── Chunk parser ──────────────────────────────────────────────────────── */
 
+static bool reader_subchunk_end(reader_ctx_t *r, uint32_t size, int chunk_end, int *out_sub_end)
+{
+    if (size < 6u || r->pos < 0 || chunk_end < r->pos) {
+        r->error = true;
+        return false;
+    }
+    const uint32_t payload = size - 6u;
+    if (payload > (uint32_t)(chunk_end - r->pos)) {
+        r->error = true;
+        return false;
+    }
+    *out_sub_end = r->pos + (int)payload;
+    return true;
+}
+
 static void parse_vertlist(reader_ctx_t *r, mesh_accum_t *mesh, const ivp_allocator_t *alloc)
 {
+    if (mesh->verts) { r->error = true; return; }
     uint16_t n_verts = reader_u16(r);
     if (r->error || n_verts == 0) return;
 
@@ -136,7 +152,7 @@ static void parse_vertlist(reader_ctx_t *r, mesh_accum_t *mesh, const ivp_alloca
     mesh->verts_cap = n_verts;
     size_t sz = (size_t)n_verts * 3 * sizeof(float);
     mesh->verts = (float *)ivp_alloc(alloc, sz);
-    if (!mesh->verts) { r->error = true; return; }
+    if (!mesh->verts) { mesh->n_verts = 0; mesh->verts_cap = 0; r->error = true; return; }
 
     for (int i = 0; i < n_verts; i++) {
         mesh->verts[i * 3 + 0] = reader_f32(r);
@@ -147,6 +163,7 @@ static void parse_vertlist(reader_ctx_t *r, mesh_accum_t *mesh, const ivp_alloca
 
 static void parse_facelist(reader_ctx_t *r, mesh_accum_t *mesh, const ivp_allocator_t *alloc)
 {
+    if (mesh->faces) { r->error = true; return; }
     uint16_t n_faces = reader_u16(r);
     if (r->error || n_faces == 0) return;
 
@@ -154,7 +171,7 @@ static void parse_facelist(reader_ctx_t *r, mesh_accum_t *mesh, const ivp_alloca
     mesh->faces_cap = n_faces;
     size_t sz = (size_t)n_faces * 3 * sizeof(int);
     mesh->faces = (int *)ivp_alloc(alloc, sz);
-    if (!mesh->faces) { r->error = true; return; }
+    if (!mesh->faces) { mesh->n_faces = 0; mesh->faces_cap = 0; r->error = true; return; }
 
     for (int i = 0; i < n_faces; i++) {
         mesh->faces[i * 3 + 0] = (int)reader_u16(r);
@@ -168,18 +185,32 @@ static void parse_trimesh(reader_ctx_t *r, int chunk_end, mesh_accum_t *mesh,
                           const ivp_allocator_t *alloc)
 {
     while (r->pos < chunk_end && !r->error) {
-        if (!reader_can_read(r, 6)) break;
+        if (!reader_can_read(r, 6) || chunk_end - r->pos < 6) break;
         uint16_t id   = reader_u16(r);
         uint32_t size = reader_u32(r);
-        int sub_end   = r->pos + (int)size - 6;
-        if (sub_end > chunk_end) { r->error = true; return; }
+        int sub_end   = 0;
+        if (!reader_subchunk_end(r, size, chunk_end, &sub_end)) return;
 
         switch (id) {
             case CHUNK_VERTLIST: parse_vertlist(r, mesh, alloc); break;
             case CHUNK_FACELIST: parse_facelist(r, mesh, alloc); break;
-            default: reader_skip(r, (int)size - 6); break;
+            default: reader_skip(r, sub_end - r->pos); break;
         }
         r->pos = sub_end;
+    }
+
+    /* Validate that every face vertex index lies within [0, mesh->n_verts). */
+    if (!r->error && mesh->n_faces > 0) {
+        if (!mesh->verts || mesh->n_verts <= 0) {
+            r->error = true;
+            return;
+        }
+        for (int i = 0; i < mesh->n_faces * 3; i++) {
+            if (mesh->faces[i] < 0 || mesh->faces[i] >= mesh->n_verts) {
+                r->error = true;
+                return;
+            }
+        }
     }
 }
 
@@ -187,22 +218,23 @@ static void parse_objblock(reader_ctx_t *r, int chunk_end, parse_state_t *st)
 {
     char name[64];
     reader_read_name(r, name, sizeof(name));
+    if (r->pos > chunk_end) { r->error = true; return; }
 
     mesh_accum_t *mesh = NULL;
 
     while (r->pos < chunk_end && !r->error) {
-        if (!reader_can_read(r, 6)) break;
+        if (!reader_can_read(r, 6) || chunk_end - r->pos < 6) break;
         uint16_t id   = reader_u16(r);
         uint32_t size = reader_u32(r);
-        int sub_end   = r->pos + (int)size - 6;
-        if (sub_end > chunk_end) { r->error = true; return; }
+        int sub_end   = 0;
+        if (!reader_subchunk_end(r, size, chunk_end, &sub_end)) return;
 
         if (id == CHUNK_TRIMESH) {
             mesh = state_new_mesh(st, name);
             if (!mesh) { r->error = true; return; }
             parse_trimesh(r, sub_end, mesh, st->alloc);
         } else {
-            reader_skip(r, (int)size - 6);
+            reader_skip(r, sub_end - r->pos);
         }
         r->pos = sub_end;
     }
@@ -211,16 +243,16 @@ static void parse_objblock(reader_ctx_t *r, int chunk_end, parse_state_t *st)
 static void parse_objmesh(reader_ctx_t *r, int chunk_end, parse_state_t *st)
 {
     while (r->pos < chunk_end && !r->error) {
-        if (!reader_can_read(r, 6)) break;
+        if (!reader_can_read(r, 6) || chunk_end - r->pos < 6) break;
         uint16_t id   = reader_u16(r);
         uint32_t size = reader_u32(r);
-        int sub_end   = r->pos + (int)size - 6;
-        if (sub_end > chunk_end) { r->error = true; return; }
+        int sub_end   = 0;
+        if (!reader_subchunk_end(r, size, chunk_end, &sub_end)) return;
 
         if (id == CHUNK_OBJBLOCK) {
             parse_objblock(r, sub_end, st);
         } else {
-            reader_skip(r, (int)size - 6);
+            reader_skip(r, sub_end - r->pos);
         }
         r->pos = sub_end;
     }
@@ -233,22 +265,21 @@ static ivp_result_t parse_3ds(reader_ctx_t *r, parse_state_t *st)
     uint16_t id   = reader_u16(r);
     uint32_t size = reader_u32(r);
 
-    if (id != CHUNK_MAIN) return IVP_ERR_FILE_CORRUPT;
+    if (id != CHUNK_MAIN || size < 6u) return IVP_ERR_FILE_CORRUPT;
 
-    int main_end = (int)size;
-    if (main_end > r->size) main_end = r->size;
+    int main_end = size > (uint32_t)r->size ? r->size : (int)size;
 
     while (r->pos < main_end && !r->error) {
-        if (!reader_can_read(r, 6)) break;
+        if (!reader_can_read(r, 6) || main_end - r->pos < 6) break;
         uint16_t sub_id   = reader_u16(r);
         uint32_t sub_size = reader_u32(r);
-        int sub_end       = r->pos + (int)sub_size - 6;
-        if (sub_end > main_end) { r->error = true; break; }
+        int sub_end       = 0;
+        if (!reader_subchunk_end(r, sub_size, main_end, &sub_end)) break;
 
         if (sub_id == CHUNK_OBJMESH) {
             parse_objmesh(r, sub_end, st);
         } else {
-            reader_skip(r, (int)sub_size - 6);
+            reader_skip(r, sub_end - r->pos);
         }
         r->pos = sub_end;
     }
@@ -546,7 +577,12 @@ ivp_compact_surface_t *ivp_3ds_build_surface(const ivp_allocator_t *alloc,
     }
 
     const ivp_3ds_mesh_t *src = &scene->meshes[mesh_index];
-    if (src->n_vertices < 3 || src->n_triangles < 1) return NULL;
+    if (!src->vertices || !src->indices || src->n_vertices < 3 || src->n_triangles < 1) {
+        return NULL;
+    }
+    for (int i = 0; i < src->n_triangles * 3; i++) {
+        if (src->indices[i] < 0 || src->indices[i] >= src->n_vertices) return NULL;
+    }
 
     /* Make a mutable copy of vertices/indices for processing */
     size_t vert_sz = (size_t)src->n_vertices * 3 * sizeof(float);

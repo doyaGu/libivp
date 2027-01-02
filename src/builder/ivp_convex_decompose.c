@@ -15,6 +15,7 @@
 #include <ivp/diagnostics/ivp_debug_manager.h>
 
 #include <limits.h>
+#include <math.h>
 #include <string.h>
 
 int ivp_convex_decompose_points(const ivp_allocator_t *alloc,
@@ -292,6 +293,12 @@ ivp_result_t ivp_convex_decompose(const ivp_allocator_t *alloc,
         (size_t)n_vertices > SIZE_MAX / (3u * sizeof(double)) ||
         (size_t)n_triangles > SIZE_MAX / sizeof(int)) {
         return IVP_ERR_CAPACITY_EXCEEDED;
+    }
+    for (int i = 0; i < n_vertices * 3; i++) {
+        if (!isfinite((double)vertices[i])) return IVP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < n_triangles * 3; i++) {
+        if (indices[i] < 0 || indices[i] >= n_vertices) return IVP_ERR_INVALID_ARG;
     }
     if (!alloc) alloc = ivp_default_allocator();
     result->allocator = alloc;

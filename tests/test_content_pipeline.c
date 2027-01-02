@@ -764,6 +764,76 @@ IVP_TEST(grid_rejects_overflowing_dimensions) {
     IVP_ASSERT_NULL(ivp_build_grid_surface(NULL, &cfg, &height));
 }
 
+IVP_TEST(tds_malformed_subchunks_and_indices) {
+    unsigned char buf[1024];
+    int size = build_tetra_3ds(buf, (int)sizeof(buf));
+
+    /* 1. Subchunk size < 6 (previously rewound cursor and hung forever) */
+    unsigned char bad_small[32];
+    int pos = 0;
+    w16(bad_small, &pos, 0x4D4D);
+    w32(bad_small, &pos, 18u);
+    w16(bad_small, &pos, 0x3D3D);
+    w32(bad_small, &pos, 2u); /* < 6 */
+    w16(bad_small, &pos, 0x0000);
+    w32(bad_small, &pos, 6u);
+    ivp_3ds_scene_t scene;
+    IVP_ASSERT_EQ(ivp_3ds_load_memory(NULL, bad_small, pos, &scene), IVP_ERR_FILE_CORRUPT);
+
+    /* 2. Subchunk size >= 0x80000000u (previously signed-overflowed int) */
+    pos = 0;
+    w16(bad_small, &pos, 0x4D4D);
+    w32(bad_small, &pos, 18u);
+    w16(bad_small, &pos, 0x3D3D);
+    w32(bad_small, &pos, 0x80000000u);
+    w16(bad_small, &pos, 0x0000);
+    w32(bad_small, &pos, 6u);
+    IVP_ASSERT_EQ(ivp_3ds_load_memory(NULL, bad_small, pos, &scene), IVP_ERR_FILE_CORRUPT);
+
+    /* 3. Out-of-bounds face vertex index (>= n_verts) */
+    unsigned char bad_idx[1024];
+    memcpy(bad_idx, buf, (size_t)size);
+    /* First face index is at size - 4*8 = size - 32 */
+    int face0_pos = size - 32;
+    w16(bad_idx, &face0_pos, 99u);
+    IVP_ASSERT_EQ(ivp_3ds_load_memory(NULL, bad_idx, size, &scene), IVP_ERR_FILE_CORRUPT);
+
+    /* 4. Caller-mutated OOB mesh index rejected by ivp_3ds_build_surface */
+    IVP_ASSERT_EQ(ivp_3ds_load_memory(NULL, buf, size, &scene), IVP_OK);
+    scene.meshes[0].indices[0] = 42;
+    IVP_ASSERT_NULL(ivp_3ds_build_surface(NULL, &scene, 0, NULL));
+    ivp_3ds_scene_free(&scene);
+}
+
+IVP_TEST(bsp_malformed_cyclic_nodes_and_oob_planes) {
+    ivp_q12_plane_t planes[2] = {
+        {{ 1, 0, 0 }, 1.0f, 0},
+        {{-1, 0, 0 }, 1.0f, 0},
+    };
+    /* Cyclic BSP node graph (node 0 -> node 1 -> node 0) + OOB planenum test */
+    ivp_q12_node_t cyclic_nodes[2] = {
+        {0, { 1, -1}, {-1,-1,-1}, {1,1,1}, 0, 0},
+        {1, { 0, -2}, {-1,-1,-1}, {1,1,1}, 0, 0},
+    };
+    ivp_q12_model_t models[1] = {
+        {{-1,-1,-1}, {1,1,1}, {0,0,0}, {0, 0, 0, 0}, 0, 0, 0}
+    };
+    ivp_q12bsp_t bsp;
+    ivp_q12bsp_init_from_memory(&bsp, models, 1, planes, 2, cyclic_nodes, 2, NULL, 0);
+    /* Must terminate promptly without stack overflow or exponential hang */
+    ivp_compact_surface_t *s1 = ivp_q12bsp_build_surface(NULL, &bsp, 0, NULL);
+    if (s1) ivp_compact_surface_free(NULL, s1);
+    ivp_q12bsp_free(&bsp);
+
+    ivp_q12_node_t oob_plane_nodes[1] = {
+        {999, {-1, -2}, {-1,-1,-1}, {1,1,1}, 0, 0},
+    };
+    ivp_q12bsp_init_from_memory(&bsp, models, 1, planes, 2, oob_plane_nodes, 1, NULL, 0);
+    ivp_compact_surface_t *s2 = ivp_q12bsp_build_surface(NULL, &bsp, 0, NULL);
+    if (s2) ivp_compact_surface_free(NULL, s2);
+    ivp_q12bsp_free(&bsp);
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * Test registration
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -778,11 +848,13 @@ int main(void) {
     IVP_REGISTER(tds_null_args);
     IVP_REGISTER(tds_config_defaults);
     IVP_REGISTER(tds_weld_balances_allocator_bytes);
+    IVP_REGISTER(tds_malformed_subchunks_and_indices);
 
     /* Q12 BSP */
     IVP_REGISTER(bsp_synthetic_box);
     IVP_REGISTER(bsp_config_defaults);
     IVP_REGISTER(bsp_null_args);
+    IVP_REGISTER(bsp_malformed_cyclic_nodes_and_oob_planes);
 
     /* Grid / heightfield */
     IVP_REGISTER(grid_flat);

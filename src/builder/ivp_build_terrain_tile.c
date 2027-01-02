@@ -165,8 +165,14 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_voxels(
                 }
 
                 if (ledge_count >= (size_t)IVP_LEDGE_SOUP_MAX_LEDGES) {
-                    oom = true;
-                    break;
+                    ivp_free(alloc, visited, vol);
+                    ivp_ledge_soup_destroy(&soup);
+                    for (size_t i = 0u; i < ledge_count; ++i) {
+                        ivp_compact_ledge_free(alloc, ledges[i]);
+                    }
+                    if (ledges) ivp_free(alloc, ledges, ledge_cap * sizeof(*ledges));
+                    ivp_result_set(result, IVP_ERR_CAPACITY_EXCEEDED);
+                    return NULL;
                 }
                 if (ledge_count == ledge_cap) {
                     const size_t next_cap = ledge_cap ? ledge_cap * 2u : 64u;
@@ -318,8 +324,17 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_heightfield(
         return NULL;
     }
 
+    const double thick = (double)thickness;
     for (size_t i = 0u; i < n_samples; ++i) {
         if (!ivp_is_finite_float(heights_zx[i])) {
+            ivp_result_set(result, IVP_ERR_INVALID_ARG);
+            return NULL;
+        }
+        const double y_top = oy + (double)heights_zx[i];
+        const double y_bot = y_top + thick;
+        if (!ivp_is_finite_double(y_top) || !ivp_is_finite_double(y_bot) ||
+            fabs(y_top) > (double)FLT_MAX || fabs(y_bot) > (double)FLT_MAX ||
+            (thick != 0.0 && (float)y_top == (float)y_bot)) {
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
         }
@@ -340,7 +355,6 @@ ivp_terrain_tile_asset_t *ivp_terrain_tile_build_from_heightfield(
 
     const double sx = (double)cell_size_x;
     const double sz = (double)cell_size_z;
-    const double thick = (double)thickness;
 
     for (int32_t iz = 0; iz < samples_z - 1 && !oom; ++iz) {
         for (int32_t ix = 0; ix < samples_x - 1 && !oom; ++ix) {

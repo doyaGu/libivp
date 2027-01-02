@@ -97,7 +97,9 @@ static void convert_solid_leaf(bsp_traverse_ctx_t *ctx)
     for (int i = 0; i < ctx->depth; i++) {
         int node_idx = ctx->path[i];
         int side     = ctx->path_side[i];
-        const ivp_q12_plane_t *bp = &ctx->bsp->planes[ctx->bsp->nodes[node_idx].planenum];
+        int32_t planenum = ctx->bsp->nodes[node_idx].planenum;
+        if (planenum < 0 || planenum >= ctx->bsp->n_planes) return;
+        const ivp_q12_plane_t *bp = &ctx->bsp->planes[planenum];
 
         float nx = bp->normal[0];
         float ny = bp->normal[1];
@@ -161,12 +163,18 @@ static void convert_solid_leaf(bsp_traverse_ctx_t *ctx)
 
 /* ── Recursive BSP traversal ───────────────────────────────────────────── */
 
-static void traverse_node(bsp_traverse_ctx_t *ctx, int node_idx)
+static void traverse_node(bsp_traverse_ctx_t *ctx, int node_idx,
+                          uint8_t *visited, int *visit_budget)
 {
-    if (ctx->depth >= MAX_BSP_DEPTH) return;
+    if (ctx->depth >= MAX_BSP_DEPTH || *visit_budget <= 0) return;
     if (node_idx < 0 || node_idx >= ctx->bsp->n_nodes) return;
+    /* Reject cycles / DAG re-entry: a valid BSP tree visits each node once. */
+    if (visited[node_idx]) return;
+    visited[node_idx] = 1u;
+    (*visit_budget)--;
 
     const ivp_q12_node_t *node = &ctx->bsp->nodes[node_idx];
+    if (node->planenum < 0 || node->planenum >= ctx->bsp->n_planes) return;
 
     ctx->path[ctx->depth] = node_idx;
 
@@ -174,7 +182,7 @@ static void traverse_node(bsp_traverse_ctx_t *ctx, int node_idx)
     ctx->path_side[ctx->depth] = 0;
     ctx->depth++;
     if (node->children[0] > 0) {
-        traverse_node(ctx, node->children[0]);
+        traverse_node(ctx, node->children[0], visited, visit_budget);
     } else if (node->children[0] == CONTENTS_SOLID) {
         convert_solid_leaf(ctx);
     }
@@ -184,7 +192,7 @@ static void traverse_node(bsp_traverse_ctx_t *ctx, int node_idx)
     ctx->path_side[ctx->depth] = 1;
     ctx->depth++;
     if (node->children[1] > 0) {
-        traverse_node(ctx, node->children[1]);
+        traverse_node(ctx, node->children[1], visited, visit_budget);
     } else if (node->children[1] == CONTENTS_SOLID) {
         convert_solid_leaf(ctx);
     }
@@ -269,12 +277,16 @@ ivp_result_t ivp_q12bsp_load_file(const ivp_allocator_t *alloc,
     #define LOAD_LUMP(lump_idx, arr, count, type) do {                         \
         int32_t off = lumps[lump_idx].offset;                                  \
         int32_t len = lumps[lump_idx].length;                                  \
-        if (len <= 0) { (arr) = NULL; (count) = 0; break; }                   \
+        if (len < 0 || (len > 0 && off < 0) ||                                 \
+            (len % (int32_t)sizeof(type)) != 0) {                              \
+            fclose(f); ivp_q12bsp_free(out); return IVP_ERR_FILE_CORRUPT;      \
+        }                                                                      \
+        if (len == 0) { (arr) = NULL; (count) = 0; break; }                    \
         (count) = len / (int32_t)sizeof(type);                                 \
         (arr) = (type *)ivp_alloc(alloc, (size_t)len);                         \
         if (!(arr)) { fclose(f); ivp_q12bsp_free(out); return IVP_ERR_OUT_OF_MEMORY; } \
-        fseek(f, off, SEEK_SET);                                               \
-        if (fread((arr), 1, (size_t)len, f) != (size_t)len) {                  \
+        if (fseek(f, off, SEEK_SET) != 0 ||                                    \
+            fread((arr), 1, (size_t)len, f) != (size_t)len) {                  \
             fclose(f); ivp_q12bsp_free(out); return IVP_ERR_FILE_READ;         \
         }                                                                      \
     } while (0)
@@ -291,8 +303,10 @@ ivp_result_t ivp_q12bsp_load_file(const ivp_allocator_t *alloc,
 
     fclose(f);
 
-    if (out->n_models == 0 || out->n_planes == 0 || out->n_nodes == 0)
+    if (out->n_models == 0 || out->n_planes == 0 || out->n_nodes == 0) {
+        ivp_q12bsp_free(out);
         return IVP_ERR_FILE_CORRUPT;
+    }
 
     IVP_IF(1) {
         ivp_debug_printf("Number of models in bsp file: %d\n", out->n_models);
@@ -326,9 +340,14 @@ ivp_compact_surface_t *ivp_q12bsp_build_surface(const ivp_allocator_t *alloc,
 
     /* Start traversal from model's head node */
     int head = model->headnode[0];
-    if (head < 0 || head >= bsp->n_nodes) return NULL;
+    if (head < 0 || head >= bsp->n_nodes || bsp->n_nodes <= 0) return NULL;
 
-    traverse_node(&ctx, head);
+    uint8_t *visited = (uint8_t *)ivp_alloc(alloc, (size_t)bsp->n_nodes);
+    if (!visited) return NULL;
+    memset(visited, 0, (size_t)bsp->n_nodes);
+    int visit_budget = bsp->n_nodes;
+    traverse_node(&ctx, head, visited, &visit_budget);
+    ivp_free(alloc, visited, (size_t)bsp->n_nodes);
 
     IVP_IF(1) {
         ivp_debug_printf("\nBSP tree conversion statistics:\n");

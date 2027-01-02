@@ -396,12 +396,18 @@ typedef struct ps_planar {
     int index;
 } ps_planar_t;
 
-/* By u, then v */
+/* By u, then v (total order even if NaN ever reached here) */
 static int ps_planar_compare(const void *a, const void *b)
 {
     const ps_planar_t *p = (const ps_planar_t *)a, *q = (const ps_planar_t *)b;
-    if (p->u != q->u) return p->u < q->u ? -1 : 1;
-    if (p->v != q->v) return p->v < q->v ? -1 : 1;
+    const int p_nan = isnan(p->u) || isnan(p->v);
+    const int q_nan = isnan(q->u) || isnan(q->v);
+    if (p_nan != q_nan) return p_nan - q_nan;
+    if (p_nan) return (p->index > q->index) - (p->index < q->index);
+    if (p->u < q->u) return -1;
+    if (p->u > q->u) return 1;
+    if (p->v < q->v) return -1;
+    if (p->v > q->v) return 1;
     return 0;
 }
 
@@ -512,6 +518,9 @@ static ivp_compact_ledge_t *ps_build_mainline(ivp_qhull_context_t *qhull,
                                               double *pts, int numpoints,
                                               unsigned *skip_list, unsigned *use_list)
 {
+    for (int i = 0; i < numpoints * 3; i++) {
+        if (!isfinite(pts[i])) return NULL;
+    }
     double random_eps = 0.0; /* 0: no joggle */
     for (;;) {
         if (numpoints < 3) return NULL;
