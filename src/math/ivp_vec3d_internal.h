@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stdbool.h>
+#include "math/ivp_finite.h"
 
 static inline double ivp_v3d_dot(const double a[3], const double b[3])
 {
@@ -24,7 +25,7 @@ static inline void ivp_v3d_cross(const double a[3], const double b[3], double ou
 static inline bool ivp_v3d_norm(double v[3])
 {
     const double l2 = ivp_v3d_dot(v, v);
-    if (l2 <= 1.0e-24) return false;
+    if (!(l2 > 1.0e-24) || !ivp_is_finite_double(l2)) return false;
     const double inv = 1.0 / sqrt(l2);
     v[0] *= inv;
     v[1] *= inv;
