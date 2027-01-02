@@ -35,6 +35,9 @@ include(cmake/IVPX87.cmake)
 include(cmake/IVPInternalState.cmake)
 option(IVP_WORLD_LZ4 "Use LZ4 for dense compact world pages" OFF)
 option(IVP_COMPACT_WORLD_PAGES "Encode sparse changes to immutable world pages" OFF)
+if (IVP_WORLD_LZ4 AND NOT IVP_COMPACT_WORLD_PAGES)
+    message(FATAL_ERROR "IVP_WORLD_LZ4 requires -DIVP_COMPACT_WORLD_PAGES=ON")
+endif ()
 option(IVP_ENABLE_CHECKPOINTS
        "Memory regions with in-place checkpoints and rewinding (ivp_memory_region.h, ivp_rewind.h)"
        OFF)
@@ -185,6 +188,8 @@ endif ()
 # ── Compile definitions from options ──────────────────────────────────────────
 if (IVP_REAL_DOUBLE)
     add_compile_definitions(IVP_REAL_DOUBLE)
+else ()
+    add_compile_definitions(IVP_REAL_FLOAT)
 endif ()
 if (IVP_ENABLE_ASSERTS)
     add_compile_definitions(IVP_ENABLE_ASSERTS)
@@ -457,6 +462,8 @@ target_compile_definitions(ivp PUBLIC
 if (IVP_REAL_DOUBLE)
     # ivp_real_t is part of the public ABI: consumers must see the same type
     target_compile_definitions(ivp PUBLIC IVP_REAL_DOUBLE)
+else ()
+    target_compile_definitions(ivp PUBLIC IVP_REAL_FLOAT)
 endif ()
 
 if (IVP_BUILD_TESTS)
@@ -584,7 +591,7 @@ if (IVP_BUILD_RENDER)
         endif ()
 
         set(IVP_SHADER_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders)
-        set(IVP_SHADER_BIN_DIR ${CMAKE_BINARY_DIR}/shaders)
+        set(IVP_SHADER_BIN_DIR ${PROJECT_BINARY_DIR}/shaders)
         file(MAKE_DIRECTORY ${IVP_SHADER_BIN_DIR})
 
         # Every shader exists twice: GLSL compiled to SPIR-V, and hand-written
@@ -1098,8 +1105,18 @@ if (IVP_BUILD_TESTS)
                              $<TARGET_FILE:ivp_benchmark>
                              $<IF:$<OR:$<CONFIG:Debug>,$<BOOL:${IVP_ENABLE_ASSERTS}>>,--expect-serial-islands,--expect-parallel-islands>)
             # The worker-count invariance cases run large scenes several
-            # times; unoptimised Debug builds need well over 30 s for them.
-            set_tests_properties(test_benchmark_runner PROPERTIES LABELS "unit;perf" TIMEOUT 120)
+            # times; unoptimised Debug builds need well over 30 s for them,
+            # and sanitizer builds exclude it from the focused unit suite.
+            if (IVP_ENABLE_ASAN OR IVP_ENABLE_UBSAN OR IVP_ENABLE_TSAN)
+                set(_ivp_bench_runner_labels "perf")
+                set(_ivp_bench_runner_timeout 360)
+            else ()
+                set(_ivp_bench_runner_labels "unit;perf")
+                set(_ivp_bench_runner_timeout 180)
+            endif ()
+            set_tests_properties(test_benchmark_runner PROPERTIES
+                    LABELS "${_ivp_bench_runner_labels}"
+                    TIMEOUT ${_ivp_bench_runner_timeout})
         endif ()
     endif ()
 

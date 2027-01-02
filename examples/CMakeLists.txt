@@ -34,7 +34,7 @@ if (TARGET ivp_render_shaders)
     list(APPEND IVP_EXAMPLE_RUNTIME_COMMANDS
         COMMAND ${CMAKE_COMMAND} -E make_directory ${IVP_EXAMPLE_BIN_DIR}/shaders
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-                ${CMAKE_BINARY_DIR}/shaders ${IVP_EXAMPLE_BIN_DIR}/shaders
+                ${PROJECT_BINARY_DIR}/shaders ${IVP_EXAMPLE_BIN_DIR}/shaders
     )
 endif ()
 if (TARGET SDL3::SDL3-shared)
