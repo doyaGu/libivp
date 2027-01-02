@@ -204,7 +204,7 @@
       "selection": {
         "exclude": [],
         "labels": ["smoke"],
-        "tests": ["test_demo_drive", "test_demo_panel", "test_render_math"]
+        "tests": ["test_demo_drive", "test_demo_panel", "test_demo_pose", "test_render_math"]
       },
       "expected": {
         "exclude": [],
@@ -214,6 +214,7 @@
         "tests": [
           "test_demo_drive",
           "test_demo_panel",
+          "test_demo_pose",
           "test_example_coverage_table",
           "test_render_math",
           "test_smoke_examples"
@@ -457,7 +458,7 @@
       "selection": {
         "exclude": [],
         "labels": ["smoke"],
-        "tests": ["test_demo_drive", "test_demo_panel", "test_render_math"]
+        "tests": ["test_demo_drive", "test_demo_panel", "test_demo_pose", "test_render_math"]
       },
       "expected": {
         "exclude": [],
@@ -467,6 +468,7 @@
         "tests": [
           "test_demo_drive",
           "test_demo_panel",
+          "test_demo_pose",
           "test_example_coverage_table",
           "test_render_math",
           "test_smoke_examples"

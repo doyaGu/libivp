@@ -6,8 +6,10 @@
 #
 # The reference engine (default: ../ivp next to this repository) is built in
 # Release with CMake and -ffp-contract=off (the same strict FP rules as
-# libivp; libivp reproduces this build bit for bit), with the reentrant
-# Qhull 2020.2 backend and without the reference's software x87 emulation.  Set IVP_REF_FMA=1 to
+# libivp; libivp reproduces this build bit for bit with
+# -DIVP_REFERENCE_TARGET=NATIVE -DIVP_STABLE_INTERNAL_STATE=OFF), using the
+# bundled Qhull backend by default (or Qhull 2020.2 / 8.0.2 when
+# PARITY_REENTRANT_QHULL=ON) and without software x87 emulation.  Set IVP_REF_FMA=1 to
 # build it with the compiler's default contraction instead, like the shipped
 # arm64 libraries (FMA: differs by ~1e-6 and chaotically in some scenes).
 # tools/ivp_reference_runner/*.cxx of the reference tree is compiled against
