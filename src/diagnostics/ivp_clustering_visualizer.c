@@ -9,6 +9,7 @@
 #include <ivp/collision/ivp_collision_core.h>
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -704,21 +705,38 @@ void ivp_clustering_visualizer_destroy(ivp_clustering_visualizer_t *v)
 /* ── ivp_global_clustering_visualizer (ivp_clustering_visualizer.cxx:57) ── */
 
 static ivp_clustering_visualizer_t ivp_cv_global_instance;
-static bool ivp_cv_global_constructed = false;
+static atomic_bool ivp_cv_global_constructed = false;
+static atomic_flag ivp_cv_global_spinlock = ATOMIC_FLAG_INIT;
+
+void ivp_clustering_visualizer_global_lock(void)
+{
+    while (atomic_flag_test_and_set_explicit(&ivp_cv_global_spinlock,
+                                             memory_order_acquire)) {
+    }
+}
+
+void ivp_clustering_visualizer_global_unlock(void)
+{
+    atomic_flag_clear_explicit(&ivp_cv_global_spinlock, memory_order_release);
+}
 
 static void ivp_cv_global_destroy(void)
 {
-    if (!ivp_cv_global_constructed) return;
-    ivp_cv_global_constructed = false;
+    if (!atomic_load_explicit(&ivp_cv_global_constructed, memory_order_acquire)) return;
+    atomic_store_explicit(&ivp_cv_global_constructed, false, memory_order_release);
     ivp_clustering_visualizer_destroy(&ivp_cv_global_instance);
 }
 
 ivp_clustering_visualizer_t *ivp_clustering_visualizer_get_global(void)
 {
-    if (!ivp_cv_global_constructed) {
-        ivp_clustering_visualizer_init(&ivp_cv_global_instance);
-        ivp_cv_global_constructed = true;
-        (void)atexit(ivp_cv_global_destroy);
+    if (!atomic_load_explicit(&ivp_cv_global_constructed, memory_order_acquire)) {
+        ivp_clustering_visualizer_global_lock();
+        if (!atomic_load_explicit(&ivp_cv_global_constructed, memory_order_relaxed)) {
+            ivp_clustering_visualizer_init(&ivp_cv_global_instance);
+            atomic_store_explicit(&ivp_cv_global_constructed, true, memory_order_release);
+            (void)atexit(ivp_cv_global_destroy);
+        }
+        ivp_clustering_visualizer_global_unlock();
     }
     return &ivp_cv_global_instance;
 }

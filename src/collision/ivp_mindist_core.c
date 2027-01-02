@@ -927,9 +927,12 @@ void ivp_mindist_mgr_create_exact_mindists(struct ivp_object *pop0, struct ivp_o
          * is only sent for radius > 0), hiding the pair. */
         D vis_search_radius_0 = (D)((float)pop1->physical_core->upper_limit_radius + pop0->extra_radius) + (D)scan_radius;
         D vis_search_radius_1 = (D)((float)pop0->physical_core->upper_limit_radius + pop1->extra_radius) + (D)scan_radius;
-        ivp_clustering_visualizer_shortrange_analyze_collision(&ivp_global_clustering_visualizer.shortrange, pop0,
+        ivp_clustering_visualizer_t *cv = ivp_clustering_visualizer_get_global();
+        ivp_clustering_visualizer_global_lock();
+        ivp_clustering_visualizer_shortrange_analyze_collision(&cv->shortrange, pop0,
                                                                (ivp_real_t)vis_search_radius_1, pop1,
                                                                (ivp_real_t)vis_search_radius_0);
+        ivp_clustering_visualizer_global_unlock();
     }
 #endif
 

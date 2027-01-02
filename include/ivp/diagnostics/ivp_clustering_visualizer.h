@@ -277,6 +277,8 @@ void ivp_clustering_visualizer_destroy(ivp_clustering_visualizer_t *v);
  * getter, so the instance can never be used unconstructed.  Not thread safe
  * (neither is the reference). */
 ivp_clustering_visualizer_t *ivp_clustering_visualizer_get_global(void);
+void ivp_clustering_visualizer_global_lock(void);
+void ivp_clustering_visualizer_global_unlock(void);
 #define ivp_global_clustering_visualizer (*ivp_clustering_visualizer_get_global())
 #endif
 

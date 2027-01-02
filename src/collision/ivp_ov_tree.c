@@ -1047,9 +1047,19 @@ static ivp_result_t insert_ov_element(
     element->radius = (float)used_radius;
 
 #ifdef IVP_HOME_BUILD
-    /* IVP_SUPREME_SUPPORT (ivp_clustering_longrange.cxx:755) */
-    ivp_clustering_visualizer_longrange_add_object(&ivp_global_clustering_visualizer.longrange, element->real_object,
-                                                   &element->center, (ivp_real_t)used_radius);
+    /* IVP_SUPREME_SUPPORT (ivp_clustering_longrange.cxx:755).  Guard global
+     * visualizer access across concurrent worlds and skip unbounded queuing
+     * while the global longrange visualizer is disabled. */
+    {
+        ivp_clustering_visualizer_t *cv = ivp_clustering_visualizer_get_global();
+        ivp_clustering_visualizer_global_lock();
+        if (ivp_clustering_visualizer_longrange_get_state(&cv->longrange)) {
+            ivp_clustering_visualizer_longrange_add_object(
+                &cv->longrange, element->real_object, &element->center,
+                (ivp_real_t)used_radius);
+        }
+        ivp_clustering_visualizer_global_unlock();
+    }
 #endif
 
     ivp_ov_node_t *new_node = ov_hash_find(t, &t->search_node);
@@ -1179,7 +1189,12 @@ static void remove_ov_element(ivp_ov_tree_t *t, ivp_ov_element_t *element,
     if (!node) return;
 #ifdef IVP_HOME_BUILD
     /* IVP_SUPREME_SUPPORT (ivp_clustering_longrange.cxx:890) */
-    ivp_clustering_visualizer_longrange_remove_object(&ivp_global_clustering_visualizer.longrange, element->real_object);
+    {
+        ivp_clustering_visualizer_t *cv = ivp_clustering_visualizer_get_global();
+        ivp_clustering_visualizer_global_lock();
+        ivp_clustering_visualizer_longrange_remove_object(&cv->longrange, element->real_object);
+        ivp_clustering_visualizer_global_unlock();
+    }
 #endif
     element->node = NULL;
     ivp_pvec_remove(&node->elements, element);
