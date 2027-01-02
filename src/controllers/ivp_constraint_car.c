@@ -337,6 +337,12 @@ ivp_constraint_solver_car_t *ivp_constraint_solver_car_create_with_allocator(
     int right_idx, int up_idx, int forward_idx, bool is_left_hand,
     const ivp_allocator_t *allocator)
 {
+    if (right_idx < 0 || right_idx > 2 ||
+        up_idx < 0 || up_idx > 2 ||
+        forward_idx < 0 || forward_idx > 2 ||
+        ((1u << right_idx) | (1u << up_idx) | (1u << forward_idx)) != 7u) {
+        return NULL;
+    }
     if (!allocator) allocator = ivp_default_allocator();
     ivp_constraint_solver_car_t *s =
         (ivp_constraint_solver_car_t *)ivp_alloc(allocator, sizeof(*s));

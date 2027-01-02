@@ -2397,6 +2397,15 @@ void ivp_char_system_attach_buses(ivp_environment_t *env)
 
     uint32_t used_buses = 0u;
     if (sys->count > 0u) {
+        const ivp_allocator_t *host = ivp_default_allocator();
+        uint32_t inline_chars[32];
+        ivp_core_t *inline_cores[64];
+        uint32_t *comp_chars = inline_chars;
+        uint32_t comp_char_cap = 32u;
+        ivp_core_t **comp_cores = inline_cores;
+        uint32_t comp_core_cap = 64u;
+        bool island_oom = false;
+
         /* Collect remaining rigid-coupled characters not already merged into a softbody bus */
         for (uint32_t i = sys->first_live; i != UINT32_MAX; i = sys->chars[i].num.next_live) {
             ivp_char_inst_t *seed = &sys->chars[i];
@@ -2409,22 +2418,35 @@ void ivp_char_system_attach_buses(ivp_environment_t *env)
 #if IVP_ENABLE_SOFTBODY
             if (seed->num.overlap_soft_count > 0u) continue;
 #endif
-            uint32_t comp_chars[32];
             uint32_t comp_char_count = 0u;
-            ivp_core_t *comp_cores[64];
             uint32_t comp_core_count = 0u;
+            island_oom = false;
 
             comp_chars[comp_char_count++] = i;
             seed->num.assigned_to_bus = 1u;
-            for (uint32_t k = 0u; k < seed->overlap_core_count && comp_core_count < 64u; ++k) {
+            for (uint32_t k = 0u; k < seed->overlap_core_count; ++k) {
+                if (comp_core_count == comp_core_cap) {
+                    const uint32_t new_cap = comp_core_cap * 2u;
+                    ivp_core_t **grown = (comp_cores == inline_cores)
+                        ? (ivp_core_t **)ivp_alloc(host, (size_t)new_cap * sizeof(*grown))
+                        : (ivp_core_t **)ivp_realloc(host, comp_cores,
+                                                     (size_t)comp_core_cap * sizeof(*grown),
+                                                     (size_t)new_cap * sizeof(*grown));
+                    if (!grown) { island_oom = true; break; }
+                    if (comp_cores == inline_cores) {
+                        memcpy(grown, inline_cores, (size_t)comp_core_count * sizeof(*grown));
+                    }
+                    comp_cores = grown;
+                    comp_core_cap = new_cap;
+                }
                 comp_cores[comp_core_count++] = seed->overlap_cores[k];
             }
 
             /* Merge any other rigid-only character sharing a rigid sim_unit */
-            bool grew = true;
+            bool grew = !island_oom;
             while (grew) {
                 grew = false;
-                for (uint32_t j = sys->first_live; j != UINT32_MAX && comp_char_count < 32u;
+                for (uint32_t j = sys->first_live; j != UINT32_MAX;
                      j = sys->chars[j].num.next_live) {
                     ivp_char_inst_t *other = &sys->chars[j];
                     if (!other->num.alive || !other->num.active || other->num.assigned_to_bus ||
@@ -2446,34 +2468,69 @@ void ivp_char_system_attach_buses(ivp_environment_t *env)
                         }
                     }
                     if (!shares) continue;
+
+                    if (comp_char_count == comp_char_cap) {
+                        const uint32_t new_cap = comp_char_cap * 2u;
+                        uint32_t *grown = (comp_chars == inline_chars)
+                            ? (uint32_t *)ivp_alloc(host, (size_t)new_cap * sizeof(*grown))
+                            : (uint32_t *)ivp_realloc(host, comp_chars,
+                                                      (size_t)comp_char_cap * sizeof(*grown),
+                                                      (size_t)new_cap * sizeof(*grown));
+                        if (!grown) { island_oom = true; grew = false; break; }
+                        if (comp_chars == inline_chars) {
+                            memcpy(grown, inline_chars, (size_t)comp_char_count * sizeof(*grown));
+                        }
+                        comp_chars = grown;
+                        comp_char_cap = new_cap;
+                    }
+
                     other->num.assigned_to_bus = 1u;
                     comp_chars[comp_char_count++] = j;
-                    for (uint32_t oc = 0u; oc < other->overlap_core_count && comp_core_count < 64u; ++oc) {
+                    for (uint32_t oc = 0u; oc < other->overlap_core_count; ++oc) {
                         ivp_core_t *c = other->overlap_cores[oc];
                         bool dup = false;
                         for (uint32_t k = 0u; k < comp_core_count; ++k) {
                             if (comp_cores[k] == c) { dup = true; break; }
                         }
-                        if (!dup) comp_cores[comp_core_count++] = c;
+                        if (!dup) {
+                            if (comp_core_count == comp_core_cap) {
+                                const uint32_t new_cap = comp_core_cap * 2u;
+                                ivp_core_t **grown = (comp_cores == inline_cores)
+                                    ? (ivp_core_t **)ivp_alloc(host, (size_t)new_cap * sizeof(*grown))
+                                    : (ivp_core_t **)ivp_realloc(host, comp_cores,
+                                                                 (size_t)comp_core_cap * sizeof(*grown),
+                                                                 (size_t)new_cap * sizeof(*grown));
+                                if (!grown) { island_oom = true; break; }
+                                if (comp_cores == inline_cores) {
+                                    memcpy(grown, inline_cores, (size_t)comp_core_count * sizeof(*grown));
+                                }
+                                comp_cores = grown;
+                                comp_core_cap = new_cap;
+                            }
+                            comp_cores[comp_core_count++] = c;
+                        }
                     }
+                    if (island_oom) { grew = false; break; }
                     grew = true;
                 }
             }
 
-            /* Sort deterministically by create_seq / core identity */
-            for (uint32_t a = 1u; a < comp_char_count; ++a) {
-                const uint32_t s = comp_chars[a];
-                const uint64_t seq = sys->chars[s].num.create_seq;
-                uint32_t b = a;
-                while (b > 0u && sys->chars[comp_chars[b - 1u]].num.create_seq > seq) {
-                    comp_chars[b] = comp_chars[b - 1u];
-                    b--;
+            if (!island_oom) {
+                /* Sort deterministically by create_seq / core identity */
+                for (uint32_t a = 1u; a < comp_char_count; ++a) {
+                    const uint32_t s = comp_chars[a];
+                    const uint64_t seq = sys->chars[s].num.create_seq;
+                    uint32_t b = a;
+                    while (b > 0u && sys->chars[comp_chars[b - 1u]].num.create_seq > seq) {
+                        comp_chars[b] = comp_chars[b - 1u];
+                        b--;
+                    }
+                    comp_chars[b] = s;
                 }
-                comp_chars[b] = s;
+                ivp_core_sort_by_identity(comp_cores, comp_core_count);
             }
-            ivp_core_sort_by_identity(comp_cores, comp_core_count);
 
-            ivp_char_bus_ctrl_t *bc = kcc_acquire_bus_ctrl(env, sys, used_buses);
+            ivp_char_bus_ctrl_t *bc = !island_oom ? kcc_acquire_bus_ctrl(env, sys, used_buses) : NULL;
             if (bc && kcc_bus_ctrl_assign(bc, comp_cores, comp_core_count,
                                           comp_chars, comp_char_count,
                                           sys->chars[comp_chars[0]].num.create_seq)) {
@@ -2483,6 +2540,13 @@ void ivp_char_system_attach_buses(ivp_environment_t *env)
                     sys->chars[comp_chars[a]].num.assigned_to_bus = 0u;
                 }
             }
+        }
+
+        if (comp_chars != inline_chars) {
+            ivp_free(host, comp_chars, (size_t)comp_char_cap * sizeof(*comp_chars));
+        }
+        if (comp_cores != inline_cores) {
+            ivp_free(host, comp_cores, (size_t)comp_core_cap * sizeof(*comp_cores));
         }
     }
 
