@@ -183,6 +183,10 @@ ivp_result_t ivp_great_matrix_solve_det(ivp_great_matrix_t *m,
                                          ivp_real_t *x,
                                          ivp_real_t *det_out)
 {
+    if (!m || !x || m->n <= 0 || m->n > IVP_MAX_GREAT_MATRIX_SIZE ||
+        m->capacity < m->n + 1 || !m->data) {
+        return IVP_ERR_INVALID_ARG;
+    }
     int n = m->n;
     int cols = m->capacity;
 
@@ -266,8 +270,11 @@ ivp_result_t ivp_great_matrix_solve_unilateral(ivp_great_matrix_t *m,
                                                   const int *active_initial,
                                                   const ivp_allocator_t *alloc)
 {
+    if (!m || !x || m->n <= 0 || m->n > IVP_MAX_GREAT_MATRIX_SIZE ||
+        m->capacity < m->n + 1 || !m->data) {
+        return IVP_ERR_INVALID_ARG;
+    }
     int n = m->n;
-    if (n <= 0) return IVP_ERR_INVALID_ARG;
 
     const ivp_allocator_t *a = alloc ? alloc : ivp_default_allocator();
 
@@ -498,6 +505,10 @@ ivp_result_t ivp_great_matrix_solve_active_subset(const ivp_great_matrix_t *m,
 ivp_result_t ivp_great_matrix_determinant(ivp_great_matrix_t *m,
                                            ivp_real_t *det_out)
 {
+    if (!m || !det_out || m->n <= 0 || m->n > IVP_MAX_GREAT_MATRIX_SIZE ||
+        m->capacity < m->n || !m->data) {
+        return IVP_ERR_INVALID_ARG;
+    }
     int n = m->n;
     int cols = m->capacity;
     ivp_gm_real_t det = 1.0;
@@ -936,10 +947,11 @@ static void *gm_alloc_layout(const ivp_allocator_t *a, const size_t *bytes,
         offsets[i] = off;
         off = ivp_gm_arena_next(off, bytes[i]);
     }
-    void *block = ivp_alloc(a, off);
+    size_t alloc_bytes = off > 0u ? off : sizeof(double) * 4u;
+    void *block = ivp_alloc(a, alloc_bytes);
     if (!block) return NULL;
-    memset(block, 0, off);
-    *total_out = off;
+    memset(block, 0, alloc_bytes);
+    *total_out = alloc_bytes;
     return block;
 }
 
