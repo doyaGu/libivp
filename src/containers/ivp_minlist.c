@@ -278,6 +278,12 @@ static void rb_remove(ivp_minlist_t *ml, uint32_t z)
     if (!y_was_red) rb_delete_fixup(ml, x, x_parent);
 }
 
+static size_t minlist_clamp_alloc(size_t requested)
+{
+    const size_t max_fit = SIZE_MAX / sizeof(ivp_minlist_elem_t);
+    return requested > max_fit ? max_fit : requested;
+}
+
 void ivp_minlist_init(ivp_minlist_t *ml, const ivp_allocator_t *alloc, int start_size)
 {
     if (!ml) return;
@@ -295,7 +301,7 @@ void ivp_minlist_init(ivp_minlist_t *ml, const ivp_allocator_t *alloc, int start
     ml->nonfinite_count = 0;
     ml->tree_active = false;
     ml->min_value = IVP_MINLIST_MAX_VALUE;
-    if ((size_t)start_size > SIZE_MAX / sizeof(ivp_minlist_elem_t)) return;
+    if (minlist_clamp_alloc((size_t)start_size) < (size_t)start_size) return;
     ml->elems = (ivp_minlist_elem_t *)ivp_alloc(
         alloc, (size_t)start_size * sizeof(ivp_minlist_elem_t));
     if (!ml->elems) return;
@@ -331,11 +337,9 @@ static bool ivp_minlist_grow(ivp_minlist_t *ml, ivp_minlist_elem_t **out_e,
     uint64_t grown_size = (uint64_t)ml->malloced_size * 2u + 1u;
     uint32_t new_size = grown_size > IVP_MINLIST_MAX_ALLOC
                             ? IVP_MINLIST_MAX_ALLOC : (uint32_t)grown_size;
-    if ((size_t)new_size > SIZE_MAX / sizeof(ivp_minlist_elem_t)) {
-        const size_t max_fit = SIZE_MAX / sizeof(ivp_minlist_elem_t);
-        if (max_fit <= ml->malloced_size) return false;
-        new_size = (uint32_t)max_fit;
-    }
+    size_t clamped_size = minlist_clamp_alloc((size_t)new_size);
+    if (clamped_size <= (size_t)ml->malloced_size) return false;
+    new_size = (uint32_t)clamped_size;
     ivp_minlist_elem_t *new_elems = (ivp_minlist_elem_t *)ivp_alloc(
         ml->alloc, (size_t)new_size * sizeof(ivp_minlist_elem_t));
     if (!new_elems) return false;
