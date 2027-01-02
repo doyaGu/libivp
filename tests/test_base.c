@@ -543,6 +543,24 @@ IVP_TEST(time_calc_steps_clamp_int_max) {
     IVP_ASSERT_TRUE(residual >= 0.0);
 }
 
+IVP_TEST(time_calc_steps_nonfinite) {
+    ivp_time_t residual = 1.0;
+    IVP_ASSERT_EQ(ivp_time_calc_steps((ivp_time_t)NAN, 0.25, &residual), 0);
+    IVP_ASSERT_NEAR(residual, 0.0, 1e-12);
+    residual = 1.0;
+    IVP_ASSERT_EQ(ivp_time_calc_steps((ivp_time_t)INFINITY, 0.25, &residual), INT_MAX);
+    IVP_ASSERT_NEAR(residual, 0.0, 1e-12);
+    residual = 1.0;
+    IVP_ASSERT_EQ(ivp_time_calc_steps((ivp_time_t)-INFINITY, 0.25, &residual), 0);
+    IVP_ASSERT_TRUE(residual < 0.0);
+    residual = 1.0;
+    IVP_ASSERT_EQ(ivp_time_calc_steps(0.5, (ivp_time_t)NAN, &residual), 0);
+    IVP_ASSERT_NEAR(residual, 0.5, 1e-12);
+    residual = 1.0;
+    IVP_ASSERT_EQ(ivp_time_calc_steps(0.5, (ivp_time_t)INFINITY, &residual), 0);
+    IVP_ASSERT_NEAR(residual, 0.5, 1e-12);
+}
+
 /* ── Types constants tests ──────────────────────────────────────────────── */
 
 IVP_TEST(types_precision_constants) {
@@ -590,6 +608,7 @@ int main(void) {
     IVP_REGISTER(time_calc_steps_zero_dt);
     IVP_REGISTER(time_calc_steps_exact);
     IVP_REGISTER(time_calc_steps_clamp_int_max);
+    IVP_REGISTER(time_calc_steps_nonfinite);
     IVP_REGISTER(types_precision_constants);
     IVP_REGISTER(types_coord_index);
     IVP_RUN_ALL();

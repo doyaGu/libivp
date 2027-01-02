@@ -331,6 +331,27 @@ IVP_TEST(invalid_external_images_leave_region_and_outputs_intact)
     free(bytes);
 }
 
+IVP_TEST(a_checkpoint_refuses_a_copied_region_allocator)
+{
+    ivp_memory_region_t *r = ivp_memory_region_create(1u << 20, NULL);
+    IVP_ASSERT_TRUE(r != NULL);
+    unsigned char *v = ivp_alloc(ivp_memory_region_allocator(r), 32);
+    IVP_ASSERT_TRUE(v != NULL);
+    memset(v, 0x5A, 32);
+
+    /* A by-value copy of the region allocator has a distinct struct address
+     * but still allocates inside r's own backing mapping. */
+    ivp_allocator_t copy = *ivp_memory_region_allocator(r);
+    ivp_result_t rc = IVP_OK;
+    ivp_memory_checkpoint_t *cp = ivp_memory_region_checkpoint(r, &copy, &rc);
+    IVP_ASSERT_TRUE(cp == NULL);
+    IVP_ASSERT_EQ(rc, IVP_ERR_INVALID_ARG);
+    for (int i = 0; i < 32; ++i) {
+        IVP_ASSERT_EQ(v[i], 0x5Au);
+    }
+    ivp_memory_region_destroy(r);
+}
+
 int main(void)
 {
     IVP_REGISTER(blocks_are_aligned_zeroed_and_inside_the_region);
@@ -340,6 +361,7 @@ int main(void)
     IVP_REGISTER(a_full_region_fails_allocations_until_restored);
     IVP_REGISTER(oversized_requests_fail_and_are_counted);
     IVP_REGISTER(a_checkpoint_is_not_kept_in_its_own_region);
+    IVP_REGISTER(a_checkpoint_refuses_a_copied_region_allocator);
     IVP_REGISTER(a_new_region_refuses_an_old_regions_checkpoint);
     IVP_REGISTER(external_images_restore_both_smaller_and_larger_siblings);
     IVP_REGISTER(invalid_external_images_leave_region_and_outputs_intact);

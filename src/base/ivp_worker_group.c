@@ -128,7 +128,8 @@ static void group_yield(void) { (void)sched_yield(); }
  * and published a later job.  Joining pins the job fields until this lane
  * leaves, because the caller waits for the joined count to reach zero. */
 static void group_run_elastic_lane(ivp_worker_group_t *group,
-                                   ivp_worker_lane_t *lane)
+                                   ivp_worker_lane_t *lane,
+                                   uint64_t *observed_generation)
 {
     unsigned int state = atomic_load_explicit(&group->elastic_state,
                                               memory_order_acquire);
@@ -137,6 +138,11 @@ static void group_run_elastic_lane(ivp_worker_group_t *group,
     } while (!atomic_compare_exchange_weak_explicit(
         &group->elastic_state, &state, state + 1u, memory_order_acq_rel,
         memory_order_acquire));
+
+    /* Record the exact generation of the job we actually joined (which is
+     * pinned until our decrement below) so a delayed wakeup from an earlier
+     * generation that joins a newer elastic job does not re-enter it. */
+    *observed_generation = group->generation;
 
     const fenv_t floating_point_environment =
         group->floating_point_environment;
@@ -170,7 +176,7 @@ static void group_worker_loop(ivp_worker_lane_t *lane)
 
         if (group->elastic) {
             group_unlock(group);
-            group_run_elastic_lane(group, lane);
+            group_run_elastic_lane(group, lane, &observed_generation);
             group_lock(group);
             continue;
         }
@@ -413,11 +419,11 @@ bool ivp_worker_group_dispatch_elastic(ivp_worker_group_t *group,
     group->elastic = true;
     group->running = true;
     if (group->thread_count > 0) {
-        /* The fields above are published by this release store; a lane
-         * reads them only after joining through elastic_state. */
+        /* Advance generation before the release store to elastic_state so
+         * joining lanes observe the exact generation they pinned. */
+        group->generation++;
         atomic_store_explicit(&group->elastic_state, GROUP_ELASTIC_OPEN,
                               memory_order_release);
-        group->generation++;
         group_broadcast(&group->work_ready);
     }
     group_unlock(group);

@@ -78,7 +78,8 @@ static atomic_uint_least64_t region_next_id = 1;
 
 static size_t region_round(size_t value, size_t granule)
 {
-    return (value + granule - 1) / granule * granule;
+    if (granule == 0u || value > SIZE_MAX - (granule - 1u)) return 0u;
+    return (value + granule - 1u) / granule * granule;
 }
 
 static region_state_t *region_state(const ivp_memory_region_t *region)
@@ -93,7 +94,11 @@ static region_state_t *region_state(const ivp_memory_region_t *region)
  * copy must not be instrumented; volatile keeps the compiler from turning
  * it into an intercepted memcpy. */
 #ifdef IVP_REGION_ASAN
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(no_sanitize_address)
+#else
 __attribute__((no_sanitize("address")))
+#endif
 static void region_copy_out(unsigned char *dst, const unsigned char *src,
                             size_t size)
 {
@@ -161,10 +166,12 @@ static bool region_commit(ivp_memory_region_t *region, size_t end)
 {
     if (end <= region->committed) return true;
     if (end > region->capacity) return false;
-    size_t target = region->committed + REGION_COMMIT_STEP;
+    size_t target = region->committed <= region->capacity - REGION_COMMIT_STEP
+                        ? region->committed + REGION_COMMIT_STEP
+                        : region->capacity;
     if (target < end) target = end;
-    target = region_round(target, region->page);
-    if (target > region->capacity) target = region->capacity;
+    size_t rounded = region_round(target, region->page);
+    target = (rounded == 0u || rounded > region->capacity) ? region->capacity : rounded;
     if (!region_commit_pages(region->base + region->committed,
                              target - region->committed)) {
         return false;
@@ -306,9 +313,9 @@ ivp_memory_region_t *ivp_memory_region_create(size_t capacity,
     region->id = atomic_fetch_add_explicit(&region_next_id, 1, memory_order_relaxed);
     atomic_init(&region->failures, 0);
     region->page = region_page_size();
-    region->capacity = region_round(
-        capacity ? capacity : REGION_DEFAULT_CAPACITY, region->page);
-    region->base = region_reserve(region->capacity);
+    size_t req_cap = capacity ? capacity : REGION_DEFAULT_CAPACITY;
+    region->capacity = region_round(req_cap, region->page);
+    region->base = region->capacity ? region_reserve(region->capacity) : NULL;
     atomic_flag_clear(&region->lock);
     size_t header = region_round(sizeof(region_state_t), REGION_ALIGN);
     if (!region->base || header > region->capacity ||
@@ -423,7 +430,8 @@ ivp_memory_checkpoint_t *ivp_memory_region_checkpoint(
 {
     if (!storage) storage = ivp_default_allocator();
     /* a copy kept in the region itself would be overwritten by a restore */
-    if (!region || storage == &region->allocator) {
+    if (!region || !region->base || storage == &region->allocator ||
+        (storage->alloc == region_alloc && storage->ctx == region)) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
@@ -431,6 +439,11 @@ ivp_memory_checkpoint_t *ivp_memory_region_checkpoint(
         (ivp_memory_checkpoint_t *)ivp_alloc(storage, sizeof(*checkpoint));
     if (!checkpoint) {
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    if (ranges_overlap(checkpoint, sizeof(*checkpoint), region->base, region->capacity)) {
+        ivp_free(storage, checkpoint, sizeof(*checkpoint));
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
     checkpoint->region = region;
@@ -441,6 +454,12 @@ ivp_memory_checkpoint_t *ivp_memory_region_checkpoint(
     if (!checkpoint->bytes) {
         ivp_free(storage, checkpoint, sizeof(*checkpoint));
         ivp_result_set(result, IVP_ERR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    if (ranges_overlap(checkpoint->bytes, checkpoint->size, region->base, region->capacity)) {
+        ivp_free(storage, checkpoint->bytes, checkpoint->size);
+        ivp_free(storage, checkpoint, sizeof(*checkpoint));
+        ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
     region_copy_out(checkpoint->bytes, region->base, checkpoint->size);

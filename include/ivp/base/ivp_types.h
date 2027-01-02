@@ -1,8 +1,8 @@
 /* ivp_types.h — Fundamental types for IVP C17 rewrite
  *
- * Compile-time switch:
- *   -DIVP_REAL_DOUBLE   → ivp_real_t = double
- *   (default)           → ivp_real_t = float
+ * Compile-time switch (matches CMake default IVP_REAL_DOUBLE=ON):
+ *   default / -DIVP_REAL_DOUBLE         → ivp_real_t = double
+ *   -DIVP_REAL_FLOAT / -DIVP_REAL_DOUBLE=0 → ivp_real_t = float
  */
 #ifndef IVP_TYPES_H
 #define IVP_TYPES_H
@@ -23,6 +23,14 @@
 #endif
 
 /* ── ivp_real_t: configurable precision ─────────────────────────────────── */
+
+#if defined(IVP_REAL_FLOAT)
+    #undef IVP_REAL_DOUBLE
+#elif !defined(IVP_REAL_DOUBLE)
+    #define IVP_REAL_DOUBLE 1
+#elif (0 - IVP_REAL_DOUBLE - 1) == -1 && (IVP_REAL_DOUBLE + 0) == 0
+    #undef IVP_REAL_DOUBLE
+#endif
 
 #ifdef IVP_REAL_DOUBLE
     typedef double ivp_real_t;

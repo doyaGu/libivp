@@ -29,12 +29,21 @@ typedef double ivp_time_t;
  * Returns the integer step count; remainder is stored in *residual if non-NULL. */
 static inline int ivp_time_calc_steps(ivp_time_t elapsed, ivp_time_t dt,
                                        ivp_time_t *residual) {
-    if (dt <= 0.0) {
-        if (residual) *residual = elapsed;
+    /* Reject non-positive, NaN, or infinite dt (x - x != 0.0 for NaN/Inf). */
+    if (!(dt > 0.0) || (dt - dt) != 0.0) {
+        if (residual) *residual = (elapsed == elapsed) ? elapsed : 0.0;
+        return 0;
+    }
+    if (!(elapsed > 0.0) || (elapsed - elapsed) != 0.0) {
+        if (elapsed > 0.0) { /* +Infinity */
+            if (residual) *residual = 0.0;
+            return INT_MAX;
+        }
+        if (residual) *residual = (elapsed == elapsed) ? elapsed : 0.0;
         return 0;
     }
     ivp_time_t raw_steps = elapsed / dt;
-    if (raw_steps <= 0.0) {
+    if (!(raw_steps > 0.0)) {
         if (residual) *residual = elapsed;
         return 0;
     }

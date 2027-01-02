@@ -78,10 +78,12 @@ void ivp_debug_printf(const char *fmt, ...)
 void ivp_message(const char *fmt, ...)
 {
     char    buffer_tmp[IVP_MAX_ERROR_BUFFER_LEN];
+    buffer_tmp[0] = '\0';
     va_list args;
     va_start(args, fmt);
-    vsnprintf(buffer_tmp, sizeof(buffer_tmp), fmt, args);
+    int n = vsnprintf(buffer_tmp, sizeof(buffer_tmp), fmt, args);
     va_end(args);
+    if (n < 0) return;
 
     static const char prefix[] = "[havok] ";
     char buffer[IVP_MAX_ERROR_BUFFER_LEN];
