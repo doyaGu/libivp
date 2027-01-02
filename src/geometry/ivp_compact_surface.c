@@ -237,7 +237,40 @@ bool ivp_compact_surface_byte_swap_all(ivp_compact_surface_t *s, bool data_is_fo
 
 #define CS_ASSET_MAX_SURFACE_BYTES (16u * 1024u * 1024u)
 
-static bool cs_validate_raw_le_ledge(const uint8_t *raw, size_t surf_bytes, size_t loff)
+typedef struct cs_raw_visit {
+    uint8_t *meta_bits;  /* 1 bit per 4-byte word owned by header/nodes/ledges/tris */
+    uint8_t *point_bits; /* 1 bit per 4-byte word used by poly_points (may be shared) */
+} cs_raw_visit_t;
+
+static bool cs_mark_meta_span(cs_raw_visit_t *v, size_t off, size_t len)
+{
+    const size_t w0 = off >> 2;
+    const size_t w1 = (off + len + 3u) >> 2;
+    for (size_t w = w0; w < w1; ++w) {
+        const uint8_t mask = (uint8_t)(1u << (w & 7u));
+        if ((v->meta_bits[w >> 3] & mask) != 0u ||
+            (v->point_bits[w >> 3] & mask) != 0u) {
+            return false;
+        }
+        v->meta_bits[w >> 3] |= mask;
+    }
+    return true;
+}
+
+static bool cs_mark_point_span(cs_raw_visit_t *v, size_t off, size_t len)
+{
+    const size_t w0 = off >> 2;
+    const size_t w1 = (off + len + 3u) >> 2;
+    for (size_t w = w0; w < w1; ++w) {
+        const uint8_t mask = (uint8_t)(1u << (w & 7u));
+        if ((v->meta_bits[w >> 3] & mask) != 0u) return false;
+        v->point_bits[w >> 3] |= mask;
+    }
+    return true;
+}
+
+static bool cs_validate_raw_le_ledge(const uint8_t *raw, size_t surf_bytes,
+                                     size_t loff, cs_raw_visit_t *visit)
 {
     if ((loff & 15u) != 0u ||
         loff < sizeof(ivp_compact_surface_t) ||
@@ -251,7 +284,8 @@ static bool cs_validate_raw_le_ledge(const uint8_t *raw, size_t surf_bytes, size
     const size_t tris_bytes = (size_t)n_tri_u * sizeof(ivp_compact_triangle_t);
     size_t ledge_total = 0u;
     if (ivp_add_overflow_size(sizeof(ivp_compact_ledge_t), tris_bytes, &ledge_total) ||
-        !ivp_span_in_bounds(loff, ledge_total, surf_bytes)) {
+        !ivp_span_in_bounds(loff, ledge_total, surf_bytes) ||
+        !cs_mark_meta_span(visit, loff, ledge_total)) {
         return false;
     }
 
@@ -265,6 +299,7 @@ static bool cs_validate_raw_le_ledge(const uint8_t *raw, size_t surf_bytes, size
     const size_t max_pts = (surf_bytes - pts_off) / sizeof(ivp_compact_poly_point_t);
 
     const size_t tri_base = loff + sizeof(ivp_compact_ledge_t);
+    uint32_t max_pidx = 0u;
     for (uint32_t t = 0u; t < (uint32_t)n_tri_u; ++t) {
         const size_t toff = tri_base + (size_t)t * sizeof(ivp_compact_triangle_t);
         for (uint32_t e = 0u; e < 3u; ++e) {
@@ -273,20 +308,25 @@ static bool cs_validate_raw_le_ledge(const uint8_t *raw, size_t surf_bytes, size
             const uint32_t packed = ivp_le_load_u32(raw + eoff);
             const uint32_t pidx = packed & 0xFFFFu;
             if ((size_t)pidx >= max_pts) return false;
+            if (pidx > max_pidx) max_pidx = pidx;
         }
     }
-    return true;
+    return cs_mark_point_span(visit, pts_off,
+                              ((size_t)max_pidx + 1u) * sizeof(ivp_compact_poly_point_t));
 }
 
 static bool cs_validate_raw_le_node(const uint8_t *raw,
                                     size_t surf_bytes,
                                     size_t noff,
                                     int depth,
-                                    int *nodes_left)
+                                    int *nodes_left,
+                                    cs_raw_visit_t *visit)
 {
     if (depth > 256 || --(*nodes_left) < 0) return false;
-    if (noff < sizeof(ivp_compact_surface_t) ||
-        !ivp_span_in_bounds(noff, sizeof(ivp_compact_ledgetree_node_t), surf_bytes)) {
+    if ((noff & 3u) != 0u ||
+        noff < sizeof(ivp_compact_surface_t) ||
+        !ivp_span_in_bounds(noff, sizeof(ivp_compact_ledgetree_node_t), surf_bytes) ||
+        !cs_mark_meta_span(visit, noff, sizeof(ivp_compact_ledgetree_node_t))) {
         return false;
     }
     const int32_t right_off = ivp_le_load_i32(raw + noff + offsetof(ivp_compact_ledgetree_node_t, offset_right_node));
@@ -298,7 +338,7 @@ static bool cs_validate_raw_le_node(const uint8_t *raw,
             abs_ledge >= (int64_t)surf_bytes) {
             return false;
         }
-        if (!cs_validate_raw_le_ledge(raw, surf_bytes, (size_t)abs_ledge)) return false;
+        if (!cs_validate_raw_le_ledge(raw, surf_bytes, (size_t)abs_ledge, visit)) return false;
     }
     if (right_off != 0) {
         if (right_off <= (int32_t)sizeof(ivp_compact_ledgetree_node_t)) return false;
@@ -308,15 +348,16 @@ static bool cs_validate_raw_le_node(const uint8_t *raw,
             right_abs >= (int64_t)surf_bytes) {
             return false;
         }
-        if (!cs_validate_raw_le_node(raw, surf_bytes, left_abs, depth + 1, nodes_left)) return false;
-        if (!cs_validate_raw_le_node(raw, surf_bytes, (size_t)right_abs, depth + 1, nodes_left)) return false;
+        if (!cs_validate_raw_le_node(raw, surf_bytes, left_abs, depth + 1, nodes_left, visit)) return false;
+        if (!cs_validate_raw_le_node(raw, surf_bytes, (size_t)right_abs, depth + 1, nodes_left, visit)) return false;
     } else if (ledge_off == 0) {
         return false;
     }
     return true;
 }
 
-static bool cs_validate_raw_le_before_swap(const uint8_t *raw, size_t surf_bytes)
+static bool cs_validate_raw_le_before_swap(const uint8_t *raw, size_t surf_bytes,
+                                           const ivp_allocator_t *alloc)
 {
     if (!raw || surf_bytes < sizeof(ivp_compact_surface_t) + sizeof(ivp_compact_ledgetree_node_t) ||
         surf_bytes > CS_ASSET_MAX_SURFACE_BYTES || (surf_bytes & 3u) != 0u) {
@@ -330,8 +371,28 @@ static bool cs_validate_raw_le_before_swap(const uint8_t *raw, size_t surf_bytes
         !ivp_span_in_bounds((size_t)root_off, sizeof(ivp_compact_ledgetree_node_t), surf_bytes)) {
         return false;
     }
+
+    const size_t bm_bytes = ((surf_bytes >> 2) + 7u) >> 3;
+    uint8_t stack_buf[512];
+    uint8_t *heap_buf = NULL;
+    cs_raw_visit_t visit;
+    if (bm_bytes * 2u <= sizeof(stack_buf)) {
+        memset(stack_buf, 0, bm_bytes * 2u);
+        visit.meta_bits = stack_buf;
+        visit.point_bits = stack_buf + bm_bytes;
+    } else {
+        heap_buf = (uint8_t *)ivp_alloc(alloc, bm_bytes * 2u);
+        if (!heap_buf) return false;
+        memset(heap_buf, 0, bm_bytes * 2u);
+        visit.meta_bits = heap_buf;
+        visit.point_bits = heap_buf + bm_bytes;
+    }
     int nodes_left = (int)(surf_bytes / sizeof(ivp_compact_ledgetree_node_t));
-    return cs_validate_raw_le_node(raw, surf_bytes, (size_t)root_off, 0, &nodes_left);
+    const bool ok = cs_mark_meta_span(&visit, 0u, sizeof(ivp_compact_surface_t)) &&
+                    cs_validate_raw_le_node(raw, surf_bytes, (size_t)root_off, 0,
+                                            &nodes_left, &visit);
+    if (heap_buf) ivp_free(alloc, heap_buf, bm_bytes * 2u);
+    return ok;
 }
 
 /* The queries walk ledge trees with stacks of 64 (ivp_controller_raycast.c)
@@ -394,11 +455,10 @@ ivp_compact_surface_t *ivp_compact_surface_read_le(const uint8_t *raw_le,
     }
     if (!alloc) alloc = ivp_default_allocator();
 
-    /* On big-endian hosts, validate every raw little-endian offset BEFORE
-     * copying and following pointers inside ivp_compact_surface_byte_swap_all. */
-    if (ivp_host_is_big_endian()) {
-        if (!cs_validate_raw_le_before_swap(raw_le, surf_bytes)) return NULL;
-    }
+    /* Validate raw little-endian offsets and span disjointness BEFORE
+     * copying or byte-swapping on all hosts (prevents aliased/DAG nodes and
+     * shared ledges, which would double-swap out of bounds on big-endian). */
+    if (!cs_validate_raw_le_before_swap(raw_le, surf_bytes, alloc)) return NULL;
 
     ivp_compact_surface_t *surf =
         (ivp_compact_surface_t *)ivp_alloc_aligned(alloc, surf_bytes, 16u);

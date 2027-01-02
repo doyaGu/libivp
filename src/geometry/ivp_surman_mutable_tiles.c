@@ -525,9 +525,19 @@ static void mt_ledges_within_radius(const ivp_surman_t *sm,
     const ivp_surman_mutable_tiles_t *mt = (const ivp_surman_mutable_tiles_t *)sm;
     if (!mt || !add_fn || mt->populated_tiles == 0u || mt->node_count == 0u) return;
 
-    const float pad = (float)radius + 1.0e-4f;
-    const float qmin[3] = { (float)pos[0] - pad, (float)pos[1] - pad, (float)pos[2] - pad };
-    const float qmax[3] = { (float)pos[0] + pad, (float)pos[1] + pad, (float)pos[2] + pad };
+    /* Compute query bounds in double and widen by 1 float32 ULP + 1e-4 so large
+     * coordinates (>= 2048) never round inward and falsely cull an overlapping tile. */
+    float qmin[3], qmax[3];
+    for (int k = 0; k < 3; ++k) {
+        const double lo = pos[k] - radius - 1.0e-4;
+        const double hi = pos[k] + radius + 1.0e-4;
+        float flo = (float)lo;
+        float fhi = (float)hi;
+        if ((double)flo > lo) flo = nextafterf(flo, -INFINITY);
+        if ((double)fhi < hi) fhi = nextafterf(fhi, INFINITY);
+        qmin[k] = flo;
+        qmax[k] = fhi;
+    }
 
     int32_t stack[MT_QBVH_STACK_CAP];
     uint32_t sp = 0u;

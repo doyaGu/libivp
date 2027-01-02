@@ -70,7 +70,7 @@ static bool ew_tri_outward_normal(const ivp_compact_ledge_t *ledge,
     const double e2[3] = { out_p[2][0] - out_p[0][0], out_p[2][1] - out_p[0][1], out_p[2][2] - out_p[0][2] };
     ivp_v3d_cross(e1, e2, out_n);
     const double l2 = ivp_v3d_dot(out_n, out_n);
-    if (l2 <= 1.0e-20) return false;
+    if (!(l2 > 1.0e-20) || !ivp_is_finite_double(l2)) return false;
     const double len = sqrt(l2);
     out_n[0] /= len;
     out_n[1] /= len;
@@ -253,7 +253,11 @@ static bool ew_near_build(ew_near_t *near, const ew_tri_entry_t *tris, uint32_t 
         uint32_t key = 0u;
         for (int c = 0; c < 3; ++c) {
             const double size = hi[c] - lo[c];
-            const double at = size > 0.0 ? (0.5 * (tris[i].bmin[c] + tris[i].bmax[c]) - lo[c]) / size : 0.0;
+            double at = (size > 0.0 && ivp_is_finite_double(size))
+                            ? (0.5 * (tris[i].bmin[c] + tris[i].bmax[c]) - lo[c]) / size
+                            : 0.0;
+            if (!ivp_is_finite_double(at) || at < 0.0) at = 0.0;
+            else if (at > 1.0) at = 1.0;
             key |= ew_spread_bits((uint32_t)(at * 1023.0)) << c;
         }
         near->items[i].key = key;
@@ -1620,6 +1624,22 @@ ivp_edge_weld_t *ivp_edge_weld_read_le(const ivp_compact_surface_t *surface,
                 ok = false;
             }
         }
+        if (ok) {
+            const float dl2 = edges[i].edge_dir[0] * edges[i].edge_dir[0] +
+                              edges[i].edge_dir[1] * edges[i].edge_dir[1] +
+                              edges[i].edge_dir[2] * edges[i].edge_dir[2];
+            const float al2 = edges[i].n_a[0] * edges[i].n_a[0] +
+                              edges[i].n_a[1] * edges[i].n_a[1] +
+                              edges[i].n_a[2] * edges[i].n_a[2];
+            const float bl2 = edges[i].n_b[0] * edges[i].n_b[0] +
+                              edges[i].n_b[1] * edges[i].n_b[1] +
+                              edges[i].n_b[2] * edges[i].n_b[2];
+            if (!(fabsf(dl2 - 1.0f) <= 2.0e-2f) ||
+                !(fabsf(al2 - 1.0f) <= 2.0e-2f) ||
+                !(fabsf(bl2 - 1.0f) <= 2.0e-2f)) {
+                ok = false;
+            }
+        }
     }
     for (uint32_t i = 0u; ok && i < vc; ++i) {
         verts[i].ledge_offset = ivp_le_read_u32(r);
@@ -1632,6 +1652,12 @@ ivp_edge_weld_t *ivp_edge_weld_read_le(const ivp_compact_surface_t *surface,
         }
         for (int k = 0; k < 3; ++k) {
             if (!ew_f32_finite(verts[i].normal[k])) ok = false;
+        }
+        if (ok) {
+            const float nl2 = verts[i].normal[0] * verts[i].normal[0] +
+                              verts[i].normal[1] * verts[i].normal[1] +
+                              verts[i].normal[2] * verts[i].normal[2];
+            if (!(fabsf(nl2 - 1.0f) <= 2.0e-2f)) ok = false;
         }
     }
     for (uint32_t i = 0u; ok && i < fc; ++i) {
@@ -1650,6 +1676,12 @@ ivp_edge_weld_t *ivp_edge_weld_read_le(const ivp_compact_surface_t *surface,
             }
             faces[i].cand_plane_d[c] = ivp_le_read_f32(r);
             if (!ew_f32_finite(faces[i].cand_plane_d[c])) ok = false;
+            if (ok && (uint32_t)c < faces[i].candidate_count) {
+                const float cl2 = faces[i].cand_normal[c][0] * faces[i].cand_normal[c][0] +
+                                  faces[i].cand_normal[c][1] * faces[i].cand_normal[c][1] +
+                                  faces[i].cand_normal[c][2] * faces[i].cand_normal[c][2];
+                if (!(fabsf(cl2 - 1.0f) <= 2.0e-2f)) ok = false;
+            }
         }
         for (int k = 0; k < 3; ++k) {
             faces[i].occ_u[k] = ivp_le_read_f32(r);

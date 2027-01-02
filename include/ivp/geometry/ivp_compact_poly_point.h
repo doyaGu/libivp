@@ -13,6 +13,7 @@
 #define IVP_COMPACT_POLY_POINT_H
 
 #include <ivp/base/ivp_types.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,15 +41,13 @@ static inline ivp_compact_poly_point_t ivp_compact_poly_point(float x, float y, 
 
 static inline void ivp_poly_point_set_client_data(ivp_compact_poly_point_t *p,
                                                     uint32_t value) {
-    union { float f; uint32_t u; } conv;
-    conv.u = value;
-    p->hesse_val = conv.f;
+    memcpy(&p->hesse_val, &value, sizeof(p->hesse_val));
 }
 
 static inline uint32_t ivp_poly_point_get_client_data(const ivp_compact_poly_point_t *p) {
-    union { float f; uint32_t u; } conv;
-    conv.f = p->hesse_val;
-    return conv.u;
+    uint32_t value;
+    memcpy(&value, &p->hesse_val, sizeof(value));
+    return value;
 }
 
 #ifdef __cplusplus

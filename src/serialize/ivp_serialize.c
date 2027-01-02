@@ -21,6 +21,7 @@
 #include "softbody/ivp_soft_internal.h"
 #endif
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -31,6 +32,7 @@
 
 /* same limit as ivp_compact_surface_check */
 #define SHAPE_MAX_EXTENT 1.0e7
+#define SHAPE_MIN_POS_EXTENT ((double)FLT_MIN)
 
 #define SHAPE_FLAG_HAS_SURFACE   (1u << 0)
 #define SHAPE_FLAG_HAS_QBVH      (1u << 1)
@@ -260,18 +262,19 @@ ivp_shape_t *ivp_asset_deserialize_shape(const void *data,
 
     const ivp_shape_kind_t kind = (ivp_shape_kind_t)kind_u;
     if (kind == IVP_SHAPE_BALL) {
-        if (sflags != 0u || !(ball_radius > 0.0) || r.pos != r.len) {
+        if (sflags != 0u || !(ball_radius >= SHAPE_MIN_POS_EXTENT) || r.pos != r.len) {
             ivp_result_set(result, IVP_ERR_INVALID_ARG);
             return NULL;
         }
         return ivp_shape_create_ball((ivp_real_t)ball_radius, result);
     }
 
-    if (kind == IVP_SHAPE_CAPSULE && !(analytic_r > 0.0)) {
+    if (kind == IVP_SHAPE_CAPSULE && !(analytic_r >= SHAPE_MIN_POS_EXTENT)) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }
-    if (kind == IVP_SHAPE_CYLINDER && (!(analytic_r > 0.0) || !(analytic_hh > 0.0))) {
+    if (kind == IVP_SHAPE_CYLINDER &&
+        (!(analytic_r >= SHAPE_MIN_POS_EXTENT) || !(analytic_hh >= SHAPE_MIN_POS_EXTENT))) {
         ivp_result_set(result, IVP_ERR_INVALID_ARG);
         return NULL;
     }

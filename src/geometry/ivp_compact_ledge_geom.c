@@ -364,7 +364,38 @@ typedef struct surf_check_ctx {
     const char *base;
     size_t size;
     int nodes_left;
+    uint8_t *meta_bits;
+    uint8_t *point_bits;
 } surf_check_ctx_t;
+
+static bool surf_mark_meta(surf_check_ctx_t *c, const void *p, size_t len)
+{
+    const size_t off = (size_t)((const char *)p - c->base);
+    const size_t w0 = off >> 2;
+    const size_t w1 = (off + len + 3u) >> 2;
+    for (size_t w = w0; w < w1; ++w) {
+        const uint8_t mask = (uint8_t)(1u << (w & 7u));
+        if ((c->meta_bits[w >> 3] & mask) != 0u ||
+            (c->point_bits[w >> 3] & mask) != 0u) {
+            return false;
+        }
+        c->meta_bits[w >> 3] |= mask;
+    }
+    return true;
+}
+
+static bool surf_mark_points(surf_check_ctx_t *c, const void *p, size_t len)
+{
+    const size_t off = (size_t)((const char *)p - c->base);
+    const size_t w0 = off >> 2;
+    const size_t w1 = (off + len + 3u) >> 2;
+    for (size_t w = w0; w < w1; ++w) {
+        const uint8_t mask = (uint8_t)(1u << (w & 7u));
+        if ((c->meta_bits[w >> 3] & mask) != 0u) return false;
+        c->point_bits[w >> 3] |= mask;
+    }
+    return true;
+}
 
 static bool range_ok(const surf_check_ctx_t *c, const void *p, size_t len)
 {
@@ -383,14 +414,16 @@ static bool extent_ok(float v)
     return fabsf(v) <= SURF_CHECK_MAX_EXTENT;   /* false for NaN */
 }
 
-static bool check_ledge_in_buffer(const surf_check_ctx_t *c, const ivp_compact_ledge_t *l)
+static bool check_ledge_in_buffer(surf_check_ctx_t *c, const ivp_compact_ledge_t *l)
 {
     if (!range_ok(c, l, sizeof(ivp_compact_ledge_t))) return false;
     if (((uintptr_t)l & 15u) != 0) return false;
     int n_tri = ivp_ledge_get_n_triangles(l);
     if (n_tri <= 0 || n_tri > (1 << 12)) return false;
-    if (!range_ok(c, l, sizeof(ivp_compact_ledge_t) +
-                           (size_t)n_tri * sizeof(ivp_compact_triangle_t))) {
+    const size_t ledge_meta_bytes =
+        sizeof(ivp_compact_ledge_t) + (size_t)n_tri * sizeof(ivp_compact_triangle_t);
+    if (!range_ok(c, l, ledge_meta_bytes) ||
+        !surf_mark_meta(c, l, ledge_meta_bytes)) {
         return false;
     }
     const ivp_compact_poly_point_t *pa = ivp_ledge_get_point_array(l);
@@ -413,7 +446,10 @@ static bool check_ledge_in_buffer(const surf_check_ctx_t *c, const ivp_compact_l
             if (pi > max_index) max_index = pi;
         }
     }
-    if (!range_ok(c, pa, (size_t)(max_index + 1) * sizeof(ivp_compact_poly_point_t))) {
+    const size_t used_pt_bytes =
+        (size_t)(max_index + 1) * sizeof(ivp_compact_poly_point_t);
+    if (!range_ok(c, pa, used_pt_bytes) ||
+        !surf_mark_points(c, pa, used_pt_bytes)) {
         return false;
     }
     for (int i = 0; i <= max_index; i++) {
@@ -427,7 +463,10 @@ static bool check_ledge_in_buffer(const surf_check_ctx_t *c, const ivp_compact_l
 static bool check_node(surf_check_ctx_t *c, const ivp_compact_ledgetree_node_t *n, int depth)
 {
     if (depth > 256 || --c->nodes_left < 0) return false;
-    if (!range_ok(c, n, sizeof(*n)) || ((uintptr_t)n & 3u) != 0) return false;
+    if (!range_ok(c, n, sizeof(*n)) || ((uintptr_t)n & 3u) != 0 ||
+        !surf_mark_meta(c, n, sizeof(*n))) {
+        return false;
+    }
     if (!(n->radius >= 0.0f) || !extent_ok(n->radius)) return false;
     for (int k = 0; k < 3; k++) {
         if (!extent_ok(n->center[k])) return false;
@@ -466,9 +505,26 @@ bool ivp_compact_surface_check(const ivp_compact_surface_t *surface, size_t buff
     if (!extent_ok(surface->upper_limit_radius) || surface->upper_limit_radius < 0.0f) return false;
     if (surface->offset_ledgetree_root < (int32_t)sizeof(ivp_compact_surface_t)) return false;
 
+    const size_t bm_bytes = (((size_t)byte_size >> 2) + 7u) >> 3;
+    uint8_t stack_buf[512];
+    uint8_t *heap_buf = NULL;
     surf_check_ctx_t c;
     c.base = (const char *)surface;
     c.size = (size_t)byte_size;
     c.nodes_left = byte_size / (int)sizeof(ivp_compact_ledgetree_node_t);
-    return check_node(&c, ivp_surface_get_ledgetree_root(surface), 0);
+    if (bm_bytes * 2u <= sizeof(stack_buf)) {
+        memset(stack_buf, 0, bm_bytes * 2u);
+        c.meta_bits = stack_buf;
+        c.point_bits = stack_buf + bm_bytes;
+    } else {
+        heap_buf = (uint8_t *)ivp_alloc(ivp_default_allocator(), bm_bytes * 2u);
+        if (!heap_buf) return false;
+        memset(heap_buf, 0, bm_bytes * 2u);
+        c.meta_bits = heap_buf;
+        c.point_bits = heap_buf + bm_bytes;
+    }
+    const bool ok = surf_mark_meta(&c, surface, sizeof(ivp_compact_surface_t)) &&
+                    check_node(&c, ivp_surface_get_ledgetree_root(surface), 0);
+    if (heap_buf) ivp_free(ivp_default_allocator(), heap_buf, bm_bytes * 2u);
+    return ok;
 }

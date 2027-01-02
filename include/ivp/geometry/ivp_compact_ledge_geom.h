@@ -17,6 +17,7 @@
 #include <ivp/geometry/ivp_compact_ledge.h>
 #include <ivp/geometry/ivp_ledgetree.h>
 #include <stddef.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,11 +39,11 @@ typedef struct ivp_ledge_unscaled_qr {
 
 static inline bool ivp_ledge_unscaled_qr_is_outside(const ivp_ledge_unscaled_qr_t *qr)
 {
-    union { float f; uint32_t u; } a, b, c;
-    a.f = qr->checks[0];
-    b.f = qr->checks[1];
-    c.f = qr->checks[2];
-    return ((a.u | b.u | c.u) >> 31) != 0;
+    uint32_t a, b, c;
+    memcpy(&a, &qr->checks[0], sizeof(a));
+    memcpy(&b, &qr->checks[1], sizeof(b));
+    memcpy(&c, &qr->checks[2], sizeof(c));
+    return ((a | b | c) >> 31) != 0u;
 }
 
 /* Hesse vector (not normalized) of the triangle owning `edge`:

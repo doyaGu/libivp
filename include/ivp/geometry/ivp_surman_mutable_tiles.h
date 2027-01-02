@@ -141,9 +141,9 @@ void ivp_surman_mutable_tiles_destroy(ivp_surman_mutable_tiles_t *sm);
 /* Replace tile (tx, ty, tz) with `tile` (retained; NULL clears the tile) and
  * refit the 4-way Tile QBVH in O(log_4 N).  Releases any previous tile asset.
  * NOTE: If an ivp_object_t already references this surface manager inside a live
- * environment, invalidate dirty synapses before swapping and recheck after
- * (ivp_world_terrain_set_tile / ivp_world_terrain_update_region handle this
- * automatically). */
+ * environment (or active character controllers may stand on it), prefer
+ * ivp_environment_mutable_terrain_set_tile / ivp_world_terrain_set_tile, which
+ * automatically invalidate dirty mindist synapses and character support edges. */
 ivp_result_t ivp_surman_mutable_tiles_set_tile(ivp_surman_mutable_tiles_t *sm,
                                                uint32_t tx,
                                                uint32_t ty,
